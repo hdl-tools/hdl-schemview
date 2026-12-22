@@ -842,3 +842,33 @@ def test_uninstantiated_generate_branch_is_dropped(tmp_path) -> None:
     kinds = {n["kind"] for n in m["nodes"]}
     assert "Comb" in kinds, "the taken `else` branch's comb must survive"
     assert "FF" not in kinds, "the dead `if (P)` branch's register must not be emitted"
+
+
+def test_named_block_locals_are_separate_nodes(tmp_path) -> None:
+    """#322: a named block's local keeps the block in its path, which is all that tells
+    two same-named locals (or a local and the module signal it shadows) apart: the block
+    itself is not a node, so they are siblings under the module. The loader's uniqueness
+    check and the trace matcher both rely on that path."""
+    m = _model_for(
+        "module m (input clk, input [3:0] a, output logic [3:0] q, r);\n"
+        "  logic [3:0] tmp;\n"
+        "  assign tmp = a;\n"
+        "  always_ff @(posedge clk) begin : q_reg\n"
+        "    for (int i = 0; i < 4; i++) q[i] <= tmp[i];\n"
+        "  end\n"
+        "  always_ff @(posedge clk) begin : r_reg\n"
+        "    logic [3:0] tmp;\n"
+        "    tmp = a + 1;\n"
+        "    for (int i = 0; i < 4; i++) r[i] <= tmp[i];\n"
+        "  end\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    locals_ = [n for n in m["nodes"] if n["name"] in ("i", "tmp")]
+    assert sorted(n["path"] for n in locals_) == [
+        "m.q_reg.i",
+        "m.r_reg.i",
+        "m.r_reg.tmp",
+        "m.tmp",
+    ]
+    assert {n["parent"] for n in locals_} == {0}

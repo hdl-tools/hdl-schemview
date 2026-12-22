@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 
 use svxprobe_matcher::{run_match, MatchOptions, Rule};
+use svxprobe_model::WaveSignalRef;
+use svxprobe_wave::WaveVar;
 
 fn fixture(rel: &str) -> String {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -81,4 +83,54 @@ fn gate_fst() {
 #[test]
 fn gate_vcd() {
     assert_gate("vcd");
+}
+
+/// Locals of named blocks, as Verilator 5.040 traces them: a `for (int i ...)` puts its
+/// index in an `unnamedblkN` scope inside the block, a plain local sits in the block
+/// itself. Each must link to its own block's node, not to a same-named one (#322).
+#[test]
+fn named_block_locals_match_their_own_block() {
+    const MODEL: &str = r#"{
+        "schema_version": 1,
+        "design": "t",
+        "files": [{"id": 0, "path": "t.sv"}],
+        "nodes": [
+            {"id":0,"kind":"Instance","name":"t","path":"t","parent":null,
+             "children":[1,2,3,4],"symbol_key":"t"},
+            {"id":1,"kind":"Var","name":"tmp","path":"t.tmp","parent":0,
+             "children":[],"symbol_key":"t.tmp"},
+            {"id":2,"kind":"Var","name":"i","path":"t.q_reg.i","parent":0,
+             "children":[],"symbol_key":"t.q_reg.i"},
+            {"id":3,"kind":"Var","name":"tmp","path":"t.r_reg.tmp","parent":0,
+             "children":[],"symbol_key":"t.r_reg.tmp"},
+            {"id":4,"kind":"Var","name":"i","path":"t.r_reg.i","parent":0,
+             "children":[],"symbol_key":"t.r_reg.i"}
+        ]
+    }"#;
+    let mut design = svxprobe_ingest::from_slice(MODEL.as_bytes()).unwrap();
+    let signals: Vec<WaveVar> = [
+        "TOP.t.tmp",
+        "TOP.t.q_reg.unnamedblk1.i",
+        "TOP.t.r_reg.tmp",
+        "TOP.t.r_reg.unnamedblk2.i",
+    ]
+    .iter()
+    .zip(1..)
+    .map(|(name, var_ref)| WaveVar {
+        var_ref,
+        signal_ref: var_ref,
+        full_name: name.to_string(),
+        is_parameter: false,
+    })
+    .collect();
+
+    let report = run_match(&mut design, &signals, &MatchOptions::default());
+
+    assert_eq!((report.matched(), report.unmatched), (4, 0));
+    for id in 1..=4 {
+        assert_eq!(
+            design.wave_index.signal_of(id),
+            Some(WaveSignalRef(id as u64))
+        );
+    }
 }

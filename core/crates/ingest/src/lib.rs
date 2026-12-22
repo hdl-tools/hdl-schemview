@@ -366,7 +366,10 @@ fn validate(doc: &Document) -> Result<()> {
 /// Enforce that, within a scope, a `name` identifies a single logical object.
 ///
 /// Cross-probe and the schematic resolve names to objects, so an accidental
-/// name overlap can silently resolve to the wrong node. The one legitimate
+/// name overlap can silently resolve to the wrong node. A scope is the parent node
+/// *plus* the path without its last segment: a named procedural block has no node of
+/// its own, so its locals are children of the module and only their path says which
+/// block declares them (#322). The one legitimate
 /// same-name case is the **port/backing-net dual-node pattern** — a `Port` and
 /// its same-path `Net`/`Var`, i.e. the equivalence set `nodes_at_path` returns —
 /// which is whitelisted. Only real SV declarations (`Instance`/`Net`/`Port`/
@@ -380,43 +383,41 @@ fn check_name_uniqueness(doc: &Document) -> Result<()> {
             NodeKind::Instance | NodeKind::Net | NodeKind::Port | NodeKind::Var
         )
     };
-    // scope (parent) -> name -> the declarations carrying that name.
-    let mut scopes: HashMap<Option<u32>, HashMap<&str, Vec<&Node>>> = HashMap::new();
+    // (parent, declaring scope path, name) -> the declarations carrying that name.
+    let mut decls: HashMap<(Option<u32>, &str, &str), Vec<&Node>> = HashMap::new();
     for node in &doc.nodes {
         if is_decl(node.kind) && !node.name.is_empty() {
-            scopes
-                .entry(node.parent)
-                .or_default()
-                .entry(node.name.as_str())
+            let scope = node.path.rsplit_once('.').map_or("", |(scope, _)| scope);
+            decls
+                .entry((node.parent, scope, node.name.as_str()))
                 .or_default()
                 .push(node);
         }
     }
-    for names in scopes.values() {
-        for (name, members) in names {
-            if members.len() < 2 {
-                continue;
-            }
-            // The dual-node pattern: every member is the same object (one path)
-            // and a signal kind (Port + its backing Net/Var). Anything else — a
-            // structural kind in the set, or more than one distinct path — is an
-            // ambiguous name and rejected.
-            let same_path = members.iter().all(|m| m.path == members[0].path);
-            let all_signal = members
-                .iter()
-                .all(|m| matches!(m.kind, NodeKind::Port | NodeKind::Net | NodeKind::Var));
-            anyhow::ensure!(
-                same_path && all_signal,
-                "name collision in scope: '{}' maps to {} distinct objects [{}]",
-                name,
-                members.len(),
-                members
-                    .iter()
-                    .map(|m| format!("{:?} {}", m.kind, m.path))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+    for ((_, scope, name), members) in &decls {
+        if members.len() < 2 {
+            continue;
         }
+        // The dual-node pattern: every member is the same object (one path)
+        // and a signal kind (Port + its backing Net/Var). Anything else — a
+        // structural kind in the set, or more than one distinct path — is an
+        // ambiguous name and rejected.
+        let same_path = members.iter().all(|m| m.path == members[0].path);
+        let all_signal = members
+            .iter()
+            .all(|m| matches!(m.kind, NodeKind::Port | NodeKind::Net | NodeKind::Var));
+        anyhow::ensure!(
+            same_path && all_signal,
+            "name collision in scope '{}': '{}' maps to {} distinct objects [{}]",
+            scope,
+            name,
+            members.len(),
+            members
+                .iter()
+                .map(|m| format!("{:?} {}", m.kind, m.path))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     Ok(())
 }
@@ -588,6 +589,59 @@ mod tests {
             ]
         }"#;
         assert!(from_slice(bad.as_bytes()).is_err());
+    }
+
+    // What the harness emits for a module with two labelled blocks: their locals hang
+    // off the module node, and only the path carries the block name (#322).
+    const BLOCK_LOCALS: &str = r#"{
+        "schema_version": 1,
+        "design": "t",
+        "files": [{"id": 0, "path": "t.sv"}],
+        "nodes": [
+            {"id":0,"kind":"Instance","name":"t","path":"t","parent":null,
+             "children":[1,2,3,4],"symbol_key":"t"},
+            {"id":1,"kind":"Var","name":"tmp","path":"t.tmp","parent":0,
+             "children":[],"symbol_key":"t.tmp"},
+            {"id":2,"kind":"Var","name":"i","path":"t.q_reg.i","parent":0,
+             "children":[],"symbol_key":"t.q_reg.i"},
+            {"id":3,"kind":"Var","name":"i","path":"t.r_reg.i","parent":0,
+             "children":[],"symbol_key":"t.r_reg.i"},
+            {"id":4,"kind":"Var","name":"tmp","path":"t.r_reg.tmp","parent":0,
+             "children":[],"symbol_key":"t.r_reg.tmp"}
+        ]
+    }"#;
+
+    #[test]
+    fn accepts_same_named_locals_of_different_named_blocks() {
+        // `i` in two blocks, and a `tmp` that shadows a module signal: each is its own
+        // declaration in its own scope, and each path still finds exactly one of them.
+        let d = from_slice(BLOCK_LOCALS.as_bytes()).unwrap();
+        assert_eq!(d.nodes_at_path("t.q_reg.i"), &[2]);
+        assert_eq!(d.nodes_at_path("t.r_reg.i"), &[3]);
+        assert_eq!(d.nodes_at_path("t.tmp"), &[1]);
+        assert_eq!(d.nodes_at_path("t.r_reg.tmp"), &[4]);
+    }
+
+    #[test]
+    fn rejects_name_collision_inside_a_named_block() {
+        // Comparing per scope must not become comparing per path: two objects under one
+        // name in one block are still ambiguous, whether they differ in path or in kind.
+        for (from, to) in [
+            ("\"t.r_reg.i\"", "\"t.q_reg.i$dup\""),
+            (
+                "\"kind\":\"Var\",\"name\":\"i\",\"path\":\"t.r_reg.i\"",
+                "\"kind\":\"Instance\",\"name\":\"i\",\"path\":\"t.q_reg.i\"",
+            ),
+        ] {
+            let bad = BLOCK_LOCALS.replace(from, to);
+            assert_ne!(bad, BLOCK_LOCALS);
+            let err = from_slice(bad.as_bytes()).err().expect("must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("name collision in scope 't.q_reg'"),
+                "{err}"
+            );
+        }
     }
 
     #[test]
