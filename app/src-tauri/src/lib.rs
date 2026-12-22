@@ -763,8 +763,8 @@ mod tests {
         block[8] = 55;
         std::fs::write(&bad, block).unwrap();
         let bad = bad.to_string_lossy().into_owned();
-        let e = block_on(load_trace(app.state(), None, bad)).unwrap_err();
-        assert!(e.contains("panicked"), "{e}");
+        let e = block_on(load_trace(app.state(), None, bad.clone())).unwrap_err();
+        assert!(e.contains(&bad), "{e}");
         assert_eq!(clk(app.handle()), FST_CLK);
         std::fs::remove_dir_all(dir).unwrap();
 
