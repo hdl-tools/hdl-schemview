@@ -49,6 +49,7 @@ import { cSourceFiles, isCLanguage } from "./csrc";
 import { createTree, scopeFrames, type ScopeFrame, type TreeHandle } from "./tree";
 import {
   crossProbeSelection,
+  designLoaded,
   ownsSelection,
   paneModeOf,
   publish,
@@ -371,7 +372,7 @@ function syncLoadMode() {
 
 // Bumped when a new design replaces the loaded one, so a source fetch or probe still in
 // flight for the old design can't land in the new one (#325). Same token pattern as
-// traceGen / schemGen.
+// navGen / schemGen.
 let designGen = 0;
 
 // Run `work` unless a load or trace swap of this window is already running: each of them
@@ -388,11 +389,11 @@ async function loadExclusively(work: () => Promise<void>) {
   }
 }
 
-// Drop what describes the design just replaced (#325). File numbers and node ids are
-// reused between designs, so anything kept here would silently pair old text with the new
-// model. Called only once the backend has swapped designs: a failed load leaves the old
-// session serving, and the panes must keep matching it.
-function resetDesignState() {
+// Drop what describes the design just replaced by one whose top scope is `top` (#325). File
+// numbers and node ids are reused between designs, so anything kept here would silently pair
+// old text with the new model. Called only once the backend has swapped designs: a failed
+// load leaves the old session serving, and the panes must keep matching it.
+function resetDesignState(top: string) {
   designGen++;
   state.source.clear();
   state.sourceView = null;
@@ -406,8 +407,17 @@ function resetDesignState() {
   closeContextMenu();
   state.selected = null;
   traceSteps = [];
-  traceGen++; // supersede a trace fetch still in flight
+  state.top = top;
+  state.graph = null;
+  state.stack = [];
+  viewCache.clear();
+  navGen++; // supersede a scope or trace still in flight
+  leaveTrace();
+  renderBreadcrumb();
+  clearCanvas();
 }
+
+const showTop = (top: string) => setScope([{ path: top, label: top }]);
 
 async function load() {
   const model = (($("model") as HTMLInputElement).value || "").trim();
@@ -456,12 +466,16 @@ async function load() {
       // Capture the load so a waveform pop-out can load its own session (#170).
       state.loaded = { mode: "model", model, trace, excluded, srcRoot };
     }
-    resetDesignState();
     const { top } = loaded;
+    resetDesignState(top);
+    // A pop-out that has yet to start, or is reloaded, starts on the new design as well.
+    for (let i = 1; i <= schematicPops; i++) {
+      localStorage.setItem(detachScopeKey(`schematic-${i}`), top);
+      localStorage.removeItem(detachTraceKey(`schematic-${i}`));
+    }
+    void designLoaded.publish(top);
     log(...loadedMessage(loaded), loaded.messages);
     if (noTrace()) log("info", "no trace loaded; add one with Load trace… in the Waveform tab");
-    state.stack = [];
-    viewCache.clear();
     // A new design invalidates the old traces (signal_refs are model-specific). Reset to
     // a single empty group (#182), the pane's default view.
     state.groups = [];
@@ -472,11 +486,12 @@ async function load() {
     state.waveUnit = defaultDisplayUnit(state.timescale);
     syncUnitSelect();
     renderWaves();
-    state.top = top;
     await initHierarchy(top);
+    // Asked for now, not last: the user can already pick another scope from the tree.
+    const shown = showTop(top);
     await initPicker();
     await initCSources(); // reveal the C/C++ source pane for an HLS design (#159)
-    await setScope(top, top);
+    await shown;
   } catch (e) {
     log("error", `load failed: ${e}`);
   }
@@ -493,33 +508,55 @@ function currentProjection(): "process-level" | "gate-level" {
   return loadGateLevel() ? "gate-level" : "process-level";
 }
 
-// A scope with a cached viewport is restored to it; a first-time scope is
-// zoom-to-fit and scrolled top-left (see renderSchematic).
-async function setScope(path: string, label: string, push = true) {
-  // Showing a scope is a hierarchy action by definition, so this is where trace
-  // mode ends — one choke point covering the tree jump, a breadcrumb click and a
-  // box drill alike, rather than the same guard repeated at each. The step list
-  // survives, so the Trace button restores the walk rather than starting over.
-  if (schemMode === "trace") {
-    schemMode = "hierarchy";
-    applyModeButtons();
-    showTruncation(false);
-  }
-  const gen = designGen;
+// Numbers what the schematic is asked to show next, be it a scope or a trace. Only the
+// answer to the last request is used, so a slower one can't replace what was asked for
+// after it (#354). A load takes a number too, so nothing of the old design is drawn.
+let navGen = 0;
+let scopeNav = 0; // the last request that was for a scope
+
+// Show the scope `stack` ends in; the rest of `stack` is the breadcrumb before it. Nothing
+// changes until the backend has answered, so a scope that can't be opened leaves the
+// schematic as it is.
+async function setScope(stack: ScopeFrame[]) {
+  const { path, label } = stack[stack.length - 1];
+  const nav = (scopeNav = ++navGen);
   let graph: SchematicGraph;
   try {
     graph = await api.scopeGraph(path, undefined, currentProjection());
   } catch (e) {
-    if (gen === designGen) log("error", `could not show ${label}: ${e}`);
+    if (nav === navGen) log("error", `could not show ${label}: ${e}`);
     return;
   }
-  if (gen !== designGen) return; // a load overtook this jump
+  if (nav === navGen) await drawScope(stack, graph);
+}
+
+// Put the scope `stack` ends in on screen. Whatever says where the user is changes here
+// and together: the graph, the breadcrumb, the tree and the mode. Without a `view` the
+// scope gets the one it was left with, or is fitted if it is new.
+//
+// Showing a scope is a hierarchy action by definition, so this is where trace mode ends.
+// The step list survives, so the Trace button restores the walk rather than starting over.
+//
+// Returns whether it drew: not if a newer drawing overtook the layout, or it failed.
+async function drawScope(
+  stack: ScopeFrame[],
+  graph: SchematicGraph,
+  view?: ViewState,
+): Promise<boolean> {
+  rememberCurrentView();
+  leaveTrace();
+  const { path, label } = stack[stack.length - 1];
+  state.stack = stack;
   state.graph = graph;
-  if (push) state.stack.push({ path, label });
   renderBreadcrumb();
   highlightTree(path);
-  await renderSchematic(graph, viewCache.get(path));
   refreshSchemPalette(); // #219: keep an open palette in step with the new scope
+  try {
+    return !!(await renderSchematic(graph, view ?? viewCache.get(path)));
+  } catch (e) {
+    log("error", `could not show ${label}: ${e}`);
+    return false;
+  }
 }
 
 // Snapshot the current schematic viewport so it can be restored later. The offsets
@@ -533,10 +570,13 @@ function captureView(): ViewState {
   };
 }
 
-// Stash the on-screen scope's viewport (keyed by path) before navigating away,
-// so returning to it restores zoom + scroll instead of re-fitting. A trace is not a scope.
+// Stash the on-screen scope's viewport (keyed by path) before something else is drawn,
+// so returning to it restores zoom + scroll instead of re-fitting. A trace is not a scope,
+// a hidden pane has no scroll position (activateTab saves it before hiding), and the zoom
+// means nothing while the scope is still being laid out.
 function rememberCurrentView() {
-  if (schemMode === "trace") return;
+  const host = $("schematic");
+  if (schemMode === "trace" || !host.clientWidth || !host.querySelector("svg")) return;
   const cur = state.stack[state.stack.length - 1];
   if (cur) viewCache.set(cur.path, captureView());
 }
@@ -574,11 +614,7 @@ function renderBreadcrumb() {
   state.stack.forEach((f, i) => {
     const s = document.createElement("span");
     s.textContent = f.label;
-    s.onclick = () => {
-      rememberCurrentView();
-      state.stack = state.stack.slice(0, i);
-      setScope(f.path, f.label);
-    };
+    s.onclick = () => void setScope(state.stack.slice(0, i + 1));
     bc.appendChild(s);
     if (i < state.stack.length - 1) bc.appendChild(document.createTextNode(" / "));
   });
@@ -971,18 +1007,15 @@ function focusSignalInSchematic(path: string) {
 // chain (not the drill-down history), then the schematic loads it like any other
 // navigation. Runs in whichever window hosts the schematic (bus handler).
 function navToScope(path: string) {
-  rememberCurrentView();
-  const frames = scopeFrames(path);
-  state.stack = frames.slice(0, -1);
   // Tree navigation is a "show me this scope" action → surface the schematic tab
   // (source is the default, on-demand layout) before it renders (#99).
   activateTab("schematic-pane");
-  setScope(path, frames[frames.length - 1].label);
+  void setScope(scopeFrames(path));
 }
 
 // Keep the tree's selection in step with whatever sets the scope (tree click,
 // schematic drill, breadcrumb). A scope deeper than the fetched tree has no
-// row yet — the highlight simply clears until that branch is expanded. A detached
+// row yet — nothing is highlighted until that branch is expanded. A detached
 // pane has no tree at all, hence the null guard.
 function highlightTree(path: string) {
   hierTree?.highlight(path);
@@ -1034,10 +1067,6 @@ let schemMode: SchemMode = "hierarchy";
 // (#244 PR2).
 let traceSteps: TraceStep[] = [];
 
-// Monotonic token so a slow trace fetch for an older step list can't overwrite a
-// newer one, the same guard `loadPaletteSignals` uses for rapid drilling.
-let traceGen = 0;
-
 // The pane's fan-out budget, sent explicitly on every trace call.
 //
 // Explicit rather than inherited so the "+N more" badge can compute what to ask
@@ -1056,6 +1085,14 @@ function applyModeButtons() {
   };
   on("mode-hier", schemMode === "hierarchy");
   on("mode-trace", schemMode === "trace");
+}
+
+// Back to the hierarchy view, if a trace is shown.
+function leaveTrace() {
+  if (schemMode !== "trace") return;
+  schemMode = "hierarchy";
+  applyModeButtons();
+  showTruncation(false);
 }
 
 // A cap engaged, so the graph is missing connections the model has. Truncation is
@@ -1161,15 +1198,16 @@ const traceSize = (g: SchematicGraph | null) =>
  * `state.graph` untouched, which is indistinguishable from an expansion that found nothing.
  */
 async function renderTrace(held?: string): Promise<boolean> {
-  const gen = ++traceGen;
+  const nav = ++navGen;
   if (!traceSteps.length) {
     drawnTrace = null;
     state.graph = null;
     state.selected = null;
     renderBreadcrumb();
     showTruncation(false);
-    $("schematic").textContent =
-      "Trace mode — right-click a signal, box or wire and pick “Trace from here”, or press `a` to search this scope.";
+    clearCanvas(
+      "Trace mode — right-click a signal, box or wire and pick “Trace from here”, or press `a` to search this scope.",
+    );
     return true;
   }
   let graph: SchematicGraph;
@@ -1178,10 +1216,10 @@ async function renderTrace(held?: string): Promise<boolean> {
       fanout: TRACE_FANOUT,
     });
   } catch (e) {
-    log("error", `trace failed: ${e}`);
+    if (nav === navGen) log("error", `trace failed: ${e}`);
     return false;
   }
-  if (gen !== traceGen) return false; // superseded by a newer expansion
+  if (nav !== navGen) return false; // superseded by a newer expansion, or by a scope
   state.graph = graph;
   state.selected = null;
   // Both bars can grow or shrink, and before the drawing is fitted to what they leave.
@@ -1218,7 +1256,10 @@ async function renderTrace(held?: string): Promise<boolean> {
 // Switch to trace mode and draw. Separate from `startTrace` so an already-tracing
 // pane re-renders instead of no-opping on "the mode is already trace".
 async function enterTrace(held?: string): Promise<boolean> {
-  if (schemMode !== "trace") drawnTrace = null; // the canvas shows a scope
+  if (schemMode !== "trace") {
+    rememberCurrentView(); // the canvas shows a scope
+    drawnTrace = null;
+  }
   schemMode = "trace";
   applyModeButtons();
   activateTab("schematic-pane");
@@ -1229,15 +1270,10 @@ async function enterTrace(held?: string): Promise<boolean> {
 // design top for a pane that booted straight into a trace). The step list is kept,
 // so flipping back to Trace restores the same walk rather than starting over.
 async function enterHierarchy() {
-  schemMode = "hierarchy";
-  applyModeButtons();
-  showTruncation(false);
-  const cur = state.stack[state.stack.length - 1];
-  if (cur) {
-    await setScope(cur.path, cur.label, false);
-  } else if (state.top) {
-    await setScope(state.top, state.top);
-  } else {
+  if (state.stack.length) await setScope(state.stack);
+  else if (state.top) await showTop(state.top);
+  else {
+    leaveTrace();
     renderBreadcrumb();
   }
 }
@@ -1464,7 +1500,7 @@ function setupModeToggle() {
     if (schemMode !== "hierarchy") void enterHierarchy();
   });
   document.getElementById("mode-trace")?.addEventListener("click", () => {
-    if (schemMode !== "trace") void enterTrace();
+    if (schemMode !== "trace" || scopeNav === navGen) void enterTrace(); // or a scope is on its way
   });
   applyModeButtons();
 }
@@ -1472,21 +1508,26 @@ function setupModeToggle() {
 // Guarded by schemGen so a scope superseded mid-layout can't draw over a newer
 // one (#264). Layout was always awaited, but it used to run synchronously inside
 // that promise; in a worker it is genuinely concurrent, so two quick scope
-// changes can finish out of order. Same token pattern as paletteGen/traceGen.
+// changes can finish out of order. Same token pattern as paletteGen/navGen.
 let schemGen = 0;
 
-/** Returns the laid-out graph, or null if a newer drawing overtook this one. */
-async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Promise<any> {
-  const gen = ++schemGen;
-  const host = $("schematic");
-  host.innerHTML = "";
+/** Leave only `text` on the canvas, and drop a drawing still being laid out. */
+function clearCanvas(text = "") {
+  schemGen++;
+  $("schematic").textContent = text;
   room = NO_ROOM;
-  // The index describes the DOM just discarded, so it dies with it — otherwise
-  // the empty-scope return below would leave it pointing at detached elements
-  // (#267). `indexSelectable` refills it once the new content exists.
+  // The index describes the DOM just discarded, so it dies with it — otherwise it would
+  // point at detached elements until `indexSelectable` refills it (#267).
   nodeEls = new Map();
   wireEls = [];
   lit = [];
+}
+
+/** Returns the laid-out graph, or null if a newer drawing overtook this one. */
+async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Promise<any> {
+  clearCanvas();
+  const gen = schemGen;
+  const host = $("schematic");
   if (!graph.nodes.length) {
     host.textContent = "(empty scope)";
     return {};
@@ -2891,6 +2932,18 @@ function fitView() {
   placeWireLabels();
 }
 
+// Return to a saved view of the drawn scope.
+function showView(view: ViewState) {
+  const host = $("schematic");
+  const svg = host.querySelector("svg");
+  if (!svg) return;
+  zoom.k = view.k;
+  applyZoom(svg);
+  host.scrollLeft = view.scrollLeft;
+  host.scrollTop = view.scrollTop;
+  placeWireLabels();
+}
+
 // -- tabs (#99) ------------------------------------------------------------
 
 // Show the panel `panelId` within its .tab-group, hide its siblings, sync the tab
@@ -2899,6 +2952,7 @@ function fitView() {
 function activateTab(panelId: string) {
   const group = document.getElementById(panelId)?.closest(".tab-group");
   if (!group) return;
+  rememberCurrentView();
   group.querySelectorAll<HTMLElement>(".tab-panel").forEach((p) =>
     p.classList.toggle("active", p.id === panelId),
   );
@@ -2932,7 +2986,9 @@ function hideTab(panelId: string, fallbackPanelId: string) {
 function refreshSchematic() {
   if (schematicDirty) {
     schematicDirty = false;
-    fitView();
+    const view = schemMode === "trace" ? undefined : viewCache.get(context() ?? "");
+    if (view) showView(view);
+    else fitView();
   } else {
     placeWireLabels();
   }
@@ -3035,8 +3091,7 @@ function setupSchemEvents(host: HTMLElement) {
     if (hit?.kind !== "node") return;
     const node = nodeOf(hit.id);
     if (!node?.expandable) return;
-    rememberCurrentView();
-    setScope(node.path ?? "", node.label);
+    void setScope([...state.stack, { path: node.path ?? "", label: node.label }]);
   });
 
   host.addEventListener("contextmenu", (ev) => {
@@ -4658,26 +4713,24 @@ async function showInSchematic(anchor: NodeRef) {
   // Reveal + focus the schematic tab first, so it renders into a sized pane (a
   // hidden 0-width host would fit wrong) and scrollIntoView lands correctly (#99).
   activateTab("schematic-pane");
-  const gen = designGen;
-  const segs = anchor.path.split(".");
-  for (let n = segs.length; n >= 1; n--) {
-    const scopePath = segs.slice(0, n).join(".");
+  const nav = ++navGen;
+  const frames = scopeFrames(anchor.path);
+  let failure: unknown;
+  for (let n = frames.length; n >= 1; n--) {
+    const scopePath = frames[n - 1].path;
     let graph: SchematicGraph | null = null;
     try {
       graph = await api.scopeGraph(scopePath, undefined, currentProjection());
-    } catch {
-      continue; // not a navigable scope — walk up
+    } catch (e) {
+      failure = e; // not a navigable scope — walk up
     }
-    if (gen !== designGen) return; // a load overtook this jump
-    rememberCurrentView();
-    state.stack = scopeFrames(scopePath);
-    state.graph = graph;
+    if (nav !== navGen) return; // overtaken by a newer jump, or a load
+    if (!graph) continue;
     state.selected = null;
-    renderBreadcrumb();
     // Keep the current zoom level (don't zoom-to-fit), so the item is shown at the
     // zoom the user is already working at; scroll it into view below.
-    await renderSchematic(graph, { k: zoom.k, scrollLeft: 0, scrollTop: 0 });
-    refreshSchemPalette(); // #219: this drill bypasses setScope — keep an open palette in step
+    const view = { k: zoom.k, scrollLeft: 0, scrollTop: 0 };
+    if (!(await drawScope(frames.slice(0, n), graph, view))) return;
     // Highlight the anchor within the opened scope (a box by id, a net by path)
     // and centre it; when we drilled into the anchor itself there is nothing to
     // highlight. Selection is single-object, so pick the channel that matches:
@@ -4694,6 +4747,7 @@ async function showInSchematic(anchor: NodeRef) {
     }
     return;
   }
+  log("error", `could not show ${anchor.path}: ${failure}`);
 }
 
 // This pane's appends and trace swaps run one at a time (#337). A `signal_ref` only
@@ -4798,17 +4852,13 @@ function initSettings() {
   );
 
   // Gate-level projection toggle (#157): applies live — persist, then re-render the
-  // current scope in place (push=false, no new breadcrumb frame) so the schematic
-  // re-fetches with the new projection. A no-op on a model with no gate primitives.
+  // current scope in place so the schematic re-fetches with the new projection. A no-op
+  // on a model with no gate primitives.
   const gate = $("set-gate-level") as HTMLInputElement;
   gate.checked = loadGateLevel();
   gate.addEventListener("change", () => {
     saveGateLevel(gate.checked);
-    const cur = state.stack[state.stack.length - 1];
-    if (cur) {
-      rememberCurrentView();
-      void setScope(cur.path, cur.label, false);
-    }
+    if (state.stack.length) void setScope(state.stack);
   });
 
   // Semantic name coloring toggle (#225): applies live — persist, then re-render the
@@ -4961,18 +5011,24 @@ async function initDetached(pane: DetachablePane) {
     setupSchemPalette(); // #219 — the `a`-key signal palette, per-window
     setupModeToggle(); // #244 — Hierarchy | Trace, per-window
     activateTab("schematic-pane");
+    // This pane draws from the main session, so a load there replaces its design (#354). A
+    // waveform pop-out has a session of its own, and keeps the design it was opened with.
+    await designLoaded.subscribe((top) => {
+      resetDesignState(top);
+      clearNotices(); // what they say is about the old design
+      void showTop(top);
+    });
     // Seed this independent pane on the scope main was viewing when it popped out
     // (#169); thereafter it navigates only via its own local drill.
     const scope = localStorage.getItem(detachScopeKey(selfLabel));
-    if (scope) navToScope(scope);
-    // …and on the trace, if main was tracing (#244). After the scope seed, so the
-    // Hierarchy button has somewhere to fall back to — `navToScope` leaves the nav
-    // stack populated even though the trace is what gets drawn.
+    // If main was tracing, the trace is what gets drawn (#244), and the scope is only
+    // where the Hierarchy button goes.
     const steps = storedTraceSteps(selfLabel);
     if (steps.length) {
+      if (scope) state.stack = scopeFrames(scope);
       traceSteps = steps;
       void enterTrace();
-    }
+    } else if (scope) navToScope(scope);
     return;
   }
   setupWaveInteraction();

@@ -430,6 +430,515 @@ const wired = (boxes: ReturnType<typeof logicBox>[], more = {}) => {
 const drawn = () => vi.waitFor(() => expect($("schematic").querySelector("svg")).not.toBeNull());
 const labels = () => [...$("schematic").querySelectorAll<SVGElement>(".wire-label")];
 
+describe("moving between scopes (#354)", () => {
+  // `top` holds u and v, and each of these an x. The more boxes, the smaller the fit.
+  const box = (path: string, i: number) => ({
+    id: i + 10,
+    kind: "Instance",
+    label: path.split(".").pop(),
+    path,
+    expandable: true,
+    ports: [],
+  });
+  const scopes: Record<string, string[]> = {
+    top: ["top.u", "top.v", "top.a", "top.b", "top.c", "top.d", "top.e"],
+    "top.u": ["top.u.x", "top.u.y", "top.u.z"],
+    "top.v": ["top.v.x"],
+  };
+  const graph = (root: string) => ({ root, nodes: scopes[root].map(box), edges: [] });
+  const notFound = (path: string) => `scope not found: ${path}`;
+
+  beforeEach(async () => {
+    sizeCanvas();
+    api.hierarchyTree.mockImplementation(async (path: string) => ({
+      label: path,
+      path,
+      expandable: true,
+      children: scopes[path].map((c) => ({ label: c, path: c, expandable: false, children: [] })),
+    }));
+    api.scopeGraph.mockImplementation(async (path: string) => {
+      if (!(path in scopes)) throw notFound(path);
+      return graph(path);
+    });
+    api.traceGraph.mockImplementation(async () => graph("top.v"));
+    await load();
+    $("show-schematic").click();
+    await settled("top");
+  });
+
+  /** Give the canvas a size, but none while its tab is hidden. */
+  const sizeCanvas = () => {
+    const active = () => $("schematic-pane").classList.contains("active");
+    for (const [side, px] of [["Width", 300], ["Height", 100]] as const)
+      for (const name of [`client${side}`, `offset${side}`])
+        Object.defineProperty($("schematic"), name, { get: () => (active() ? px : 0) });
+  };
+  const boxes = () =>
+    [...$("schematic").querySelectorAll(".box-label")].map((l) => l.textContent!.replace(" ▸", ""));
+  const crumbs = () => $("breadcrumb").textContent;
+  const marked = () => $("hierarchy").querySelector(".tnode.sel .tlabel")?.textContent;
+  const zoomed = () => $("zoom-reset").textContent;
+  const errors = () =>
+    [...$("status-log").querySelectorAll(".log-error .log-msg")].map((m) => m.textContent);
+  /** Wait until the scope `path` is drawn, and nothing but it. */
+  const settled = (path: string) =>
+    vi.waitFor(() => expect(boxes()).toEqual(scopes[path].map((c) => c.split(".").pop())));
+
+  // The ways to go somewhere else.
+  const tree = (path: string) => void bus.publish(bus.scopeSelection(path));
+  const drill = (label: string) =>
+    [...$("schematic").querySelectorAll(".box-label")]
+      .find((l) => l.textContent === `${label} ▸`)!
+      .dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+  const crumb = (i: number) => $("breadcrumb").querySelectorAll<HTMLElement>("span")[i].click();
+  const show = (path: string) =>
+    void bus.publish(bus.crossProbeSelection(probe(0, path), ["schematic"]));
+  const trace = async () => {
+    $("mode-trace").click();
+    show("top.s");
+    await settled("top.v");
+    expect(crumbs()).toMatch(/^Trace:/);
+  };
+
+  describe("a move that fails", () => {
+    it.each([
+      ["a tree click", () => tree("top.gone"), "could not show gone: scope not found: top.gone"],
+      ["a box drill", () => drill("x"), "could not show x: scope not found: top.u.x"],
+      ["a breadcrumb click", () => crumb(0), "could not show top: no answer"],
+      ["Show in schematic", () => show("top.s"), "could not show top.s: no answer"],
+      ["the gate-level setting", () => $("set-gate-level").click(), "could not show u: no answer"],
+    ])("is logged and changes nothing: %s", async (_, move, message) => {
+      tree("top.u");
+      await settled("top.u");
+      if (message.endsWith("no answer")) api.scopeGraph.mockRejectedValue("no answer");
+      move();
+      await vi.waitFor(() => expect(errors()).toEqual([message]));
+      expect(crumbs()).toBe("top / u");
+      expect(marked()).toBe("top.u");
+      await settled("top.u");
+      expect(errors()).toEqual([message]);
+
+      // The next move starts from there, too.
+      api.scopeGraph.mockResolvedValue(graph("top.v"));
+      drill("y");
+      await settled("top.v");
+      expect(crumbs()).toBe("top / u / y");
+    });
+
+    it.each([
+      ["a tree click", () => tree("top.gone")],
+      [
+        "the Hierarchy button",
+        () => {
+          api.scopeGraph.mockRejectedValue("no answer");
+          $("mode-hier").click();
+        },
+      ],
+    ])("leaves a trace as it was: %s", async (_, move) => {
+      await trace();
+      const before = crumbs();
+      move();
+      await vi.waitFor(() => expect(errors()).toHaveLength(1));
+      expect(crumbs()).toBe(before);
+      expect($("mode-trace").classList.contains("active")).toBe(true);
+      await settled("top.v");
+    });
+
+    it("says so when the layout fails", async () => {
+      api.scopeGraph.mockResolvedValueOnce({ ...graph("top.u"), nodes: [{ id: 1 }] });
+      tree("top.u");
+      await vi.waitFor(() => expect(errors()).toHaveLength(1));
+      expect(errors()[0]).toMatch(/^could not show u: /);
+    });
+  });
+
+  it("marks the scope opened by Show in schematic in the tree", async () => {
+    show("top.v.x"); // not a scope: opens the one around it
+    await settled("top.v");
+    expect(marked()).toBe("top.v");
+    expect(crumbs()).toBe("top / v");
+  });
+
+  it.each([
+    ["a tree click", () => tree("top.v")],
+    ["Show in schematic", () => show("top.v")],
+  ])("lists the new scope's signals in an open search after %s", async (_, move) => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    await vi.waitFor(() => expect(api.scopeSignals.mock.lastCall![0]).toBe("top"));
+    move();
+    await vi.waitFor(() => expect(api.scopeSignals.mock.lastCall![0]).toBe("top.v"));
+  });
+
+  describe("coming back to a scope", () => {
+    const hideSchematic = () =>
+      document.querySelector<HTMLElement>('.tab[data-panel="source-pane"]')!.click();
+    const zoomIn = () => {
+      const before = zoomed();
+      $("zoom-in").click();
+      expect(zoomed()).not.toBe(before);
+      return zoomed();
+    };
+
+    it("restores its zoom after a trace", async () => {
+      const zoom = zoomIn();
+      await trace();
+      zoomIn();
+      $("mode-hier").click();
+      await settled("top");
+      expect(zoomed()).toBe(zoom);
+    });
+
+    it("fits it if it was never seen, as after a load with the tab hidden", async () => {
+      const fitted = zoomed();
+      expect(fitted).not.toBe("100%");
+      hideSchematic();
+      await load();
+      await settled("top");
+      tree("top.u");
+      await settled("top.u");
+      expect(zoomed()).not.toBe(fitted);
+      crumb(0);
+      await settled("top");
+      expect(zoomed()).toBe(fitted);
+    });
+
+    it("restores the zoom it was left with before its tab was hidden", async () => {
+      const zoom = zoomIn();
+      hideSchematic();
+      tree("top.u");
+      await settled("top.u");
+      crumb(0);
+      await settled("top");
+      expect(zoomed()).toBe(zoom);
+    });
+
+    it("does not give it the zoom of the scope before it", async () => {
+      const fitted = zoomed();
+      tree("top.v");
+      await settled("top.v");
+      const zoom = zoomIn();
+      // Leave the top again before it is drawn: the canvas is empty and the zoom still v's.
+      crumb(0);
+      await vi.waitFor(() => expect($("schematic").childElementCount).toBe(0), { interval: 0 });
+      tree("top.v");
+      await settled("top.v");
+      expect(zoomed()).toBe(zoom);
+      crumb(0);
+      await settled("top");
+      expect(zoomed()).toBe(fitted);
+    });
+
+    it("restores its zoom if the tab is hidden before the next scope is there", async () => {
+      const zoom = zoomIn();
+      $("schematic").scrollLeft = 60;
+      const slow = deferred<unknown>();
+      api.scopeGraph.mockReturnValueOnce(slow.promise);
+      tree("top.u");
+      hideSchematic();
+      $("schematic").scrollLeft = 0; // as a browser says of a hidden pane
+      slow.resolve(graph("top.u"));
+      await settled("top.u");
+      $("show-schematic").click();
+      crumb(0);
+      await settled("top");
+      expect(zoomed()).toBe(zoom);
+      expect($("schematic").scrollLeft).toBe(60);
+    });
+
+    it("restores its zoom if it was drawn again while its tab was hidden", async () => {
+      const zoom = zoomIn();
+      $("schematic").scrollLeft = 60;
+      hideSchematic();
+      $("schematic").scrollLeft = 0;
+      $("set-gate-level").click();
+      await vi.waitFor(() => expect($("schematic").childElementCount).toBe(0), { interval: 0 });
+      await settled("top");
+      $("schematic").scrollLeft = 0; // it could not be scrolled
+      $("show-schematic").click();
+      expect(zoomed()).toBe(zoom);
+      expect($("schematic").scrollLeft).toBe(60);
+    });
+
+    it("fits it when its tab is shown while it is drawn again", async () => {
+      const fitted = zoomed();
+      hideSchematic();
+      await load();
+      await settled("top");
+      expect(zoomed()).toBe("100%"); // nothing to fit it to
+      $("set-gate-level").click();
+      await vi.waitFor(() => expect($("schematic").childElementCount).toBe(0), { interval: 0 });
+      $("show-schematic").click();
+      await settled("top");
+      expect(zoomed()).toBe(fitted);
+    });
+  });
+
+  describe("two moves at once", () => {
+    // Each starts at `top`; the first is answered only after the second.
+    const second = [
+      { then: "a tree click", next: () => tree("top.v"), to: "top.v", bar: "top / v" },
+      { then: "a box drill", next: () => drill("v"), to: "top.v", bar: "top / v" },
+      { then: "a breadcrumb click", next: () => crumb(0), to: "top", bar: "top" },
+      { then: "Show in schematic", next: () => show("top.v.x"), to: "top.v", bar: "top / v" },
+    ];
+    const pairs = [
+      { one: "a tree click", first: () => tree("top.u") },
+      { one: "a box drill", first: () => drill("u") },
+      { one: "Show in schematic", first: () => show("top.u") },
+    ].flatMap((a) => second.map((b) => ({ ...a, ...b })));
+    it.each(pairs)("shows the last one: $one, then $then", async ({ first, next, to, bar }) => {
+      const slow = deferred<unknown>();
+      api.scopeGraph.mockReturnValueOnce(slow.promise);
+      first();
+      next();
+      await settled(to);
+      slow.resolve(graph("top.u"));
+      await flush();
+      await settled(to);
+      expect(crumbs()).toBe(bar);
+      expect(marked()).toBe(to);
+    });
+
+    it("shows the last one when the first is answered first", async () => {
+      const slow = [deferred<unknown>(), deferred<unknown>()];
+      for (const s of slow) api.scopeGraph.mockReturnValueOnce(s.promise);
+      drill("u");
+      drill("v");
+      slow[0].resolve(graph("top.u"));
+      slow[1].resolve(graph("top.v"));
+      await settled("top.v");
+      expect(crumbs()).toBe("top / v");
+    });
+
+    it("shows a scope picked from the new tree while the rest of a load runs", async () => {
+      const slow = deferred<unknown>();
+      api.sourceFiles.mockReturnValueOnce(slow.promise);
+      const calls = api.sourceFiles.mock.calls.length;
+      $("load").click();
+      await vi.waitFor(() => expect(api.sourceFiles.mock.calls.length).toBe(calls + 1));
+      await settled("top");
+      tree("top.u");
+      await settled("top.u");
+      slow.resolve([]);
+      await vi.waitFor(() => expect(($("load") as HTMLButtonElement).disabled).toBe(false));
+      await settled("top.u");
+      expect(crumbs()).toBe("top / u");
+    });
+
+    it("does not complain about a first one that fails late", async () => {
+      const slow = deferred<unknown>();
+      api.scopeGraph.mockReturnValueOnce(slow.promise);
+      show("top.gone.s");
+      tree("top.v");
+      await settled("top.v");
+      const calls = api.scopeGraph.mock.calls.length;
+      slow.reject(notFound("top.gone.s"));
+      await flush();
+      expect(errors()).toEqual([]);
+      expect(crumbs()).toBe("top / v");
+      expect(api.scopeGraph.mock.calls.length).toBe(calls); // it stops looking, too
+    });
+
+    it("shows a scope asked for while a trace was on its way", async () => {
+      $("mode-trace").click();
+      const slow = deferred<unknown>();
+      api.traceGraph.mockReturnValueOnce(slow.promise);
+      show("top.s");
+      tree("top.u");
+      await settled("top.u");
+      slow.resolve(graph("top.v"));
+      await flush();
+      await settled("top.u");
+      expect(crumbs()).toBe("top / u");
+      expect($("mode-hier").classList.contains("active")).toBe(true);
+    });
+
+    it("shows the trace asked for while a scope was on its way", async () => {
+      await trace();
+      const slow = deferred<unknown>();
+      api.scopeGraph.mockReturnValueOnce(slow.promise);
+      $("mode-hier").click();
+      $("mode-trace").click();
+      slow.resolve(graph("top"));
+      await flush();
+      await settled("top.v");
+      expect(crumbs()).toMatch(/^Trace:/);
+    });
+
+    it("does not draw a trace again that is already shown", async () => {
+      await trace();
+      const calls = api.traceGraph.mock.calls.length;
+      $("mode-trace").click();
+      await flush();
+      expect(api.traceGraph.mock.calls).toHaveLength(calls);
+      await settled("top.v");
+    });
+
+    it("shows no scope below the text of an empty trace", async () => {
+      tree("top.u");
+      await vi.waitFor(() => expect($("schematic").childElementCount).toBe(0), { interval: 0 });
+      $("mode-trace").click();
+      await new Promise((r) => setTimeout(r, 50)); // the layout ends
+      expect($("schematic").textContent).toMatch(/^Trace mode/);
+      expect($("schematic").childElementCount).toBe(0);
+    });
+  });
+
+  describe("a new design", () => {
+    const newDesign = { ...scopes };
+    beforeEach(() => {
+      for (const k of Object.keys(scopes)) delete scopes[k];
+      Object.assign(scopes, { new_top: ["new_top.w"] });
+      return () => {
+        delete scopes.new_top;
+        Object.assign(scopes, newDesign);
+      };
+    });
+
+    it("is announced once it is loaded, and not when it fails to load", async () => {
+      const heard: string[] = [];
+      await bus.designLoaded.subscribe((top) => heard.push(top));
+      api.loadDesign.mockRejectedValueOnce("no such model");
+      await load();
+      expect(heard).toEqual([]);
+      api.loadDesign.mockResolvedValueOnce({ ...loaded(), top: "new_top" });
+      await load();
+      expect(heard).toEqual(["new_top"]);
+    });
+
+    it("is where a pop-out starts that was not listening yet, or is reloaded", async () => {
+      Object.assign(scopes, newDesign);
+      await trace();
+      $("pop-schematic").click();
+      await vi.waitFor(() => expect(windows.opened).toHaveBeenCalled());
+      expect(localStorage.getItem("detach:schematic-1:scope")).toBe("top");
+      api.loadDesign.mockResolvedValueOnce({ ...loaded(), top: "new_top" });
+      await load();
+      expect(localStorage.getItem("detach:schematic-1:scope")).toBe("new_top");
+      expect(localStorage.getItem("detach:schematic-1:trace")).toBeNull();
+    });
+
+    it("takes the old drawing off the canvas, also when its top cannot be shown", async () => {
+      Object.assign(scopes, newDesign);
+      await trace();
+      api.scopeGraph.mockRejectedValue("no answer");
+      api.loadDesign.mockResolvedValueOnce({ ...loaded(), top: "new_top" });
+      await load();
+      expect(errors()).toEqual(["could not show new_top: no answer"]);
+      expect($("schematic").childElementCount).toBe(0);
+      expect(crumbs()).toBe("");
+      $("pop-schematic").click(); // there is nothing to pop out
+      await flush();
+      expect(windows.opened).not.toHaveBeenCalled();
+    });
+
+    it("does not show a scope of the old one while its tree is fetched", async () => {
+      const [scope, hierarchy] = [deferred<unknown>(), deferred<unknown>()];
+      api.scopeGraph.mockReturnValueOnce(scope.promise);
+      tree("top.u");
+      api.hierarchyTree.mockReturnValueOnce(hierarchy.promise);
+      api.loadDesign.mockResolvedValueOnce({ ...loaded(), top: "new_top" });
+      $("load").click();
+      await vi.waitFor(() => expect(api.hierarchyTree.mock.lastCall![0]).toBe("new_top"));
+      scope.resolve({ root: "top.u", nodes: [box("top.u.old", 1)], edges: [] });
+      await flush();
+      expect(crumbs()).toBe("");
+      hierarchy.resolve({ label: "new_top", path: "new_top", expandable: false, children: [] });
+      await settled("new_top");
+    });
+
+    it("is fitted, whatever the zoom of a scope with the same path was", async () => {
+      Object.assign(scopes, newDesign);
+      const fitted = zoomed();
+      $("zoom-in").click();
+      tree("top.v");
+      await settled("top.v");
+      await load();
+      await settled("top");
+      expect(zoomed()).toBe(fitted);
+    });
+
+    describe("in a schematic pop-out", () => {
+      const heardOf = (top: string) => void bus.designLoaded.publish(top);
+      /** Boot a pop-out that shows `top.u` of the old design, or a trace from there. */
+      async function enter(steps?: object[]) {
+        Object.assign(scopes, newDesign);
+        localStorage.setItem("detach:schematic-1:scope", "top.u");
+        if (steps) localStorage.setItem("detach:schematic-1:trace", JSON.stringify({ steps }));
+        await bootPage("index.html?pane=schematic&win=schematic-1");
+        await settled(steps ? "top.v" : "top.u");
+        sizeCanvas();
+        for (const k of Object.keys(newDesign)) delete scopes[k];
+      }
+
+      it("replaces the old one", async () => {
+        await enter();
+        $("notice-list").append(document.createElement("div")); // about the old design
+        heardOf("new_top");
+        await settled("new_top");
+        expect(crumbs()).toBe("new_top");
+        expect($("notice-list").childElementCount).toBe(0);
+        api.probeNode.mockResolvedValue(null);
+        $("schematic")
+          .querySelector(".box")!
+          .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+        await vi.waitFor(() => expect(api.probeNode).toHaveBeenCalled());
+        expect(api.probeNode.mock.lastCall!.slice(0, 2)).toEqual(["new_top.w", "new_top"]);
+      });
+
+      it("ends a trace of the old one, which cannot be drawn again", async () => {
+        await enter([{ path: "top.s", dir: "in" }]);
+        heardOf("new_top");
+        await settled("new_top");
+        expect(crumbs()).toBe("new_top");
+        api.traceGraph.mockClear();
+        $("mode-trace").click();
+        await flush();
+        expect(api.traceGraph).not.toHaveBeenCalled();
+        $("mode-hier").click();
+        await settled("new_top");
+      });
+
+      it("wins over a move in the old one", async () => {
+        await enter();
+        const slow = deferred<unknown>();
+        api.scopeGraph.mockReturnValueOnce(slow.promise);
+        crumb(0);
+        heardOf("new_top");
+        await settled("new_top");
+        slow.resolve({ root: "top", nodes: [box("top.old", 1)], edges: [] });
+        await flush();
+        await settled("new_top");
+        expect(crumbs()).toBe("new_top");
+      });
+
+      it("goes from a trace to the scope it was popped out with", async () => {
+        await enter([{ path: "top.s", dir: "in" }]);
+        Object.assign(scopes, newDesign);
+        $("mode-hier").click();
+        await settled("top.u");
+        expect(crumbs()).toBe("top / u");
+      });
+    });
+
+    it("leaves a waveform pop-out alone, whose session is its own", async () => {
+      localStorage.setItem(
+        "detach:waveform-1:wave",
+        JSON.stringify({ load: { mode: "model", model: "m", trace: "t", excluded: [], srcRoot: "" } }),
+      );
+      api.loadDesign.mockResolvedValueOnce({ ...loaded(), top: "new_top" });
+      await bootPage("?pane=waveform&win=waveform-1");
+      api.loadDesign.mockClear();
+      api.scopeGraph.mockClear();
+      await bus.designLoaded.publish("other");
+      await flush();
+      expect(api.loadDesign).not.toHaveBeenCalled();
+      expect(api.scopeGraph).not.toHaveBeenCalled();
+      expect($("wave-picker-tree").textContent).toContain("new_top");
+    });
+  });
+});
+
 describe("wire labels (#355)", () => {
   async function draw(graph: object) {
     api.scopeGraph.mockResolvedValue(graph);
@@ -705,6 +1214,7 @@ describe("expanding a trace (#347)", () => {
     await load();
     await drawn();
     for (let i = 0; i < 5; i++) $("zoom-in").click();
+    const scope = onScreen(0, 0);
     await start(wired([driver(), seed(), reader()]));
     const svg = $("schematic").querySelector("svg")!;
     expect(Number(svg.getAttribute("width"))).toBeLessThanOrEqual(pane.w);
@@ -719,7 +1229,7 @@ describe("expanding a trace (#347)", () => {
     $("mode-hier").click();
     await vi.waitFor(() => expect(labels()).toEqual([]));
     await drawn();
-    expect(onScreen(0, 0)).toEqual({ x: 0, y: 0 });
+    expect(onScreen(0, 0)).toEqual(near(scope));
     $("zoom-in").click();
     await answer(wired([driver(), seed(), reader()]), () => $("mode-trace").click());
     expect(Number($("schematic").querySelector("svg")!.getAttribute("width"))).toBeLessThanOrEqual(

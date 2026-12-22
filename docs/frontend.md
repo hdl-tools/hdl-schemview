@@ -25,7 +25,8 @@ Each `.tab-group` has a `.tabbar`; a tab's own controls ride in a per-tab `.tab-
 
 `activateTab(panelId)` toggles `.active` within a group **and redraws the now-visible
 view** — schematic and waveform containers have zero size while hidden, so
-`refreshSchematic` re-fits a `schematicDirty` schematic and `redrawTracks` re-paints the
+`refreshSchematic` gives a schematic drawn meanwhile (`schematicDirty`) its saved view, or
+fits it, and `redrawTracks` re-paints the
 canvas. The Schematic and Waveform tab buttons start `hidden`; `activateTab` un-hides one
 when it is activated, so the toolbar buttons and cross-probe actions reveal the on-demand
 views.
@@ -51,6 +52,9 @@ drill); one `subscribe(handleSelection)` in `main.ts` drives the panes.
   | `source` | Main window only |
   | `schematic`, `waveform` | An **addressed** selection drives exactly the window whose `self` label equals `dest` (main is addressable as `"main"`); a **broadcast** drives only main's own pane. A pop-out never follows a broadcast, and never follows another pop-out |
 
+A second channel, `designLoaded`, carries the top scope of a design that main has just
+loaded, for the windows that share its session (see [Detached panes](#detached-panes)).
+
 Pure builders `crossProbeSelection` / `scopeSelection` (both taking an optional `dest`),
 plus `paneModeOf` and `ownsSelection`, are unit-tested.
 
@@ -67,10 +71,15 @@ full-window.
   is no handover.
 - A waveform window's `selfLabel` **is** its backend `session_id`, so it loads and queries
   its own trace of the same design. Main drops a pane's session on `tauri://destroyed`.
+- A schematic window uses **main's** session, so its design is replaced when main loads
+  another or elaborates it anew. It then hears `designLoaded`, drops all it kept of the old
+  design (`resetDesignState`) and shows the new top, as main does (#354). A waveform window
+  keeps its session, and with it the design and lanes it was opened with.
 - State is seeded from `localStorage` per label: `detach:<label>:scope` (a schematic
   pane's scope), `detach:<label>:wave` (a `WaveSnapshot`), and `detach:<label>:trace`
   (`{steps}`). A trace pop-out needs **both** trace and scope keys — the trace it shows and
-  the scope its Hierarchy button falls back to. Reading either back (`decodeWave`,
+  the scope its Hierarchy button falls back to. A load sets the schematic keys to the new top,
+  for a window that is still starting or is reloaded. Reading either back (`decodeWave`,
   `decodeTraceSteps`) leaves out what is malformed, so a stale or hand-edited snapshot
   costs a lane or a step rather than the window.
 - A `WaveSnapshot` names the lanes but **not their values**: storage holds a few MB, and
@@ -94,6 +103,22 @@ full-window.
   explicit `body.detached-waveform` escape hatch.
 
 ## Schematic pane
+
+### Moving between scopes (#354)
+
+Every move ends in `drawScope`: `setScope` (tree, box drill, breadcrumb, Hierarchy button)
+fetches one scope, and `showInSchematic` tries the enclosing scopes from the inside out.
+
+- **Nothing changes until the backend has answered.** `drawScope` then changes the graph,
+  the breadcrumb, the tree highlight and the mode together. A scope that can't be opened is
+  logged, and the schematic stays as it is.
+- **The last request wins.** Scopes and traces take their number from one counter, `navGen`,
+  and an answer that is no longer the latest is dropped. So is a failure, which concerns
+  nothing the user still waits for. `schemGen` does the same for the layout that follows.
+- `viewCache` holds the zoom and scroll position each scope was left with, and
+  `rememberCurrentView` fills it when a scope makes way for another or for a trace, or its tab
+  is hidden. It skips a scope that is still being laid out, as the zoom is not its own then,
+  and a hidden pane, which has no scroll position.
 
 ### Rendering
 
@@ -199,7 +224,7 @@ A `Hierarchy | Trace` segmented control in the schematic `.tab-aux`, wired from 
   own webview and so its own JS context. They are deliberately not persisted globally,
   since a restored mode with no steps is an empty canvas.
 - `renderTrace` sends the whole step list to `api.traceGraph` on every change (the backend
-  re-derives rather than merges, so there is nothing to keep in sync) behind a `traceGen`
+  re-derives rather than merges, so there is nothing to keep in sync) behind the `navGen`
   staleness token. Only the first drawing of a trace is fitted to the pane.
 - **An expansion keeps the clicked pin where it is on screen (#347)**, and the zoom with it.
   The layout moves every box, so restoring the scroll position would not do. `pinPoints`
@@ -218,7 +243,7 @@ A `Hierarchy | Trace` segmented control in the schematic `.tab-aux`, wired from 
 - `startTrace(path, dir)` **replaces** the list in hierarchy mode and **extends** it in
   trace mode — "Trace from here" means *this* signal, not this signal plus someone else's
   earlier walk.
-- `setScope` is the **single** choke point where trace mode ends, covering the tree jump,
+- `drawScope` is the **single** choke point where trace mode ends, covering the tree jump,
   a breadcrumb click and a box drill alike. The step list survives it, so Trace restores
   the walk.
 - The breadcrumb doubles as the trace bar — same bar, same click-to-rewind, with a
@@ -260,9 +285,8 @@ in main. It also focuses the signal in the schematic itself. In trace mode it ex
 signal instead of appending a lane, and rows are never dimmed there, because
 trace-presence has no bearing on traceability.
 
-`refreshSchemPalette()` is called by both `setScope` **and** the `showInSchematic`
-cross-probe drill (which bypasses `setScope`), guarded by a `paletteGen` token so a slow
-`scopeSignals` for an old scope cannot clobber a newer one.
+`refreshSchemPalette()` is called by `drawScope` and `renderTrace`, guarded by a
+`paletteGen` token so a slow `scopeSignals` for an old scope cannot clobber a newer one.
 
 ## Waveform pane
 
@@ -403,11 +427,11 @@ not the file's bytes (#344). `splitLines` ends a line exactly where the backend 
 
 **Source state is per design.** File numbers are reused between designs, so once the
 backend has swapped designs, `load()` calls `resetDesignState`: it empties `state.source`,
-both panes and the files they show, the pickers, the selection and the trace steps. It also
-bumps `designGen`, which a source fetch or source right-click checks after each `await`, so
-an answer that belongs to the replaced design is dropped. A **failed** load resets nothing:
-the backend replaces its session only on success, so the old design is still the one being
-queried.
+both panes and the files they show, the pickers, the schematic with its breadcrumb and saved
+views, the selection and the trace steps. It also bumps `designGen`, which a source fetch or
+source right-click checks after each `await`, so an answer that belongs to the replaced
+design is dropped. A **failed** load resets nothing: the backend replaces its session only on
+success, so the old design is still the one being queried.
 
 **The window stays live during a load.** A model, a trace or a source file is read in the
 background, so the user can act in between and answers can arrive out of order:

@@ -1,6 +1,6 @@
-// bus.ts — the single selection channel (#18). Cross-pane coordination
-// (schematic ↔ source ↔ waveform, and tree → schematic) flows through one
-// publish/subscribe bus instead of direct calls, so the same wiring drives the
+// bus.ts — the single selection channel (#18), and the news of a loaded design (#354).
+// Cross-pane coordination (schematic ↔ source ↔ waveform, and tree → schematic) flows
+// through one publish/subscribe bus instead of direct calls, so the same wiring drives the
 // panes whether they share one window or are detached into their own (Tauri
 // multi-window, #18 PR2). The transport is Tauri's app-global emit/listen when
 // running inside the webview, and a module-local fan-out otherwise (browser dev
@@ -114,34 +114,38 @@ export type Unsubscribe = () => void;
 // same-window cross-probing still works without the IPC bridge.
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-// Local-transport subscribers (browser dev / tests), delivered to synchronously.
-const localSubs = new Set<(sel: Selection) => void>();
-
-// Publish a selection to every window's subscriber (Tauri) or every local
-// subscriber (browser/tests). Never rejects — a transport failure is logged, not
-// thrown, so a fire-and-forget caller can't leak an unhandled rejection.
-export async function publish(sel: Selection): Promise<void> {
-  try {
-    if (inTauri) {
-      const { emit } = await import("@tauri-apps/api/event");
-      await emit(SELECT_EVENT, sel);
-    } else {
-      for (const fn of localSubs) fn(sel);
-    }
-  } catch (e) {
-    console.warn("selection publish failed:", e);
-  }
+// One event, sent to every window (Tauri) or within this one (browser dev / tests).
+function channel<T>(event: string) {
+  const localSubs = new Set<(payload: T) => void>();
+  return {
+    // Never rejects — a transport failure is logged, not thrown, so a fire-and-forget
+    // caller can't leak an unhandled rejection.
+    async publish(payload: T): Promise<void> {
+      try {
+        if (inTauri) {
+          const { emit } = await import("@tauri-apps/api/event");
+          await emit(event, payload);
+        } else {
+          for (const fn of localSubs) fn(payload);
+        }
+      } catch (e) {
+        console.warn(`${event} publish failed:`, e);
+      }
+    },
+    // On Tauri this also receives what other windows send. Returns an unsubscribe handle.
+    async subscribe(handler: (payload: T) => void): Promise<Unsubscribe> {
+      if (inTauri) {
+        const { listen } = await import("@tauri-apps/api/event");
+        return await listen<T>(event, (e) => handler(e.payload));
+      }
+      localSubs.add(handler);
+      return () => localSubs.delete(handler);
+    },
+  };
 }
 
-// Subscribe to selections; returns an unsubscribe handle. On Tauri this listens on
-// the app-global event, so it also receives selections emitted by other windows.
-export async function subscribe(
-  handler: (sel: Selection) => void,
-): Promise<Unsubscribe> {
-  if (inTauri) {
-    const { listen } = await import("@tauri-apps/api/event");
-    return await listen<Selection>(SELECT_EVENT, (e) => handler(e.payload));
-  }
-  localSubs.add(handler);
-  return () => localSubs.delete(handler);
-}
+export const { publish, subscribe } = channel<Selection>(SELECT_EVENT);
+
+// Says that the main session has a new design (#354), and names its top scope. The main
+// window sends it, for the windows that share that session.
+export const designLoaded = channel<string>("xprobe:design-loaded");

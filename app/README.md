@@ -27,7 +27,7 @@ app/
     main.ts            all panes, app state, and the only DOM outside tree.ts
     api.ts             typed wrappers over the Tauri commands
     types.ts           DTO interfaces mirroring the Rust serde types
-    bus.ts             the single cross-pane selection channel     [unit-tested]
+    bus.ts             cross-pane selections, news of a load       [unit-tested]
     elk.ts             SchematicGraph -> ELK graph (elkjs layout)  [unit-tested]
     tree.ts            hierarchy-tree factory (window tree + pickers) [happy-dom]
     wave.ts            waveform geometry, groups, canvas drawing   [unit-tested]
