@@ -107,6 +107,8 @@ Notes on the `release` job:
 - **`permissions: contents: write` is job-level.** The workflow default stays
   `read`, so `build` and `bundle` — which run on every PR — never hold a write
   token.
+- **`bundle` compiles without the Rust build cache on a tag**, so nothing that another run
+  left in it reaches a release (#350).
 - It selects assets by extension (`.exe`, `.AppImage`, `.deb`, `.rpm`, `.dmg`)
   rather than uploading the bundle trees: macOS's `.app` alone is a directory of
   thousands of files.

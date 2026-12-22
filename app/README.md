@@ -76,7 +76,7 @@ crates behind it are in [`../docs/architecture.md`](../docs/architecture.md).
 
 ## Develop / run
 
-Prereqs: Rust, Node 20+, and on Linux the Tauri deps
+Prereqs: Rust, Node 22.12+, and on Linux the Tauri deps
 (`libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev librsvg2-dev
 libayatana-appindicator3-dev`).
 

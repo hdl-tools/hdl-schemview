@@ -8,6 +8,7 @@
 {
   lib,
   buildNpmPackage,
+  importNpmLock,
   version,
 }:
 
@@ -30,17 +31,10 @@ buildNpmPackage {
     ];
   };
 
-  # app/package-lock.json is committed and resolves entirely to registry.npmjs.org,
-  # so fetchNpmDeps covers it with no vendoring workaround. Regenerate with:
-  #   nix run nixpkgs#prefetch-npm-deps -- app/package-lock.json
-  npmDepsHash = "sha256-SYns3M+u30NMAlL8ggz0gkAYKpQzyUtuWo4UipfVYF8=";
-
-  # No ESBUILD_BINARY_PATH override. The usual nixpkgs workaround points vite at
-  # the nixpkgs esbuild, but esbuild's install.js asserts the binary's version
-  # equals the one package.json pins — nixpkgs ships 0.25.5 against vite 5's
-  # 0.21.5, so the override fails the build outright. It is also unnecessary:
-  # fetchNpmDeps vendors @esbuild/linux-x64, and esbuild's binaries are static Go,
-  # so they run unpatched.
+  # Fetches each package by the hash in app/package-lock.json. An `npmDepsHash` here
+  # would have to be updated after every npm update (#350).
+  npmDeps = importNpmLock { npmRoot = ../app; };
+  npmConfigHook = importNpmLock.npmConfigHook;
 
   # package.json: "build": "tsc && vite build". `npm test` (vitest) is deliberately
   # not run — app.yml gates it on every PR, and this output is not a gate

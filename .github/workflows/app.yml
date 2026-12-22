@@ -76,7 +76,7 @@ jobs:
         # on both OSes (no PowerShell line-continuation differences).
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Linux needs webkit/gtk; Windows ships WebView2 + Rust-MSVC preinstalled.
       - name: Install Tauri Linux deps
@@ -89,13 +89,13 @@ jobs:
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: app/src-tauri
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Frontend (install / test / build)
         working-directory: app
@@ -171,7 +171,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Two distinct failures, both silent without this (#248):
       #
@@ -221,13 +221,15 @@ jobs:
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      # A release is compiled from nothing, so no build output of another run gets into it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
         with:
           workspaces: app/src-tauri
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Install frontend deps
         working-directory: app
@@ -244,7 +246,7 @@ jobs:
       - name: Cache WebView2 fixed runtime
         if: runner.os == 'Windows'
         id: webview2
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: app/src-tauri/webview2-runtime
           key: webview2-fixed-${{ hashFiles('app/src-tauri/tauri.offline.conf.json') }}-${{ vars.WEBVIEW2_CAB_URL }}
@@ -370,7 +372,7 @@ jobs:
         if: runner.os == 'Linux'
         run: .github/scripts/linux-package-smoke.sh rpm
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: hdl-schemview-bundle-${{ matrix.os }}
@@ -399,7 +401,7 @@ jobs:
     steps:
       # No checkout: nothing here needs the repo, and GH_REPO gives `gh` its
       # target without a git remote to infer one from.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
 
