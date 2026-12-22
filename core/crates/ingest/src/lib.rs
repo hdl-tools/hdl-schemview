@@ -20,7 +20,9 @@ use svxprobe_model::{Design, Document, Node, NodeKind};
 /// * v1 — initial rkyv cache.
 /// * v2 — `Document` gained `name_refs` (#225); the archived layout changed, so a
 ///   v1 archive would deserialize garbage and must miss.
-pub const RKYV_FORMAT_VERSION: u32 = 2;
+/// * v3 — same layout, but validation gained the node-id order check (#304). A hit
+///   skips validation, so archives written before the check must miss.
+pub const RKYV_FORMAT_VERSION: u32 = 3;
 
 /// Hidden directory, beside the model JSON, holding derived rkyv load caches.
 const CACHE_DIR: &str = ".schemview_data";
@@ -323,7 +325,15 @@ fn validate(doc: &Document) -> Result<()> {
         doc.schema_version
     );
     let n = doc.nodes.len() as u32;
-    for node in &doc.nodes {
+    for (i, node) in doc.nodes.iter().enumerate() {
+        // `Design::node` and `path_index` both use an id as a position (#304).
+        anyhow::ensure!(
+            node.id as usize == i,
+            "node {} ('{}') is at position {}; ids must match document order",
+            node.id,
+            node.path,
+            i
+        );
         if let Some(p) = node.parent {
             anyhow::ensure!(p < n, "node {} has out-of-range parent {}", node.id, p);
         }
@@ -438,6 +448,17 @@ mod tests {
     fn rejects_bad_refs() {
         let bad = DOC.replace("\"children\":[1]", "\"children\":[99]");
         assert!(from_slice(bad.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn rejects_node_ids_out_of_document_order() {
+        // Ids are used as positions, so a swapped pair would resolve to the wrong node.
+        let bad = DUAL_NODE
+            .replace("\"id\":1", "\"id\":9")
+            .replace("\"id\":2", "\"id\":1")
+            .replace("\"id\":9", "\"id\":2");
+        let err = from_slice(bad.as_bytes()).err().expect("must be rejected");
+        assert!(err.to_string().contains("document order"), "{err}");
     }
 
     // A Port and its same-path backing Net/Var is the legitimate dual-node pattern

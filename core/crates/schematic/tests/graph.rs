@@ -1608,10 +1608,10 @@ fn a_net_with_a_second_driver_is_not_tied() {
     let doc = TIED_NET_DOC
         .replace(r#""children":[1,2,3,4,5]"#, r#""children":[1,2,3,4,5,6]"#)
         .replace(
-            r#"{"id":5,"kind":"Net""#,
-            r#"{"id":6,"kind":"Comb","name":"$comb6","path":"u.$comb6","parent":0,
-         "children":[],"symbol_key":"u.$comb6"},
-        {"id":5,"kind":"Net""#,
+            r#""symbol_key":"u.n"}"#,
+            r#""symbol_key":"u.n"},
+        {"id":6,"kind":"Comb","name":"$comb6","path":"u.$comb6","parent":0,
+         "children":[],"symbol_key":"u.$comb6"}"#,
         )
         .replace(
             r#"{"id":2,"port":4,"endpoint":2,"dir":"out"}"#,
