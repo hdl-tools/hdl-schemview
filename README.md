@@ -12,12 +12,15 @@
 
 - **Source** — the SystemVerilog text (file:line:col, lexical scopes).
 - **Schematic** — a generated, navigable diagram of the elaborated design.
-- **Waveform** — simulation traces (VCD/FST/GHW, with user-supplied readers for others).
+- **Waveform** — simulation traces (VCD/FST/GHW; user-supplied readers for others are planned).
 
-Click a signal in any view and the other two jump to the corresponding object. Here is
-the signal highlighted above, shown in source with one right-click:
+Right-click a signal in the source or the schematic to show it in the other view or add
+it to the waveform. Here is the signal highlighted above after choosing **Show in source**:
 
 ![The source pane with the declaration of "valid" highlighted, above the same waveform](docs/images/source-waveform.png)
+
+Going the other way, from a waveform signal to its source and schematic, works in the
+`svxprobe` command line ([Try it](#try-it)) but has no gesture in the app yet.
 
 The commercial equivalents are Synopsys Verdi and Cadence Indago; we are **not**
 matching their breadth. We are building a focused, open, RTL-level tool by
@@ -28,7 +31,7 @@ composing existing best-in-class components.
 1. **Full SystemVerilog elaboration** — via [slang](https://github.com/MikePopoloski/slang) (IEEE 1800-2023, through elaboration).
 2. **Scalable visualization** — hierarchical, on-demand schematics that survive a real SoC.
 3. **Accurate source / schematic / waveform cross-probing** — lookups against one elaborated model, not heuristics.
-4. **VCD, FST & GHW support plus user-brought plugins** — built-in [wellen](https://github.com/ekiwi/wellen); user readers (e.g. FSDB) load out-of-process so no proprietary bits ship.
+4. **VCD, FST & GHW support plus user-brought plugins** — built-in [wellen](https://github.com/ekiwi/wellen); user readers (e.g. FSDB) will load out-of-process so no proprietary bits ship (Phase 5, not built yet).
 
 ## The one principle that governs the design
 
@@ -86,7 +89,7 @@ flowchart LR
 
 Green is done, blue is active, dashed is open.
 
-### Measured, not promised
+### Measured numbers
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/numbers-dark.svg">
