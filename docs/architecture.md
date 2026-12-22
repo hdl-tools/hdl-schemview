@@ -59,6 +59,8 @@ result. Shapes are in [data-model.md](data-model.md).
 
 JSON → `Design` deserialization plus referential-integrity validation (node ids in
 document order, reference ranges and within-scope name uniqueness, whitelisting the port/backing-net dual-node pattern).
+A scope here is the parent node plus the path without its last segment, so same-named locals of
+two *named* procedural blocks load as separate nodes (#322).
 
 Two on-disk caches live under `<model dir>/.schemview_data/`:
 
