@@ -472,7 +472,7 @@ persistence**: flattening `HashMap<NodeId, Vec<u32>>` to CSR took its build from
 `RKYV_FORMAT_VERSION` bump invalidating every cache, a bigger archive, and a staleness
 guard. So the CSR shipped and the archiving did not.
 
-The same logic is what makes `path_index` hard: at 59.5% it is the biggest term, but it is
+The same logic is what made `path_index` hard: at 59.5% it was the biggest term, but it was
 `HashMap<String, …>`, and deserializing an archived one still allocates every key and
 rehashes it. Its share also *grows* with scale (44% at 100K → 60% at 1M) as paths lengthen
 with depth. Recovering it is a data-structure question, not a serialization one — answered
@@ -493,8 +493,11 @@ by #304, below. `src_index` is not worth pursuing at 4.8%.
 | matcher, 100K signals (first launch only, #153) | 101–111 ms | 132–192 ms |
 
 **The trade is deliberate:** a lookup now touches a node and its string instead of a key
-owned by the map, so it is 2–4x slower. Load saves ~300 ms at 1M; the only bulk caller, the
-matcher, gives back 30–80 ms of that, once, because its result is cached.
+owned by the map, so it is 2–4x slower. Load saves ~300 ms at 1M; the matcher gives back
+30–80 ms of that, once, because its result is cached. Schematic traversal also looks paths up
+per signal, so `nav` was compared too (median of 5): `cone_with` is unchanged (4.69 → 4.73 ms
+on `golden`, 4.53 → 4.62 ms at 1M), and `scope_graph` on `golden` moves 0.68 → 0.79 ms at p50
+and 1.16 → 1.12 ms at p95.
 
 The options #304 listed were prototyped on the same data. Build at 1M: `HashMap<String>`
 567 ms, `HashMap<&str>` 438 ms, sorted ids 299 ms, flat table 128 ms. Sorted ids also made

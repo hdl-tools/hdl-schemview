@@ -20,7 +20,9 @@ use svxprobe_model::{Design, Document, Node, NodeKind};
 /// * v1 — initial rkyv cache.
 /// * v2 — `Document` gained `name_refs` (#225); the archived layout changed, so a
 ///   v1 archive would deserialize garbage and must miss.
-pub const RKYV_FORMAT_VERSION: u32 = 2;
+/// * v3 — same layout, but validation gained the node-id order check (#304). A hit
+///   skips validation, so archives written before the check must miss.
+pub const RKYV_FORMAT_VERSION: u32 = 3;
 
 /// Hidden directory, beside the model JSON, holding derived rkyv load caches.
 const CACHE_DIR: &str = ".schemview_data";
