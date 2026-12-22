@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use svxprobe_model::{Design, NodeId, NodeKind};
 
-use crate::{has_kind, is_parameter_path, pick_node};
+use crate::{block, has_kind, is_parameter_path, pick_node};
 
 /// True for an unnamed generate segment like `genblk1` (digits after `genblk`).
 pub(crate) fn is_genblock(seg: &str) -> bool {
@@ -81,10 +81,13 @@ impl<'d> GenblkFallback<'d> {
         if pending.is_empty() {
             return fallback;
         }
-        // The parents are wanted too, for `interface_view`.
+        // Their scopes are wanted too, for `interface` and `scopes`.
         let wanted: HashSet<Cow<str>> = pending
             .iter()
-            .flat_map(|p| [Some(*p), p.rsplit_once('.').map(|(scope, _)| scope)])
+            .flat_map(|p| {
+                let parent = p.rsplit_once('.').map(|(scope, _)| scope);
+                [Some(*p), parent, block::generate_scope(p)]
+            })
             .flatten()
             .map(flatten)
             .collect();
@@ -125,16 +128,36 @@ impl<'d> GenblkFallback<'d> {
         self.resolve(scope, |p| has_kind(self.design, p, NodeKind::Interface))
     }
 
+    /// The model's generate blocks that a trace scope could be, the levels the simulator
+    /// may have added left out. The scope as written is one of them if the model has it.
+    pub(crate) fn scopes(&self, scope: &str) -> Vec<&'d str> {
+        self.candidates(scope, |p| has_kind(self.design, p, NodeKind::GenBlock))
+            .collect()
+    }
+
     /// The only accepted model path that has levels `path` lacks, or lacks levels only
     /// `path` has. Not both: `genblk1.x` and `genblk2.x` are different signals.
     fn resolve(&self, path: &str, accept: impl Fn(&str) -> bool) -> Option<&'d str> {
-        let paths = self.by_flat.get(&flatten(path))?;
-        let required = required_levels(self.design, path);
-        let mut hits =
-            paths.iter().copied().filter(|p| accept(p)).filter(|p| {
-                is_subpath(path, p) || (is_subpath(p, path) && is_subpath(&required, p))
-            });
+        let mut hits = self.candidates(path, accept);
         let hit = hits.next()?;
         hits.next().is_none().then_some(hit)
+    }
+
+    /// The accepted model paths that `path` could be, by the rule of `resolve`.
+    fn candidates<'a>(
+        &'a self,
+        path: &'a str,
+        accept: impl Fn(&str) -> bool + 'a,
+    ) -> impl Iterator<Item = &'d str> + 'a {
+        let required = required_levels(self.design, path);
+        self.by_flat
+            .get(&flatten(path))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |p| accept(p))
+            .filter(move |p| {
+                is_subpath(path, p) || (is_subpath(p, path) && is_subpath(&required, p))
+            })
     }
 }

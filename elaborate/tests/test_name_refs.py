@@ -155,3 +155,15 @@ def test_out_of_scope_symbol_is_stored_absolute(tmp_path: Path) -> None:
     ]
     assert hits, model["name_refs"]
     assert all(r["rel"].startswith("/") and r["class"] == "param" for r in hits)
+
+
+def test_unnamed_block_locals_resolve_to_their_own_block(tmp_path: Path) -> None:
+    """#322: each use of a local names the variable of its own block."""
+    model = _model(
+        tmp_path,
+        "  input logic clk, input logic [3:0] a, output logic [3:0] q);\n"
+        "  always_ff @(posedge clk) begin int tmp; tmp = a; end\n"
+        "  always_ff @(posedge clk) begin int tmp; q <= tmp; end",
+    )
+    rels = [rel for text, _, rel in _spans(model, tmp_path) if text == "tmp"]
+    assert rels == ["$blk1.tmp"] * 2 + ["$blk2.tmp"] * 2

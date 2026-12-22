@@ -86,14 +86,15 @@ def _walk_blocks(sym: Any) -> Iterator[Any]:
         yield from _walk_blocks(child)
 
 
-def _written_symbols(block: Any) -> dict[str, Any]:
-    """Map hierarchical path -> value symbol for everything `block` assigns.
+def _written_symbols(block: Any) -> dict[tuple[str, Any], Any]:
+    """Map (hierarchical path, declaration site) -> value symbol for everything `block`
+    assigns. The path alone is not enough: locals of unnamed blocks share it (#322).
 
     Catches both ordinary procedural assignments and the memory argument of
     ``$readmem*`` system tasks, which slang represents as an assignment to that
     argument.
     """
-    out: dict[str, Any] = {}
+    out: dict[tuple[str, Any], Any] = {}
 
     def collect(node: Any) -> None:
         k = _kind_name(node)
@@ -101,7 +102,8 @@ def _written_symbols(block: Any) -> dict[str, Any]:
             s = getattr(node, "symbol", None)
             p = getattr(s, "hierarchicalPath", None)
             if s is not None and p:
-                out[p] = s
+                loc = getattr(s, "location", None)
+                out[(p, (loc.buffer, loc.offset) if loc is not None else None)] = s
 
     def cb(node: Any) -> None:
         if "Assignment" in _kind_name(node):
@@ -136,17 +138,17 @@ def lint_compilation(
 ) -> list[Finding]:
     """Report symbols written by ``always_ff`` together with any other process."""
     root = comp.getRoot()
-    # path -> {"kinds": [procedure kinds], "symbol": value symbol}
-    writers: dict[str, dict[str, Any]] = {}
+    # (path, site) -> {"kinds": [procedure kinds], "symbol": value symbol}
+    writers: dict[tuple[str, Any], dict[str, Any]] = {}
     for top in root.topInstances:
         for block in _walk_blocks(top):
             kind = _proc_kind(block)
-            for path, sym in _written_symbols(block).items():
-                rec = writers.setdefault(path, {"kinds": [], "symbol": sym})
+            for key, sym in _written_symbols(block).items():
+                rec = writers.setdefault(key, {"kinds": [], "symbol": sym})
                 rec["kinds"].append(kind)
 
     findings: list[Finding] = []
-    for path, rec in writers.items():
+    for (path, _), rec in writers.items():
         kinds: list[str] = rec["kinds"]
         # The always_ff single-driver rule: illegal if an always_ff block writes
         # the symbol AND any other process (initial/$readmem, always, a second

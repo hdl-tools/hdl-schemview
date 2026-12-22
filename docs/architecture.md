@@ -60,7 +60,7 @@ result. Shapes are in [data-model.md](data-model.md).
 JSON → `Design` deserialization plus referential-integrity validation (node ids in
 document order, reference ranges and within-scope name uniqueness, whitelisting the port/backing-net dual-node pattern).
 A scope here is the parent node plus the path without its last segment, so same-named locals of
-two *named* procedural blocks load as separate nodes (#322).
+two procedural blocks load as separate nodes (#322).
 
 Two on-disk caches live under `<model dir>/.schemview_data/`:
 
@@ -98,6 +98,19 @@ the committed fixture is a hard PR gate** — see [fixtures.md](fixtures.md).
   node that another trace signal names exactly. One case stays wrong, because the names
   coincide: in `if (A) if (B) begin … if (C) begin`, Verilator's path for a signal of the
   middle block is the model's path for a same-named signal of the innermost one.
+- **`block.rs` pairs the locals of unnamed procedural blocks** (`UnnamedBlock`, #322). The
+  model numbers such blocks per scope (`$blk1`), Verilator through the whole module
+  (`unnamedblk7`), and the nesting can differ too, so neither is compared. Within one scope
+  and under the same block labels, a name that one block declares is linked. A name that
+  several blocks declare is paired in source order if the trace holds as many of them as
+  the model; otherwise none is linked, because nothing says which one the simulator left
+  out (it drops an `if (0)` block, for example). None is linked either where the order of
+  several is not known (one is in the `else` clause of an assertion or directly in a block
+  Verilator adds, or named and unnamed blocks are mixed), where the name could be a struct
+  member, or where the generate scope is ambiguous. A design that itself uses a name like
+  `unnamedblk1` gets no such links at all.
+  These count as unmatched, so a design with many of them can fall below 95%. Only
+  Verilator's naming is recognised: such locals in another simulator's trace stay unmatched.
 
 ### `xprobe` — `svxprobe-xprobe`
 

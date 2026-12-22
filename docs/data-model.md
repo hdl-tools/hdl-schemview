@@ -47,6 +47,13 @@ And, Or, Xor, Xnor, Nand, Nor, Not, Buf, Add, Sub, Mul, Cmp, Shift, Mux, Const, 
   the enclosing module, so `hierarchy_tree` / `scope_graph` / `scope_signals` reject it and
   a cross-probe onto its path walks *up* to the parent. The predicate is
   `is_navigable_scope`; the test is contents, not the generate keyword.
+- **`Var` also covers the locals of procedural blocks.** A block has no node of its own, so
+  its locals are children of the enclosing module or `GenBlock`, and the path tells the
+  blocks apart: `m.q_reg.i` for `begin : q_reg`, `m.$blk1.i` for an unnamed one. Every
+  unnamed block that declares something gets a `$blkN` segment, numbered from 1 in source
+  order within the scope that holds it (`$elseN` inside the `else` clause of an
+  assertion); a `for (int i …)` loop is such a block (#322).
+  Locals of functions and tasks, and `foreach` indices, are not in the model.
 - **`Memory`** is a memory array (`logic [W-1:0] ram [0:N-1]` — the unpacked-dimension
   `Var`, re-kinded), drawn as a MEMORY glyph. Its addr/din/dout pins come from typed
   `Edge.mem_port` (`MemPort { Addr, Din, Dout }`) edges the harness emits by classifying

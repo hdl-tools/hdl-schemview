@@ -95,3 +95,14 @@ def test_lint_multiple_include_dirs(tmp_path: Path) -> None:
         "endmodule\n"
     )
     assert lint_files([str(src)], top="m", include_dirs=[str(inc_a), str(inc_b)]) == []
+
+
+def test_same_named_locals_are_different_variables() -> None:
+    """#322: locals of unnamed blocks share a slang path, but nothing drives both."""
+    src = (
+        "module m (input logic clk, input logic [3:0] a, output logic [3:0] q, r);\n"
+        "  always_ff @(posedge clk) begin int tmp; tmp = a; q <= tmp; end\n"
+        "  always_ff @(posedge clk) begin int tmp; tmp = a; r <= tmp; end\n"
+        "endmodule\n"
+    )
+    assert lint_source(src) == []

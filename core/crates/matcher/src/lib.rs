@@ -6,6 +6,7 @@
 //! a threshold with zero "mystery" (uncategorized) misses.
 
 mod anchor;
+mod block;
 mod genblk;
 pub mod normalize;
 
@@ -132,7 +133,13 @@ pub fn run_match(design: &mut Design, signals: &[WaveVar], opts: &MatchOptions) 
             _ => None,
         })
         .collect();
+    let in_blocks: HashSet<&str> = pending
+        .iter()
+        .copied()
+        .filter(|p| block::in_block(p))
+        .collect();
     let genblk = GenblkFallback::build(design, &pending, &taken);
+    let block_locals = block::pair_locals(design, &in_blocks, &genblk, &taken);
 
     for (s, (class, exact)) in signals.iter().zip(looked_up) {
         match class {
@@ -141,8 +148,9 @@ pub fn run_match(design: &mut Design, signals: &[WaveVar], opts: &MatchOptions) 
                 mut trail,
             } => {
                 let across_genblk = genblk.leaf(&candidate);
-                let direct_signal =
-                    exact.or_else(|| across_genblk.and_then(|p| pick_node(design, p)));
+                let block_local = block_locals.get(&candidate).copied();
+                let paired = across_genblk.or(block_local);
+                let direct_signal = exact.or_else(|| paired.and_then(|p| pick_node(design, p)));
                 // Resolve via the interface-alias fallback (drop a holder
                 // segment) when the direct path has no node.
                 let alias = if direct_signal.is_some() {
@@ -158,6 +166,8 @@ pub fn run_match(design: &mut Design, signals: &[WaveVar], opts: &MatchOptions) 
                 if let Some(nid) = direct_signal {
                     if across_genblk.is_some() {
                         trail.push(Rule::GenBlockFlatten);
+                    } else if block_local.is_some() {
+                        trail.push(Rule::UnnamedBlock);
                     }
                     report.matched_direct += 1;
                     record_rules(&mut report.rule_counts, &trail);
@@ -168,7 +178,7 @@ pub fn run_match(design: &mut Design, signals: &[WaveVar], opts: &MatchOptions) 
                     record_rules(&mut report.rule_counts, &trail);
                     to_index.push((nid, s.var_ref, true));
                 } else if s.is_parameter
-                    || is_parameter_path(design, across_genblk.unwrap_or(&candidate))
+                    || is_parameter_path(design, paired.unwrap_or(&candidate))
                     || alias
                         .as_deref()
                         .is_some_and(|p| is_parameter_path(design, p))
@@ -255,9 +265,12 @@ fn is_parameter_path(design: &Design, path: &str) -> bool {
 /// A generate level is no holder, so it is never dropped alone: that would link a
 /// block's signal to an outer one of the same name. It goes along with a holder it
 /// encloses (`….genblk1.memory.bus.clk`) when the model has an interface there.
+///
+/// Nothing inside an unnamed procedural block is such a view; dropping its segment would
+/// link a local to a signal of the scope around it (#322).
 fn alias_path(design: &Design, candidate: &str) -> Option<String> {
     let segs: Vec<&str> = candidate.split('.').collect();
-    if segs.len() < 3 {
+    if segs.len() < 3 || block::in_block(candidate) {
         return None;
     }
     let is_view = candidate

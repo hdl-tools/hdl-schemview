@@ -9,6 +9,8 @@
 use svxprobe_model::Design;
 use svxprobe_wave::WaveVar;
 
+use crate::block::in_block;
+
 /// Maximum anchor depth to consider (TB wrappers are rarely deeper).
 const MAX_ANCHOR_DEPTH: usize = 6;
 
@@ -23,7 +25,12 @@ pub fn detect_anchor(design: &Design, signals: &[WaveVar], design_top: &str) -> 
     for s in signals {
         let segs: Vec<&str> = s.full_name.split('.').collect();
         // A signal needs at least one segment beyond the anchor (the var name).
-        let max = segs.len().saturating_sub(1).min(MAX_ANCHOR_DEPTH);
+        let mut max = segs.len().saturating_sub(1).min(MAX_ANCHOR_DEPTH);
+        // The DUT is a module instance, so it is never inside a procedural block. Its
+        // locals resolve under no prefix, and an array of them could outvote the DUT.
+        if let Some(depth) = segs.iter().position(|seg| in_block(seg)) {
+            max = max.min(depth);
+        }
         for depth in 0..=max {
             let prefix: Vec<String> = segs[..depth].iter().map(|s| s.to_string()).collect();
             if seen.insert(prefix.clone()) {

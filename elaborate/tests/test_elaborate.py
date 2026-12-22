@@ -866,9 +866,112 @@ def test_named_block_locals_are_separate_nodes(tmp_path) -> None:
     )
     locals_ = [n for n in m["nodes"] if n["name"] in ("i", "tmp")]
     assert sorted(n["path"] for n in locals_) == [
-        "m.q_reg.i",
-        "m.r_reg.i",
+        "m.q_reg.$blk1.i",  # a loop variable's scope is the loop, an unnamed block
+        "m.r_reg.$blk1.i",
         "m.r_reg.tmp",
         "m.tmp",
     ]
     assert {n["parent"] for n in locals_} == {0}
+
+
+def test_unnamed_block_locals_are_separate_nodes(tmp_path) -> None:
+    """#322: an unnamed block contributes no path segment in slang, so its locals looked
+    like module signals, and same-named ones like one variable. Each block gets a segment
+    of its own, numbered in source order within the scope that holds it."""
+    m = _model_for(
+        "module child (input clk); endmodule\n"
+        "module m (input clk, input [3:0] a, output logic [3:0] q, r, s);\n"
+        "  child i (.clk);\n"
+        "  always_comb begin q = a; end\n"  # declares nothing: not a scope
+        "  always_comb begin for (int i = 0; i < 4; i++) begin int k; k = i; r[i] = a[k]; end end\n"
+        "  always_ff @(posedge clk) begin int tmp; tmp = a; s <= tmp;\n"
+        "    if (a[0]) begin : nm int tmp; tmp = 1; if (a[1]) begin int tmp; tmp = 2; end end end\n"
+        "  for (genvar g = 0; g < 2; g++) begin : gl\n"
+        "    always_ff @(posedge clk) begin int tmp; tmp = a; end\n"
+        "  end\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    locals_ = [n for n in m["nodes"] if n["name"] in ("i", "k", "tmp")]
+    assert [(n["kind"], n["path"]) for n in locals_] == [
+        ("Instance", "m.i"),
+        ("Var", "m.$blk1.i"),
+        ("Var", "m.$blk1.$blk1.k"),
+        ("Var", "m.$blk2.tmp"),
+        ("Var", "m.$blk2.nm.tmp"),
+        ("Var", "m.$blk2.nm.$blk1.tmp"),
+        ("Var", "m.gl[0].$blk1.tmp"),
+        ("Var", "m.gl[1].$blk1.tmp"),
+    ]
+    assert all(n["symbol_key"] == n["path"] for n in locals_)
+
+
+def test_unnamed_block_locals_wire_to_their_own_block(tmp_path) -> None:
+    """#322: two blocks that each use a local `tmp` were both drawn driving the first."""
+    m = _model_for(
+        "module m (input [3:0] a, output logic [3:0] q, r);\n"
+        "  always_comb begin logic [3:0] tmp; tmp = a + 1; q = tmp; end\n"
+        "  always_comb begin logic [3:0] tmp; tmp = a + 2; r = tmp; end\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    path = {n["id"]: n["path"] for n in m["nodes"]}
+    driven = {
+        path[n["id"]]: sorted(
+            path[e["endpoint"]] for e in m["edges"] if e["port"] == n["id"] and e["dir"] == "out"
+        )
+        for n in m["nodes"]
+        if n["kind"] == "Comb"
+    }
+    assert sorted(driven.values()) == [["m.$blk1.tmp", "m.q"], ["m.$blk2.tmp", "m.r"]]
+
+
+def test_foreach_index_does_not_wire_to_a_same_named_signal(tmp_path) -> None:
+    """#322: the index is no model node, but it is not the module's `i` either."""
+    m = _model_for(
+        "module m (input clk, input [3:0] a, input i, output logic [3:0] mem [2]);\n"
+        "  always_ff @(posedge clk) foreach (mem[i]) mem[i] <= a + i;\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    ff = next(n["id"] for n in m["nodes"] if n["kind"] == "FF")
+    path = {n["id"]: n["path"] for n in m["nodes"]}
+    ends = {path[e["endpoint"]] for e in m["edges"] if e["port"] == ff}
+    assert "m.a" in ends and "m.i" not in ends
+
+
+def test_array_method_iterator_does_not_wire_to_a_same_named_signal(tmp_path) -> None:
+    """#322: `x` and the implied `item` belong to the `with` clause, not to the module."""
+    m = _model_for(
+        "module m (input int a [4], input int x, item, output int q, r);\n"
+        "  always_comb q = a.sum(x) with (x + 1);\n"
+        "  always_comb r = a.sum() with (item + 1);\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    comb = {n["id"] for n in m["nodes"] if n["kind"] == "Comb"}
+    path = {n["id"]: n["path"] for n in m["nodes"]}
+    ends = {path[e["endpoint"]] for e in m["edges"] if e["port"] in comb}
+    assert ends == {"m.a", "m.q", "m.r"}
+
+
+def test_blocks_in_an_assertion_else_clause_are_marked(tmp_path) -> None:
+    """#322: Verilator numbers them before the pass clause, against the source order."""
+    m = _model_for(
+        "module m (input clk, input [3:0] a);\n"
+        "  always @(posedge clk) begin\n"
+        "    if (a[0]) begin int x; x = 1; end else begin int x; x = 2; end\n"
+        "    chk: assert (a < 8) begin int x; x = 3; end\n"
+        "      else if (a[1]) begin int x; x = 4; end\n"
+        "  end\n"
+        "  assert property (@(posedge clk) a > 0) else for (int x = 0; x < 2; x++) $display;\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    assert [n["path"] for n in m["nodes"] if n["name"] == "x"] == [
+        "m.$blk1.x",
+        "m.$blk2.x",
+        "m.chk.$blk1.x",
+        "m.chk.$else2.x",
+        "m.$else3.x",
+    ]

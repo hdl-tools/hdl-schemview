@@ -26,7 +26,7 @@ from pyslang import Bag, SourceManager
 from pyslang.analysis import AnalysisManager
 from pyslang.ast import Compilation, CompilationOptions
 from pyslang.parsing import PreprocessorOptions
-from pyslang.syntax import SyntaxTree
+from pyslang.syntax import SyntaxKind, SyntaxTree
 
 SCHEMA_VERSION = 1
 
@@ -170,17 +170,46 @@ class _NetInitializer:
         self.target_path = target_path
 
 
-def _value_sym_path(sym: Any) -> Optional[str]:
-    """Canonical path of a referenced value symbol. A ModportPort is slang's view
-    of an interface member as seen through a modport-qualified port (its own path,
-    e.g. `...bus.mem.valid`, names no model node); resolve it to the underlying
-    signal via slang's `internalSymbol` link — a model lookup, not a name guess.
-    Returns None for a ModportPort with no resolvable member (never guess)."""
-    if sym is None:
-        return None
-    if _kind_name(sym) == "ModportPort":
-        sym = getattr(sym, "internalSymbol", None)
-    return getattr(sym, "hierarchicalPath", None) if sym is not None else None
+class _UnnamedBlocks:
+    """Canonical paths inside unnamed procedural blocks (#322).
+
+    slang gives an unnamed `begin … end` (or a `for (int i …)`) no path segment, so its
+    locals look like members of the enclosing scope: two blocks that each declare `tmp`
+    would share one path, and a local `i` would clash with an instance `i`. Every block
+    that declares something gets a segment `$blkN` instead, numbered from 1 in source
+    order within the scope that holds it; `$` starts no SystemVerilog name. In the
+    `else` clause of an assertion the segment is `$elseN`: Verilator numbers those blocks
+    before the ones of the pass clause, so the matcher must not rely on their order.
+
+    pyslang cannot lead from a symbol back to its block, so the walk registers each
+    member as it passes, and references look it up by path and declaration site.
+    """
+
+    def __init__(self) -> None:
+        # slang's path -> declaration site -> canonical path
+        self._paths: dict[str, dict[tuple[Any, int], str]] = {}
+
+    def register(self, sym: Any, raw: str, path: str) -> None:
+        loc = getattr(sym, "location", None)
+        if loc is not None:
+            self._paths.setdefault(raw, {})[(loc.buffer, loc.offset)] = path
+
+    def path(self, sym: Any) -> Optional[str]:
+        """Canonical path of any symbol: slang's own, unless an unnamed block holds it."""
+        raw = getattr(sym, "hierarchicalPath", None)
+        sites = self._paths.get(raw)
+        loc = getattr(sym, "location", None) if sites else None
+        return sites.get((loc.buffer, loc.offset), raw) if loc is not None else raw
+
+
+def _in_assertion_else(block: Any) -> bool:
+    """True for a procedural block inside the `else` clause of an assertion."""
+    node = getattr(block, "syntax", None)
+    while node is not None and node.parent is not None:
+        if node.kind == SyntaxKind.ElseClause and node.parent.kind == SyntaxKind.ActionBlock:
+            return True
+        node = node.parent
+    return False
 
 
 def _parse_sv_int(rhs: str) -> Optional[int]:
@@ -283,6 +312,7 @@ class Elaborator:
         self.comp.addSyntaxTree(
             SyntaxTree.fromFiles(files, self.sm, Bag([preprocessor_options(defines)]))
         )
+        self._unnamed_blocks = _UnnamedBlocks()
         self.nodes: list[dict[str, Any]] = []
         # Normalized enum table: canonical type string -> {width, members}. Filled as
         # enum-typed signals are walked; referenced by node["type"] (#81).
@@ -485,6 +515,21 @@ class Elaborator:
         except Exception:
             return None
 
+    def _value_sym_path(self, sym: Any) -> Optional[str]:
+        """Canonical path of a referenced value symbol. A ModportPort is slang's view
+        of an interface member as seen through a modport-qualified port (its own path,
+        e.g. `...bus.mem.valid`, names no model node); resolve it to the underlying
+        signal via slang's `internalSymbol` link — a model lookup, not a name guess.
+        Returns None for a ModportPort with no resolvable member (never guess), and for
+        the index of a `foreach` or an array method (`a.sum(x) with (…)`): that is no
+        model node, but slang's path for it can be the one of a signal (#322)."""
+        kind = _kind_name(sym) if sym is not None else None
+        if kind is None or kind == "Iterator":
+            return None
+        if kind == "ModportPort":
+            sym = getattr(sym, "internalSymbol", None)
+        return self._unnamed_blocks.path(sym) if sym is not None else None
+
     # -- node emission -------------------------------------------------------
     def _add(
         self, sym: Any, kind: str, parent: Optional[int], path: Optional[str] = None
@@ -495,7 +540,7 @@ class Elaborator:
         nid = len(self.nodes)
         self._decl_syms.append((nid, sym))
         if path is None:
-            path = getattr(sym, "hierarchicalPath", "") or ""
+            path = self._unnamed_blocks.path(sym) or ""
         node: dict[str, Any] = {
             "id": nid,
             "kind": kind,
@@ -595,7 +640,7 @@ class Elaborator:
         for mp in modport:
             if _kind_name(mp) != "ModportPort":
                 continue
-            mpath = _value_sym_path(mp)
+            mpath = self._value_sym_path(mp)
             if not mpath:
                 continue  # no underlying member resolved -> no pin; never guess
             nid = self._add(mp, "Port", parent, path=mpath)
@@ -781,15 +826,14 @@ class Elaborator:
         n["symbol_key"] = n["path"]
         return nid
 
-    @staticmethod
-    def _value_refs(node: Any) -> set[str]:
+    def _value_refs(self, node: Any) -> set[str]:
         """Hierarchical paths of every value symbol referenced in an AST subtree."""
         out: set[str] = set()
 
         def cb(n: Any) -> None:
             k = _kind_name(n)
             if "NamedValue" in k or "HierarchicalValue" in k:
-                p = _value_sym_path(getattr(n, "symbol", None))
+                p = self._value_sym_path(getattr(n, "symbol", None))
                 if p:
                     out.add(p)
 
@@ -812,7 +856,7 @@ class Elaborator:
             return set()
         k = _kind_name(node)
         if "NamedValue" in k or "HierarchicalValue" in k:
-            p = _value_sym_path(getattr(node, "symbol", None))
+            p = self._value_sym_path(getattr(node, "symbol", None))
             return {p} if p else set()
         if "ElementSelect" in k or "RangeSelect" in k or "MemberAccess" in k:
             return self._lvalue_bases(getattr(node, "value", None))
@@ -842,19 +886,18 @@ class Elaborator:
         m = re.fullmatch(r"\d+'s?d(\d+)", s)
         return m.group(1) if m else s
 
-    @staticmethod
-    def _base_path(node: Any) -> Optional[str]:
+    def _base_path(self, node: Any) -> Optional[str]:
         """Hierarchical path of the symbol an ElementSelect/RangeSelect indexes."""
         val = getattr(node, "value", None)
         if val is None:
             return None
-        p = _value_sym_path(getattr(val, "symbol", None))
+        p = self._value_sym_path(getattr(val, "symbol", None))
         if p:
             return p
         getref = getattr(val, "getSymbolReference", None)
         if callable(getref):
             try:
-                return _value_sym_path(getref())
+                return self._value_sym_path(getref())
             except Exception:
                 return None
         return None
@@ -1161,7 +1204,7 @@ class Elaborator:
             return None
         k = _kind_name(expr)
         if "NamedValue" in k or "HierarchicalValue" in k:
-            return _value_sym_path(getattr(expr, "symbol", None))
+            return self._value_sym_path(getattr(expr, "symbol", None))
         if "ElementSelect" in k or "RangeSelect" in k or "MemberAccess" in k:
             return self._leaf_signal(getattr(expr, "value", None))
         return None
@@ -1819,9 +1862,31 @@ class Elaborator:
             return sym
         return None
 
-    def _walk(self, sym: Any, parent: Optional[int]) -> None:
+    def _walk(
+        self,
+        sym: Any,
+        parent: Optional[int],
+        block: Optional[tuple[str, str]] = None,
+        block_no: int = 0,
+    ) -> None:
+        """Emit `sym` and everything below it.
+
+        `block` is the enclosing procedural block when it is, or is inside, an unnamed
+        one: its path as slang gives it, and its canonical path. `block_no` is the
+        position of an unnamed block among those of its scope (0 for anything else).
+        """
         kname = _kind_name(sym)
         kind = _KIND_MAP.get(kname)
+
+        if block is not None or block_no:
+            raw = getattr(sym, "hierarchicalPath", "") or ""
+            path = block[1] + raw[len(block[0]) :] if block is not None else raw
+            if block_no:
+                path = f"{path}.${'else' if _in_assertion_else(sym) else 'blk'}{block_no}"
+            if kname == "StatementBlock":
+                block = (raw, path)
+            else:
+                self._unnamed_blocks.register(sym, raw, path)
 
         # A generate branch the elaboration discarded is not part of the design, so it
         # is not part of the model (#178). Every branch of an unnamed if-generate
@@ -1907,8 +1972,13 @@ class Elaborator:
             iterator = list(members)
         except TypeError:
             return
+        blocks = 0
         for child in iterator:
-            self._walk(child, my_id if kind is not None else parent)
+            unnamed = _kind_name(child) == "StatementBlock" and not getattr(child, "name", "")
+            blocks += unnamed
+            self._walk(
+                child, my_id if kind is not None else parent, block, blocks if unnamed else 0
+            )
 
     # -- connectivity --------------------------------------------------------
     def _expr_refs(self, expr: Any) -> list[str]:
@@ -1923,13 +1993,13 @@ class Elaborator:
         out: list[str] = []
         if expr is None:
             return out
-        path = _value_sym_path(getattr(expr, "symbol", None))
+        path = self._value_sym_path(getattr(expr, "symbol", None))
         if path:
             out.append(path)
         getref = getattr(expr, "getSymbolReference", None)
         if callable(getref):
             try:
-                path = _value_sym_path(getref())
+                path = self._value_sym_path(getref())
             except Exception:
                 path = None
             if path:
@@ -2207,7 +2277,7 @@ class Elaborator:
                     return
                 target = getattr(n, "symbol", None)
                 cls = _NAME_CLASS_BY_SYM_KIND.get(_kind_name(target)) if target else None
-                path = _value_sym_path(target)
+                path = self._value_sym_path(target)
                 if cls is None or not path:
                     return
                 try:
