@@ -1127,3 +1127,255 @@ def test_part_select_on_a_port_connection(tmp_path) -> None:
         ("lanes.a.up", "[2:3]"),
         ("lanes.a.down", "[3:2]"),
     }
+
+
+_PORT_EXPR_SUB = (
+    "module sub #(parameter W = 2)(input logic [W-1:0] a, input logic rst_n,\n"
+    "    output logic [1:0] y, output logic [1:0] z, inout wire [1:0] io);\n"
+    "  assign y = rst_n ? a[1:0] : 2'b0;\n"
+    "  assign z = 2'b0;\n"
+    "endmodule\n"
+)
+
+
+def _port_exprs(m: dict, port: str) -> list[dict]:
+    """The nodes that stand for the expression on the instance port at path `port`."""
+    pid = _port_id(m, port)
+    ids = {e["port"] for e in m["edges"] if e["endpoint"] == pid}
+    return [n for n in m["nodes"] if n["id"] in ids and n["path"].startswith("m.$assign")]
+
+
+def _port_id(m: dict, path: str) -> int:
+    return next(n["id"] for n in m["nodes"] if n["path"] == path and n["kind"] == "Port")
+
+
+def _wires(m: dict, nid: int) -> set[tuple]:
+    byid = {n["id"]: n for n in m["nodes"]}
+    return {
+        (byid[e["endpoint"]]["path"], e["dir"], e.get("select"))
+        for e in m["edges"]
+        if e["port"] == nid
+    }
+
+
+def test_port_expression_is_an_assign(tmp_path) -> None:
+    """#330: an expression on an instance port is a continuous assign to that port, or
+    from it. No signal in the expression gets a plain wire to the port."""
+    src = _PORT_EXPR_SUB + (
+        "module m(input logic p, q, rst, output logic r, s, inout wire i0, i1);\n"
+        "  sub u(.a({p, q}), .rst_n(~rst), .y({r, s}), .z(), .io({i0, i1}));\n"
+        "endmodule\n"
+    )
+    m = _model_for(src, tmp_path)
+    want = {
+        "a": ({("m.p", "in", None), ("m.q", "in", None), ("m.u.a", "out", None)}, "{p, q}"),
+        "rst_n": ({("m.rst", "in", None), ("m.u.rst_n", "out", None)}, "~rst"),
+        "y": ({("m.r", "out", None), ("m.s", "out", None), ("m.u.y", "in", None)}, "{r, s}"),
+        "io": (
+            {("m.i0", "inout", None), ("m.i1", "inout", None), ("m.u.io", "inout", None)},
+            "{i0, i1}",
+        ),
+    }
+    for port, (wires, text) in want.items():
+        (node,) = _port_exprs(m, f"m.u.{port}")
+        assert node["kind"] == "Assign" and node["const"] is None
+        assert _wires(m, node["id"]) == wires, port
+        at = node["def_range"]
+        assert src[at["start"]["offset"] : at["end"]["offset"]] == text
+        assert _wires(m, _port_id(m, f"m.u.{port}")) == set(), port
+    # An open port still has nothing on it.
+    assert _port_exprs(m, "m.u.z") == [] and _wires(m, _port_id(m, "m.u.z")) == set()
+
+
+def test_port_with_one_signal_keeps_its_plain_wire(tmp_path) -> None:
+    """#330: a signal, a select of one, or one that slang resizes, is no expression."""
+    m = _model_for(
+        _PORT_EXPR_SUB
+        + "module m(input logic p, input logic [3:0] d, output logic [3:0] o);\n"
+        "  logic [15:0] wide;\n"
+        "  sub u(.a(d[2:1]), .rst_n(p), .y(o[1:0]), .z(wide), .io());\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    assert not [n for n in m["nodes"] if n["path"].startswith("m.$assign")]
+    assert _wires(m, _port_id(m, "m.u.a")) == {("m.d", "in", "[2:1]")}
+    assert _wires(m, _port_id(m, "m.u.rst_n")) == {("m.p", "in", None)}
+    assert _wires(m, _port_id(m, "m.u.y")) == {("m.o", "out", "[1:0]")}
+    assert _wires(m, _port_id(m, "m.u.z")) == {("m.wide", "out", None)}
+
+
+def test_port_expression_of_constants_is_a_tie(tmp_path) -> None:
+    """#330: an expression over literals, parameters and enum members has one value, so
+    the port is tied to it like to a literal."""
+    m = _model_for(
+        "package pk; localparam logic [1:0] K = 2'd2; endpackage\n"
+        + _PORT_EXPR_SUB
+        + "module m;\n"
+        "  localparam P = 3;\n"
+        "  typedef enum logic [1:0] {IDLE, BUSY} st_e;\n"
+        "  sub u0(.a({P[0], 1'b0}), .rst_n(P == 3), .y(), .z(), .io());\n"
+        "  sub u1(.a(BUSY), .rst_n(1'b1), .y(), .z(), .io());\n"
+        "  sub u2(.a(pk::K), .rst_n(1'b1), .y(), .z(), .io());\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    const = {n["path"]: n["const"] for n in m["nodes"] if n["kind"] == "Port"}
+    assert const["m.u0.a"] == "2'b10" and const["m.u0.rst_n"] == "1'b1"
+    assert const["m.u1.a"] == "2'b1" and const["m.u2.a"] == "2'b10"
+    assert not [n for n in m["nodes"] if n["path"].startswith("m.$assign")]
+
+
+def test_port_tie_is_one_known_value(tmp_path) -> None:
+    """#330: the value of an unpacked array or struct lists every element, and a user
+    function may keep state, so either stays an expression. slang folds the call in
+    `u1` by itself, as it has to be widened."""
+    src = (
+        "typedef struct {logic a; logic b;} st_t;\n"
+        "module sub(input logic [7:0] a [0:255], input st_t s, input logic f,\n"
+        "    input logic [1:0] g); endmodule\n"
+        "module m;\n"
+        "  function logic st(); static logic c = 0; c = ~c; return c; endfunction\n"
+        "  sub u0(.a('{default: 8'd0}), .s('{a: 1'b1, b: 1'b0}), .f(st()), .g(2'd1));\n"
+        "  sub u1(.a(), .s(), .f($clog2(2) == 1), .g(st()));\n"
+        "endmodule\n"
+    )
+    m = _model_for(src, tmp_path)
+    const = {n["path"]: n["const"] for n in m["nodes"] if n["const"] is not None}
+    assert const == {"m.u0.g": "2'b1", "m.u1.f": "1'b1"}
+    for port in ("u0.a", "u0.s", "u0.f", "u1.g"):
+        (node,) = _port_exprs(m, f"m.{port}")
+        assert _wires(m, node["id"]) == {(f"m.{port}", "out", None)}
+
+
+def test_port_expression_needs_a_port_node(tmp_path) -> None:
+    """#330: a port that concatenates the module's signals has no node of its own, so
+    there is no pin for the expression to reach."""
+    m = _model_for(
+        "module sub(.b({x, z}), .c(w)); input x, z, w; endmodule\n"
+        "module m(input logic p, q);\n"
+        "  sub u0(.b({p & q, ~q}), .c(~p));\n"
+        "  sub u1(.b(2'b01), .c(p));\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    (node,) = [n for n in m["nodes"] if n["kind"] == "Assign"]
+    assert _wires(m, node["id"]) == {("m.p", "in", None), ("m.u0.c", "out", None)}
+    assert not [n["path"] for n in m["nodes"] if n["const"] is not None]
+
+
+def test_port_expression_reads(tmp_path) -> None:
+    """#330: what an expression reads is wired as for an `assign`: selects are kept
+    unless one signal has two, a cast or call is followed, and an expression without a
+    signal still marks the port as connected."""
+    m = _model_for(
+        _PORT_EXPR_SUB
+        + "module m(input logic p, input logic [3:0] d);\n"
+        "  function automatic logic f(input logic x); return ~x; endfunction\n"
+        "  sub u0(.a({d[2], p}), .rst_n(p & p), .y(), .z(), .io());\n"
+        "  sub u1(.a({d[2], d[0]}), .rst_n($signed(p)), .y(), .z(), .io());\n"
+        "  sub u2(.a('{default: p}), .rst_n(f(p)), .y(), .z(), .io());\n"
+        "  sub u3(.a(2'(d)), .rst_n($time > 5), .y(), .z(), .io());\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    reads = {}
+    for u, port in [(u, p) for u in range(4) for p in ("a", "rst_n")]:
+        (node,) = _port_exprs(m, f"m.u{u}.{port}")
+        reads[u, port] = {(p, s) for p, d, s in _wires(m, node["id"]) if d == "in"}
+    assert reads == {
+        (0, "a"): {("m.d", "[2]"), ("m.p", None)},
+        (0, "rst_n"): {("m.p", None)},
+        (1, "a"): {("m.d", None)},
+        (1, "rst_n"): {("m.p", None)},
+        (2, "a"): {("m.p", None)},
+        (2, "rst_n"): {("m.p", None)},
+        (3, "a"): {("m.d", None)},
+        (3, "rst_n"): set(),
+    }
+
+
+def test_port_expression_on_instance_arrays_and_in_generate_loops(tmp_path) -> None:
+    """#330: slang splits a connection over the instances of an array, so each one gets
+    its own part. In a generate loop the node belongs to the iteration."""
+    m = _model_for(
+        _PORT_EXPR_SUB
+        + "module m(input logic p, q, a, b, input logic [1:0] d);\n"
+        "  sub u [1:0] (.a({p, q, a, b}), .rst_n(~d), .y(), .z(), .io());\n"
+        "  for (genvar i = 0; i < 2; i++) begin : g\n"
+        "    sub v (.a({d[i], q}), .rst_n(p), .y(), .z(), .io());\n"
+        "  end\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    (hi,), (lo,) = _port_exprs(m, "m.u[1].a"), _port_exprs(m, "m.u[0].a")
+    assert {p for p, d, _ in _wires(m, hi["id"]) if d == "in"} == {"m.p", "m.q"}
+    assert {p for p, d, _ in _wires(m, lo["id"]) if d == "in"} == {"m.a", "m.b"}
+    byid = {n["id"]: n for n in m["nodes"]}
+    for i in range(2):
+        target = _port_id(m, f"m.g[{i}].v.a")
+        (e,) = [e for e in m["edges"] if e["endpoint"] == target]
+        node = byid[e["port"]]
+        assert byid[node["parent"]]["path"] == f"m.g[{i}]"
+        assert _wires(m, node["id"]) == {
+            ("m.d", "in", f"[{i}]"), ("m.q", "in", None), (f"m.g[{i}].v.a", "out", None),
+        }
+
+
+def test_port_expression_on_an_interface_and_from_its_members(tmp_path) -> None:
+    """#330: an interface instance has ports of its own, and an expression can read a
+    member of one."""
+    m = _model_for(
+        "interface bif(input logic clk); logic v; modport c(input v); endinterface\n"
+        + _PORT_EXPR_SUB
+        + "module m(input logic clk, bif.c b);\n"
+        "  bif bi(.clk(~clk));\n"
+        "  sub u(.a({bi.v, b.v}), .rst_n(1'b1), .y(), .z(), .io());\n"
+        "endmodule\n"
+        "module t(input logic clk); bif x(.clk(clk)); m m0(.clk(clk), .b(x)); endmodule\n",
+        tmp_path,
+        top="t",
+    )
+    byid = {n["id"]: n for n in m["nodes"]}
+    nodes = {
+        byid[e["endpoint"]]["path"]: _wires(m, e["port"])
+        for e in m["edges"]
+        if byid[e["port"]]["kind"] == "Assign" and byid[e["endpoint"]]["kind"] == "Port"
+    }
+    assert nodes["t.m0.bi.clk"] == {("t.m0.clk", "in", None), ("t.m0.bi.clk", "out", None)}
+    assert nodes["t.m0.u.a"] == {
+        ("t.m0.bi.v", "in", None), ("t.x.v", "in", None), ("t.m0.u.a", "out", None),
+    }
+
+
+def test_port_expression_with_a_memory_element(tmp_path) -> None:
+    """#330: a memory in an expression on a port is wired as in the `assign` that would
+    do the same: its address in, and the port as its data."""
+    m = _model_for(
+        _PORT_EXPR_SUB
+        + "module m(input logic i, j, p, output logic r);\n"
+        "  logic [1:0] ram [0:1];\n"
+        "  logic one [0:1];\n"
+        "  sub u(.a(~ram[i]), .rst_n(p), .y({one[1], r}), .z(), .io());\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    byid = {n["id"]: n for n in m["nodes"]}
+    pins = {
+        (byid[e["port"]]["path"], byid[e["endpoint"]]["path"], e["mem_port"])
+        for e in m["edges"]
+        if e.get("mem_port")
+    }
+    assert pins == {
+        ("m.ram", "m.i", "addr"), ("m.ram", "m.u.a", "dout"), ("m.one", "m.u.y", "din"),
+    }
+
+
+def test_port_connection_with_an_error_gets_no_node(tmp_path) -> None:
+    """#330: slang reports an unknown package and leaves no expression to show."""
+    m = _model_for(
+        _PORT_EXPR_SUB
+        + "module m; sub u(.a(~pk::K), .rst_n(1'b1), .y(), .z(), .io()); endmodule\n",
+        tmp_path,
+    )
+    assert not [n for n in m["nodes"] if n["path"].startswith("m.$assign")]
+    assert len(m["files"]) == 1

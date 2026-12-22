@@ -100,3 +100,10 @@ projection over the same spine, never the default drilled view.
 > this ADR introduced, and the memory box gained a synthesized read-out pin so the wire has
 > somewhere to land. The array stays one glyph at both projection levels — the memory
 > decision above is unchanged; gate level only gave its readers a visible connection.
+
+## Amendment — 2026-12-22 (#330, expressions on instance ports)
+
+An expression on an instance port (`.rst_n(~rst)`, `.y({r, s})`) is one `Assign` node too:
+IEEE 1800 §23.3.3 defines such a connection as a continuous assignment. The harness used to
+emit nothing for it, so the pin looked open. The node is wired to the port itself, not to
+each signal and the port, which would hide the inversion in `~rst`.

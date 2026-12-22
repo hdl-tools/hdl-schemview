@@ -54,6 +54,14 @@ And, Or, Xor, Xnor, Nand, Nor, Not, Buf, Add, Sub, Mul, Cmp, Shift, Mux, Const, 
   order within the scope that holds it (`$elseN` inside the `else` clause of an
   assertion); a `for (int i …)` loop is such a block (#322).
   Locals of functions and tasks, and `foreach` indices, are not in the model.
+- **`Assign`** is a continuous assignment: an `assign`, the initializer of a net
+  (`wire w = a & b`), or an expression on an instance port (`.a({p, q})`, `.rst_n(~rst)`,
+  `.y({r, s})`; #330). The last one sits beside the instance, its `def_range` is the
+  expression, and it is wired to the instance's `Port` node. With `--gate-level` an input
+  expression has gates below it like any other. A port connected to one signal, or to a
+  select of one, has a plain edge and no `Assign`. An input tied to one constant value has
+  that value as its `const_value` instead; an unpacked array or struct, or a call to a user
+  function, stays an `Assign`.
 - **`Memory`** is a memory array (`logic [W-1:0] ram [0:N-1]` — the unpacked-dimension
   `Var`, re-kinded), drawn as a MEMORY glyph. Its addr/din/dout pins come from typed
   `Edge.mem_port` (`MemPort { Addr, Din, Dout }`) edges the harness emits by classifying
@@ -87,7 +95,7 @@ Node {
 | `mem_depth` / `init_source` | A `Memory`'s word count and its `$readmemh`/`$readmemb` INIT text |
 | `modport` | The view name on a modport-specialized interface port (e.g. `mem`). Such a port carries directional `Port` children, one per modport member; each pin's `path` is the *underlying member's* canonical path |
 | `members` | `Option<Vec<ModportMember { name, dir }>>` — per-modport membership on `Modport` nodes (descriptive; the modport stays a view). A member's own node resolves via `Design::modport_member_nodes` |
-| `const_value` | A literal or resolved parameter value the model **states** (`32'd0`), on the node the value belongs to: a `Port` input tied to a literal, a `Const`/`Param` gate operand (#199), or an `Assign`/`Comb` block whose whole expression is a literal — one assignment, no data reads — which ties the net that block drives (#298). Absent when the value is computed or net-driven; a net never carries one itself |
+| `const_value` | A literal or resolved parameter value the model **states** (`32'd0`), on the node the value belongs to: a `Port` input tied to a constant expression, a `Const`/`Param` gate operand (#199), or an `Assign`/`Comb` block whose whole expression is a literal — one assignment, no data reads — which ties the net that block drives (#298). Absent when the value is computed or net-driven; a net never carries one itself |
 | `reset` / `enable` | Canonical paths of an inferred FF's async-reset signal and an inferred latch's gating signal. **Structural facts, never name guesses:** the reset is the timing-control edge whose signal the process body *also* reads (and `type_` then names the true clock); the enable is the sole signal read by the body's top-level conditional. Ambiguity ⇒ absent, so a sync reset stays untagged |
 
 ### Positions of code from a macro
@@ -106,8 +114,9 @@ alternatives. Gates are left out when their process has the same range.
 A module port is **two `Node`s sharing one canonical `path`, with no edge between them**, and
 connectivity splits cleanly across the pair:
 
-- the **`Port`** carries only the *external* connection — to the parent scope's net, or to the
-  enclosing interface;
+- the **`Port`** carries only the *external* connection — to the parent scope's net, to the
+  enclosing interface, or, as the `endpoint`, from the `Assign` and gates that stand for an
+  expression on the port (#330);
 - the backing **`Net`/`Var`** carries every *internal* one, to the logic inside the module.
 
 `Design::nodes_at_path` is the sanctioned recovery (`path_index` is one-to-many precisely for

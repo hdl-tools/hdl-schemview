@@ -3451,3 +3451,335 @@ fn trace_graph_with_no_steps_is_empty() {
         "no seed, no scope to bind a breadcrumb to"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Expressions on instance ports (#330).
+// ---------------------------------------------------------------------------
+
+/// What the harness emits, `--gate-level` included, for
+///
+/// ```sv
+/// module m(input logic p, q, rst, output logic r, s, t, inout wire i0);
+///   wire i1;
+///   assign t = i1;
+///   sub u(.a({p, q}), .rst_n(~rst), .y({r, s}), .z(), .io({i0, i1}));
+///   bif b(.clk(~rst));
+/// endmodule
+/// ```
+///
+/// where `sub` clocks `y <= a` with `rst_n` and `bif` is an interface.
+fn port_expression_design() -> Design {
+    #[rustfmt::skip]
+    let nodes = [
+        ("Instance", "m", None, ""),
+        ("Port", "m.p", Some(0), "in"), ("Var", "m.p", Some(0), ""),
+        ("Port", "m.q", Some(0), "in"), ("Var", "m.q", Some(0), ""),
+        ("Port", "m.rst", Some(0), "in"), ("Var", "m.rst", Some(0), ""),
+        ("Port", "m.r", Some(0), "out"), ("Var", "m.r", Some(0), ""),
+        ("Port", "m.s", Some(0), "out"), ("Var", "m.s", Some(0), ""),
+        ("Port", "m.t", Some(0), "out"), ("Var", "m.t", Some(0), ""),
+        ("Port", "m.i0", Some(0), "inout"), ("Net", "m.i0", Some(0), ""),
+        ("Net", "m.i1", Some(0), ""),
+        ("Assign", "m.$assign16", Some(0), ""),
+        ("Instance", "m.u", Some(0), ""), // 17
+        ("Port", "m.u.a", Some(17), "in"), ("Var", "m.u.a", Some(17), ""),
+        ("Port", "m.u.rst_n", Some(17), "in"), ("Var", "m.u.rst_n", Some(17), ""),
+        ("Port", "m.u.y", Some(17), "out"), ("Var", "m.u.y", Some(17), ""),
+        ("Port", "m.u.z", Some(17), "out"), ("Var", "m.u.z", Some(17), ""),
+        ("Port", "m.u.io", Some(17), "inout"), ("Net", "m.u.io", Some(17), ""),
+        ("FF", "m.u.$ff28", Some(17), ""),
+        ("Interface", "m.b", Some(0), ""), // 29
+        ("Port", "m.b.clk", Some(29), "in"), ("Var", "m.b.clk", Some(29), ""),
+        ("Var", "m.b.v", Some(29), ""),
+        ("Assign", "m.$assign33", Some(0), ""),
+        ("Assign", "m.$assign34", Some(0), ""),
+        ("Assign", "m.$assign35", Some(0), ""),
+        ("Assign", "m.$assign36", Some(0), ""),
+        ("Assign", "m.$assign37", Some(0), ""),
+        ("Concat", "m.$assign33.$concat38", Some(33), ""),
+        ("Not", "m.$assign34.$not39", Some(34), ""),
+        ("Not", "m.$assign37.$not40", Some(37), ""),
+    ];
+    #[rustfmt::skip]
+    let edges = [
+        (16, 12, "out"), (16, 15, "in"),
+        (28, 19, "in"), (28, 21, "in"), (28, 23, "out"),
+        (33, 2, "in"), (33, 4, "in"), (33, 18, "out"),
+        (34, 6, "in"), (34, 20, "out"),
+        (35, 8, "out"), (35, 10, "out"), (35, 22, "in"),
+        (36, 14, "inout"), (36, 15, "inout"), (36, 26, "inout"),
+        (37, 6, "in"), (37, 30, "out"),
+        (38, 2, "in"), (38, 4, "in"), (38, 18, "out"),
+        (39, 6, "in"), (39, 20, "out"),
+        (40, 6, "in"), (40, 30, "out"),
+    ];
+    design_of(&nodes, &edges)
+}
+
+/// A model from its nodes (kind, path, parent, direction or `""`) and edges (port,
+/// endpoint, direction). A node's id is its index.
+fn design_of(nodes: &[(&str, &str, Option<usize>, &str)], edges: &[(u32, u32, &str)]) -> Design {
+    let nodes: Vec<String> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, (kind, path, parent, dir))| {
+            let children: Vec<usize> = nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(c, n)| (n.2 == Some(i)).then_some(c))
+                .collect();
+            let name = path.rsplit('.').next().unwrap();
+            let parent = parent.map_or("null".to_string(), |p| p.to_string());
+            let dir = match *dir {
+                "" => "null".to_string(),
+                d => format!("{d:?}"),
+            };
+            format!(
+                r#"{{"id":{i},"kind":"{kind}","name":"{name}","path":"{path}","parent":{parent},
+                    "children":{children:?},"symbol_key":"{path}","dir":{dir}}}"#
+            )
+        })
+        .collect();
+    let edges: Vec<String> = edges
+        .iter()
+        .enumerate()
+        .map(|(i, (port, end, dir))| {
+            format!(r#"{{"id":{i},"port":{port},"endpoint":{end},"dir":"{dir}"}}"#)
+        })
+        .collect();
+    let doc = format!(
+        r#"{{"schema_version":1,"design":"t","files":[],"nodes":[{}],"edges":[{}]}}"#,
+        nodes.join(","),
+        edges.join(",")
+    );
+    svxprobe_ingest::from_slice(doc.as_bytes()).expect("the model ingests")
+}
+
+/// The wires of `g` as (path of the box, path of the pin) pairs, source end first.
+fn wires_by_path(g: &SchematicGraph) -> std::collections::BTreeSet<[(&str, &str); 2]> {
+    let end = |pin: NodeId| {
+        g.nodes
+            .iter()
+            .find_map(|n| {
+                let p = n.ports.iter().find(|p| p.id == pin)?;
+                Some((n.path.as_str(), p.path.as_str()))
+            })
+            .expect("a wire ends on a drawn pin")
+    };
+    g.edges
+        .iter()
+        .map(|e| [end(e.source), end(e.target)])
+        .collect()
+}
+
+#[test]
+fn a_port_with_an_expression_is_not_dangling() {
+    let d = port_expression_design();
+    for proj in [Projection::ProcessLevel, Projection::GateLevel] {
+        let g = scope_graph_with(&d, "m", proj).expect("scope graph");
+        let dangling: Vec<&str> = g
+            .nodes
+            .iter()
+            .flat_map(|n| &n.ports)
+            .filter(|p| p.dangling)
+            .map(|p| p.path.as_str())
+            .collect();
+        assert_eq!(
+            dangling,
+            ["m.u.z"],
+            "only the open port dangles at {proj:?}"
+        );
+    }
+}
+
+#[test]
+fn a_port_expression_is_drawn_between_its_signals_and_the_port() {
+    let d = port_expression_design();
+    let g = scope_graph(&d, "m").expect("scope graph");
+    assert_eq!(
+        wires_by_path(&g),
+        std::collections::BTreeSet::from([
+            [("m.p", "m.p"), ("m.$assign33", "m.p")],
+            [("m.q", "m.q"), ("m.$assign33", "m.q")],
+            [("m.$assign33", "m.u.a"), ("m.u", "m.u.a")],
+            [("m.rst", "m.rst"), ("m.$assign34", "m.rst")],
+            [("m.$assign34", "m.u.rst_n"), ("m.u", "m.u.rst_n")],
+            [("m.u", "m.u.y"), ("m.$assign35", "m.u.y")],
+            [("m.$assign35", "m.r"), ("m.r", "m.r")],
+            [("m.$assign35", "m.s"), ("m.s", "m.s")],
+            [("m.$assign36", "m.i0"), ("m.i0", "m.i0")],
+            [("m.$assign36", "m.i1"), ("m.$assign16", "m.i1")],
+            [("m.$assign16", "m.t"), ("m.t", "m.t")],
+            [("m.u", "m.u.io"), ("m.$assign36", "m.u.io")],
+            [("m.rst", "m.rst"), ("m.$assign37", "m.rst")],
+            [("m.$assign37", "m.b.clk"), ("m.b", "m.b.clk")],
+        ])
+    );
+    // The clock is a pin of the interface already, so nothing else taps the bundle.
+    let bundle = g.nodes.iter().find(|n| n.path == "m.b").unwrap();
+    assert_eq!(bundle.ports.len(), 1, "{:?}", bundle.ports);
+    // Inside the instance the outer expression does not show.
+    let inner = scope_graph(&d, "m.u").expect("scope graph of u");
+    assert!(inner.nodes.iter().all(|n| n.kind != NodeKind::Assign));
+}
+
+#[test]
+fn an_inverted_port_connection_is_an_inverter_at_gate_level() {
+    let d = port_expression_design();
+    let g = scope_graph_with(&d, "m", Projection::GateLevel).expect("scope graph");
+    let wires = wires_by_path(&g);
+    let not = "m.$assign34.$not39";
+    assert!(wires.contains(&[("m.rst", "m.rst"), (not, "m.rst")]));
+    assert!(wires.contains(&[(not, not), ("m.u", "m.u.rst_n")]));
+    let concat = "m.$assign33.$concat38";
+    assert!(wires.contains(&[(concat, concat), ("m.u", "m.u.a")]));
+    // The split of an output has no gates, so its box stays.
+    assert!(wires.contains(&[("m.u", "m.u.y"), ("m.$assign35", "m.u.y")]));
+}
+
+#[test]
+fn a_trace_passes_through_a_port_expression() {
+    let d = port_expression_design();
+    for (proj, expr) in [
+        (Projection::ProcessLevel, "m.$assign33"),
+        (Projection::GateLevel, "m.$assign33.$concat38"),
+    ] {
+        let limits = ConeLimits::depth(5);
+        let out = cone_with(&d, id(&d, "m.p"), Dir::Out, limits, proj);
+        let boxes = box_paths(&out);
+        assert!(
+            boxes.contains(expr) && boxes.contains("m.u") && boxes.contains("m.$assign35"),
+            "{proj:?}: p goes through u to r and s: {boxes:?}"
+        );
+
+        let fan_in = cone_with(&d, id(&d, "m.r"), Dir::In, limits, proj);
+        let boxes = box_paths(&fan_in);
+        assert!(
+            boxes.contains("m.$assign35") && boxes.contains("m.u") && boxes.contains(expr),
+            "{proj:?}: r comes through u from p and q: {boxes:?}"
+        );
+        assert!(
+            wires_by_path(&fan_in).contains(&[("m.u", "m.u.y"), ("m.$assign35", "m.u.y")]),
+            "{proj:?}"
+        );
+
+        // The expression is the only thing that drives the port.
+        for g in [&out, &fan_in] {
+            let into_a: Vec<_> = wires_by_path(g)
+                .into_iter()
+                .filter(|w| w[1] == ("m.u", "m.u.a"))
+                .collect();
+            assert_eq!(into_a, [[(expr, end_pin(proj, expr)), ("m.u", "m.u.a")]]);
+            let blocks = g.nodes.iter().filter(|n| n.path.contains("$assign33"));
+            assert_eq!(blocks.count(), 1, "{proj:?}: {:?}", box_paths(g));
+        }
+    }
+}
+
+/// The path on the result pin of the box that drives `m.u.a`: a gate's own, or the
+/// signal an `assign` box assigns.
+fn end_pin(proj: Projection, expr: &'static str) -> &'static str {
+    match proj {
+        Projection::ProcessLevel => "m.u.a",
+        Projection::GateLevel => expr,
+    }
+}
+
+#[test]
+fn a_trace_crosses_a_dissolved_block_where_its_gates_do_not() {
+    // What the harness emits with `--gate-level` for
+    //
+    //   always_comb begin y = a; z = d[0] & en; end
+    //   leaf u(.a(d[idx] & en));
+    //
+    // No gate carries `idx`, `a` or `y`.
+    #[rustfmt::skip]
+    let nodes = [
+        ("Instance", "k", None, ""),
+        ("Port", "k.d", Some(0), "in"), ("Var", "k.d", Some(0), ""),
+        ("Port", "k.idx", Some(0), "in"), ("Var", "k.idx", Some(0), ""),
+        ("Port", "k.en", Some(0), "in"), ("Var", "k.en", Some(0), ""),
+        ("Port", "k.a", Some(0), "in"), ("Var", "k.a", Some(0), ""),
+        ("Port", "k.y", Some(0), "out"), ("Var", "k.y", Some(0), ""),
+        ("Port", "k.z", Some(0), "out"), ("Var", "k.z", Some(0), ""),
+        ("Comb", "k.$comb13", Some(0), ""),
+        ("Instance", "k.u", Some(0), ""), // 14
+        ("Port", "k.u.a", Some(14), "in"), ("Var", "k.u.a", Some(14), ""),
+        ("Assign", "k.$assign17", Some(0), ""),
+        ("And", "k.$comb13.$and18", Some(13), ""),
+        ("And", "k.$assign17.$and19", Some(17), ""),
+    ];
+    #[rustfmt::skip]
+    let edges = [
+        (13, 2, "in"), (13, 6, "in"), (13, 8, "in"), (13, 10, "out"), (13, 12, "out"),
+        (17, 2, "in"), (17, 4, "in"), (17, 6, "in"), (17, 15, "out"),
+        (18, 2, "in"), (18, 6, "in"), (18, 12, "out"),
+        (19, 2, "in"), (19, 6, "in"), (19, 15, "out"),
+    ];
+    let d = design_of(&nodes, &edges);
+    let trace = |path: &str, dir| {
+        cone_with(
+            &d,
+            id(&d, path),
+            dir,
+            ConeLimits::depth(5),
+            Projection::GateLevel,
+        )
+    };
+    let (a, idx, y) = (("k.a", "k.a"), ("k.idx", "k.idx"), ("k.y", "k.y"));
+    let (d_, en) = (("k.d", "k.d"), ("k.en", "k.en"));
+    let and = "k.$assign17.$and19";
+    let pin = ("k.u", "k.u.a");
+    assert_eq!(
+        wires_by_path(&trace("k.idx", Dir::Out)),
+        std::collections::BTreeSet::from([[idx, pin]])
+    );
+    // `d` and `en` come in through the gate alone, `idx` beside it.
+    assert_eq!(
+        wires_by_path(&trace("k.u.a", Dir::In)),
+        std::collections::BTreeSet::from([
+            [idx, pin],
+            [d_, (and, "k.d")],
+            [en, (and, "k.en")],
+            [(and, and), pin],
+        ])
+    );
+    assert!(wires_by_path(&trace("k.y", Dir::In)).contains(&[a, y]));
+    assert!(wires_by_path(&trace("k.a", Dir::Out)).contains(&[a, y]));
+}
+
+#[test]
+fn a_trace_through_a_port_expression_draws_the_interface() {
+    let d = port_expression_design();
+    for (proj, not) in [
+        (Projection::ProcessLevel, "m.$assign37"),
+        (Projection::GateLevel, "m.$assign37.$not40"),
+    ] {
+        let limits = ConeLimits::depth(5);
+        let g = cone_with(&d, id(&d, "m.rst"), Dir::Out, limits, proj);
+        let bundle = g.nodes.iter().find(|n| n.path == "m.b");
+        assert_eq!(
+            bundle.map(|n| n.kind),
+            Some(NodeKind::Interface),
+            "{proj:?}"
+        );
+        assert!(
+            wires_by_path(&g)
+                .iter()
+                .any(|w| w[0].0 == not && w[1] == ("m.b", "m.b.clk")),
+            "{proj:?}"
+        );
+        assert!(!box_paths(&g).contains("m.b.clk"), "{proj:?}");
+    }
+}
+
+#[test]
+fn a_trace_from_an_open_port_draws_its_box() {
+    let d = port_expression_design();
+    for dir in [Dir::In, Dir::Out] {
+        let limits = ConeLimits::depth(5);
+        let g = cone_with(&d, id(&d, "m.u.z"), dir, limits, Projection::ProcessLevel);
+        let pins: Vec<&str> = g.nodes[0].ports.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!((g.nodes[0].path.as_str(), pins), ("m.u", vec!["m.u.z"]));
+    }
+}

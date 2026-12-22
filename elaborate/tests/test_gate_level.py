@@ -1232,3 +1232,27 @@ def test_gate_level_is_purely_additive_on_the_fixture() -> None:
         }
 
     assert edge_keys(base) <= edge_keys(gl)
+
+
+def test_port_expression_decomposes_like_an_assign(tmp_path: Path) -> None:
+    """#330: an expression on an input port becomes gates that drive the port. One on an
+    output port only splits the value up, so it stays a single node."""
+    model = _model(
+        tmp_path,
+        "  input logic p, q, rst, a, b, output logic r, s);\n"
+        "  sub u(.a({p, q}), .rst_n(~rst), .en(a && b), .y({r, s}));\n"
+        "endmodule\n"
+        "module sub(input logic [1:0] a, input logic rst_n, en, output logic [1:0] y);\n"
+        "  always_ff @(posedge en) y <= rst_n ? a : 2'b0;",
+    )
+    want = {"Concat": ("a", {"p", "q"}), "Not": ("rst_n", {"rst"}), "And": ("en", {"a", "b"})}
+    for kind, (port, reads) in want.items():
+        (g,) = _gates(model, kind)
+        (out,) = _outputs(model, g["id"])
+        assert (out["path"], out["kind"]) == (f"m.u.{port}", "Port")
+        assert {n["path"] for n in _inputs(model, g["id"])} == {f"m.{r}" for r in reads}
+        assert _by_id(model)[g["parent"]]["kind"] == "Assign"
+    (y,) = [n for n in _gates(model, "Assign") if {"m.r", "m.s"} <= {
+        o["path"] for o in _outputs(model, n["id"])}]
+    assert y["children"] == []
+    validate_model(model)
