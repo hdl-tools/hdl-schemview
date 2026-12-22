@@ -1055,3 +1055,75 @@ def test_blocks_in_an_assertion_else_clause_are_marked(tmp_path) -> None:
         "m.chk.$else2.x",
         "m.$else3.x",
     ]
+
+
+def _label_selects(tmp_path, decls: str, stmts: str) -> dict[str, set]:
+    """Signal name -> the selects on its edges, for `stmts` in a module with `decls`."""
+    src = tmp_path / "sel.sv"
+    src.write_text(f"module sel;\n{decls}\n{stmts}\nendmodule\n")
+    model = build_model([str(src)], top="sel")
+    byid = {n["id"]: n for n in model["nodes"]}
+    out: dict[str, set] = {}
+    for e in model["edges"]:
+        if e["endpoint"] is not None:
+            out.setdefault(byid[e["endpoint"]]["name"], set()).add(e.get("select"))
+    return out
+
+
+@pytest.mark.parametrize(
+    ("decl", "select", "label"),
+    [
+        ("logic [31:0] s", "[8 +: 8]", "[15:8]"),
+        ("logic [31:0] s", "[15 -: 8]", "[15:8]"),
+        ("logic [0:15] s", "[8 +: 8]", "[8:15]"),
+        ("logic [0:15] s", "[15 -: 8]", "[8:15]"),
+        ("logic [35:4] s", "[8 +: 8]", "[15:8]"),
+        ("logic [3:-4] s", "[-1 -: 2]", "[-1:-2]"),
+        ("int s", "[4 +: 4]", "[7:4]"),
+        # Parameterised base and width, the usual slice per lane.
+        ("logic [31:0] s", "[LANE*W +: W]", "[23:16]"),
+        ("logic [3:0][7:0] s", "[1 +: 2]", "[2:1]"),
+        # Ordinary ranges and single bits.
+        ("logic [31:0] s", "[7:4]", "[7:4]"),
+        ("logic [0:15] s", "[4:7]", "[4:7]"),
+        ("logic [31:0] s", "[3:3]", "[3:3]"),
+        ("logic [31:0] s", "[8]", "[8]"),
+        # A base that is no constant has no range.
+        ("logic [31:0] s", "[idx +: 8]", None),
+    ],
+)
+def test_part_select_label(tmp_path, decl: str, select: str, label) -> None:
+    """`[base +: width]` is labelled with the bits it covers, in the direction the
+    signal is declared (#348), on the reading and on the writing side."""
+    decls = f"  localparam int W = 8, LANE = 2;\n  logic [7:0] o; logic i; int idx;\n  {decl};"
+    assert _label_selects(tmp_path, decls, f"  assign o = s{select};")["s"] == {label}
+    write = f"  always_comb s{select} = i;"
+    assert _label_selects(tmp_path, decls, write)["s"] == {label}
+
+
+def test_part_select_on_a_port_connection(tmp_path) -> None:
+    """The case the schematic shows most: one slice of a bus per generated instance.
+    Slices of unpacked arrays have their own direction too."""
+    src = tmp_path / "lanes.sv"
+    src.write_text(
+        "module leaf(input logic [7:0] d); endmodule\n"
+        "module arr(input logic up [2], down [2]); endmodule\n"
+        "module lanes(input logic [15:0] bus);\n"
+        "  for (genvar g = 0; g < 2; g++) begin : gl\n"
+        "    leaf u(.d(bus[g*8 +: 8]));\n"
+        "  end\n"
+        "  logic up [0:7], down [7:0];\n"
+        "  arr a(.up(up[2 +: 2]), .down(down[2 +: 2]));\n"
+        "endmodule\n"
+    )
+    model = build_model([str(src)], top="lanes")
+    byid = {n["id"]: n for n in model["nodes"]}
+    got = {
+        (byid[e["port"]]["path"], e["select"]) for e in model["edges"] if e.get("select")
+    }
+    assert got == {
+        ("lanes.gl[0].u.d", "[7:0]"),
+        ("lanes.gl[1].u.d", "[15:8]"),
+        ("lanes.a.up", "[2:3]"),
+        ("lanes.a.down", "[3:2]"),
+    }

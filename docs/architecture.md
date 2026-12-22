@@ -134,6 +134,9 @@ The cross-probe engine: source ↔ waveform ↔ schematic.
   So a click on `clk` inside an `always_ff` lands on the signal, with sibling instances as
   `alternatives`. It falls through to the span result on any miss, so a model elaborated
   without `--name-refs` behaves exactly as before.
+- **Macro calls (#345).** All that one macro call creates has the range of the call, so the
+  candidates tie. `resolve_source_range` drops a gate whose process is among them, and
+  `choose_anchor` prefers a scope, then a register, then other logic, then a signal.
 - **Generate loops (#327).** A `rel` pins the index of one arbitrary iteration, so
   `across_loops` widens each hit to its copies: the `GenBlock` siblings elaborated from the
   same source range, at every loop level. A loop is *implied* when the reference's text is

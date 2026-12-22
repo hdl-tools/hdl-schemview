@@ -567,3 +567,106 @@ fn a_spelled_out_index_is_not_redirected() {
         assert_eq!(anchor, format!("gen_loops.g_row[1].{name}"), "{needle:?}");
     }
 }
+
+// -- macro calls (#345) ------------------------------------------------------
+
+fn build_macros() -> CrossProbe {
+    let design =
+        svxprobe_ingest::from_path(fixture("../macro_calls/golden/hierarchy.json")).unwrap();
+    let wave = svxprobe_wave::LoadedWave::open(&fixture("traces/picorv32_soc.vcd")).unwrap();
+    CrossProbe::build(design, &wave, &MatchOptions::default())
+}
+
+fn click_macros(needle: &str, context: Option<&str>) -> (String, Vec<String>) {
+    click(&mut build_macros(), "macro_calls.sv", needle, context)
+}
+
+/// Each call selects its own register. The gates inside it share the call's range, but
+/// they are parts of the register and no other match.
+#[test]
+fn a_macro_call_selects_the_register_it_creates() {
+    for context in [None, Some("macro_calls")] {
+        assert_eq!(
+            click_macros("|`FFRE(q, a, en", context),
+            ("macro_calls.$ff21".into(), vec![])
+        );
+        assert_eq!(
+            click_macros("`FF|RE(r, q, en", context),
+            ("macro_calls.$ff22".into(), vec![])
+        );
+    }
+}
+
+/// When one call makes a register and more, the register wins and the rest is offered.
+#[test]
+fn a_macro_register_comes_before_its_next_state_logic() {
+    for context in [None, Some("macro_calls")] {
+        assert_eq!(
+            click_macros("|`TOGGLE(s, r, clk)", context),
+            (
+                "macro_calls.$ff25".into(),
+                paths(["macro_calls.$assign24", "macro_calls.s_next"])
+            )
+        );
+    }
+}
+
+#[test]
+fn a_macro_argument_selects_the_signal_it_names() {
+    for (needle, signal) in [
+        ("`FFRE(|q, a, en", "macro_calls.q"),
+        ("`FFRE(q, |a, en", "macro_calls.a"),
+        ("`FFRE(r, |q, en", "macro_calls.q"),
+        ("`TOGGLE(s, r, |clk)", "macro_calls.clk"),
+    ] {
+        assert_eq!(
+            click_macros(needle, None),
+            (signal.into(), vec![]),
+            "{needle}"
+        );
+    }
+}
+
+/// The instances come before what they hold, all of which has the range of the call.
+#[test]
+fn a_call_that_makes_a_module_selects_its_instance() {
+    let (anchor, others) = click_macros("|`INVERTER(inv)", None);
+    assert_eq!(anchor, "macro_calls.u_inv");
+    assert!(others.contains(&"macro_calls.u_v".into()), "{others:?}");
+}
+
+/// An instance comes before the logic and the helper signal made with it, whatever their
+/// names, and the helper does not get in the way of a click on an argument.
+#[test]
+fn a_macro_instance_comes_before_its_helpers() {
+    for context in [None, Some("macro_calls")] {
+        assert_eq!(
+            click_macros("|`INVERT(u_v, t, v)", context),
+            (
+                "macro_calls.u_v".into(),
+                paths(["macro_calls.$assign39", "macro_calls.a_v"])
+            )
+        );
+        assert_eq!(
+            click_macros("`INVERT(u_v, |t, v)", context),
+            ("macro_calls.t".into(), vec![])
+        );
+    }
+}
+
+#[test]
+fn a_macro_block_comes_before_the_register_in_it() {
+    assert_eq!(
+        click_macros("|`BLOCK_FF(g_w", None),
+        ("macro_calls.g_w".into(), paths(["macro_calls.g_w.$ff41"]))
+    );
+}
+
+#[test]
+fn text_above_the_design_selects_nothing() {
+    let cp = build_macros();
+    let src = std::fs::read_to_string(fixture("../macro_calls/macro_calls.sv")).unwrap();
+    for offset in 0..src.find("\n`INVERTER(").unwrap() {
+        assert!(cp.from_source(0, offset).is_none(), "offset {offset}");
+    }
+}

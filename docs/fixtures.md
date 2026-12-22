@@ -23,6 +23,7 @@ starting in Phase 1; Phase 0 only establishes the fixtures and the round-trip.
 | 2 | `ibex_soc/` | lowRISC Ibex (fetched, pinned) | No | `nightly.yml` only (`continue-on-error`) |
 | — | `hls_min/` | synthetic HLS provenance micro-fixture | **Yes**, via `cargo test` | `ci.yml` (Rust test job) |
 | — | `gen_loops/` | nested generate-loop micro-fixture | **Yes**, via `cargo test` | `ci.yml` (Rust test job) |
+| — | `macro_calls/` | macro call micro-fixture | **Yes**, via `cargo test` and `pytest` | `ci.yml` (Rust and Python test jobs) |
 | — | `neg_enum/` | negative enum value micro-fixture | **Yes**, via `cargo test` | `ci.yml` (Rust test job) |
 
 Tier 1 is small enough that the golden hierarchy is hand-verifiable and CI is
@@ -145,6 +146,20 @@ uv run --project elaborate svxprobe-elaborate --top gen_loops \
     fixtures/gen_loops/gen_loops.sv \
     --name-refs \
     -o fixtures/gen_loops/golden/hierarchy.json
+```
+
+## `macro_calls` — clicks on macro calls (#345)
+
+One small SystemVerilog file whose registers, next-state logic and a whole module come from
+macros. The cross-probe tests (`core/crates/xprobe/tests/crossprobe.rs`) click on its calls
+and their arguments. It has no traces. `elaborate/tests/test_macro_positions.py` checks that
+the harness still writes the committed golden, which is made from the repo root:
+
+```bash
+uv run --project elaborate svxprobe-elaborate --top macro_calls \
+    fixtures/macro_calls/macro_calls.sv \
+    --gate-level --name-refs \
+    -o fixtures/macro_calls/golden/hierarchy.json
 ```
 
 ## `neg_enum` — a negative enum value from RTL to trace (#331, #334)

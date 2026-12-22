@@ -22,7 +22,7 @@ import sys
 from typing import Any, Iterator, Optional
 
 import pyslang
-from pyslang import Bag, SourceManager
+from pyslang import Bag, SourceLocation, SourceManager, SourceRange
 from pyslang.analysis import AnalysisManager
 from pyslang.ast import Compilation, CompilationOptions
 from pyslang.parsing import PreprocessorOptions
@@ -282,6 +282,8 @@ class Elaborator:
         # Emitted C↔RTL correspondences and a cache of each scanned file's line-starts.
         self.source_map: list[dict[str, Any]] = []
         self._line_start_cache: dict[str, Optional[list[int]]] = {}
+        # Source files as bytes, read only to recognise pasted tokens (`_is_pasted`).
+        self._file_bytes: dict[str, bytes] = {}
         opts = CompilationOptions()
         if top:
             opts.topModules = {top}
@@ -350,6 +352,95 @@ class Elaborator:
             "offset": sl.offset,
         }
 
+    def _call_depth(self, sl: Any) -> int:
+        """How many macro calls `sl` is inside of; 0 is text of a file."""
+        depth = 0
+        while self.sm.isMacroLoc(sl):
+            sl = self.sm.getExpansionLoc(sl)
+            depth += 1
+        return depth
+
+    def _in_one_argument(self, start: Any, end: Any) -> bool:
+        """True when a range stays inside the text that a macro call gives for one
+        argument. slang gives that text several buffers when it holds macro calls of its
+        own. It treats a default argument alike, but the call does not contain that one."""
+        sm = self.sm
+        if not (sm.isMacroArgLoc(start) and sm.isMacroArgLoc(end)):
+            return False
+        if start.buffer != end.buffer and sm.getExpansionRange(start) != sm.getExpansionRange(end):
+            return False
+        call = sm.getExpansionRange(sm.getExpansionLoc(start))
+        given = sm.getOriginalLoc(start)
+        while given.buffer != call.start.buffer and sm.isMacroLoc(given):
+            given = sm.getExpansionLoc(given)
+        return (
+            given.buffer == call.start.buffer
+            and call.start.offset <= given.offset < call.end.offset
+        )
+
+    def _file_span(self, start: Any, end: Any, pasted: bool = False) -> tuple[Any, Any, bool]:
+        """Where a range stands in the source files, and whether its text is written
+        there (#345). Macro text has a buffer of its own, whose offsets mean nothing in
+        the file: a macro argument is taken to where the user wrote it, any other macro
+        text to the whole call. `pasted` says that an end is a token made with ``` `` ```,
+        which slang places at its first piece although it is written nowhere."""
+        sm = self.sm
+        written = True
+        while sm.isMacroLoc(start) or sm.isMacroLoc(end):
+            if not pasted and self._in_one_argument(start, end):
+                start, end = sm.getOriginalLoc(start), sm.getOriginalLoc(end)
+                continue
+            # Leave the inner call first, so that both ends meet in the same text.
+            depth_s, depth_e = self._call_depth(start), self._call_depth(end)
+            if depth_s >= depth_e:
+                start = sm.getExpansionRange(start).start
+            if depth_e >= depth_s:
+                end = sm.getExpansionRange(end).end
+            pasted = written = False
+        return start, end, written
+
+    def _is_pasted(self, sl: Any, text: str) -> bool:
+        """True if the token `text` at `sl` was pasted together from a macro argument
+        and more, so that the argument's source reads differently."""
+        if not self.sm.isMacroArgLoc(sl):
+            return False
+        sl = self.sm.getFullyOriginalLoc(sl)
+        path = self.sm.getFileName(sl)
+        if path not in self._file_bytes:
+            try:
+                with open(path, "rb") as fh:
+                    self._file_bytes[path] = fh.read()
+            except OSError:
+                self._file_bytes[path] = b""
+        want = text.encode()
+        return self._file_bytes[path][sl.offset : sl.offset + len(want)] != want
+
+    def _has_pasted_end(self, syntax: Any) -> bool:
+        """True if the first or last token of `syntax` is a pasted one."""
+        # An expression in parentheses has its own range, but the syntax with them.
+        while syntax is not None and syntax.kind == SyntaxKind.ParenthesizedExpression:
+            syntax = syntax.expression
+        if syntax is None:
+            return False
+        for token in (syntax.getFirstToken(), syntax.getLastToken()):
+            if not self.sm.isMacroArgLoc(token.location):
+                continue
+            try:
+                if self._is_pasted(token.location, token.rawText):
+                    return True
+            except UnicodeDecodeError:
+                pass  # a string literal that is not UTF-8; pasting makes no strings
+        return False
+
+    def _file_range(self, sr: Any, syntax: Any = None) -> dict[str, Any]:
+        """A slang source range as a model `Range`."""
+        start, end, _ = self._file_span(sr.start, sr.end, self._has_pasted_end(syntax))
+        return {
+            "file": self._file_id(self.sm.getFileName(start)),
+            "start": self._loc(start),
+            "end": self._loc(end),
+        }
+
     def _range_from_syntax(self, sym: Any) -> Optional[dict[str, Any]]:
         syntax = getattr(sym, "syntax", None)
         if syntax is None:
@@ -358,18 +449,13 @@ class Elaborator:
             sr = syntax.sourceRange
         except Exception:
             return None
-        return {
-            "file": self._file_id(self.sm.getFileName(sr.start)),
-            "start": self._loc(sr.start),
-            "end": self._loc(sr.end),
-        }
+        return self._file_range(sr, syntax)
 
     def _point_range(self, sl: Any) -> Optional[dict[str, Any]]:
         try:
-            loc = self._loc(sl)
+            return self._file_range(SourceRange(sl, sl))
         except Exception:
             return None
-        return {"file": self._file_id(self.sm.getFileName(sl)), "start": loc, "end": loc}
 
     # -- HLS provenance (#159) ----------------------------------------------
     def _read_line_starts(self, disk_path: str) -> Optional[list[int]]:
@@ -492,12 +578,7 @@ class Elaborator:
         construct" — sanctioned for the opt-in gate-level projection by ADR 0005 —
         so clicking a gate still cross-probes to source by lookup, never a guess."""
         try:
-            sr = expr.sourceRange
-            return {
-                "file": self._file_id(self.sm.getFileName(sr.start)),
-                "start": self._loc(sr.start),
-                "end": self._loc(sr.end),
-            }
+            return self._file_range(expr.sourceRange, expr.syntax)
         except Exception:
             return None
 
@@ -894,7 +975,11 @@ class Elaborator:
 
     def _select_suffix(self, node: Any) -> Optional[str]:
         """Bit-select suffix for an ElementSelect/RangeSelect node using its
-        *elaborated constant* bounds: `[0]` or `[7:4]`. None when not constant."""
+        *elaborated constant* bounds: `[0]` or `[7:4]`. None when not constant.
+
+        The bounds of a range come from the type slang gives the selected part, not from
+        `left` and `right`: in `[8 +: 8]` those are a base and a width. That type has the
+        direction of the declaration too (#348)."""
         k = _kind_name(node)
         if "ElementSelect" in k:
             idx = self._const_bit(getattr(node, "selector", None))
@@ -902,8 +987,9 @@ class Elaborator:
         if "RangeSelect" in k:
             msb = self._const_bit(getattr(node, "left", None))
             lsb = self._const_bit(getattr(node, "right", None))
-            if msb is not None and lsb is not None:
-                return f"[{msb}:{lsb}]"
+            if msb is not None and lsb is not None and node.type.hasFixedRange:
+                bits = node.type.fixedRange
+                return f"[{bits.left}:{bits.right}]"
         return None
 
     def _selects_in(self, node: Any) -> dict[str, str]:
@@ -2173,24 +2259,25 @@ class Elaborator:
             return sym_path[len(scope_path) + 1 :]
         return "/" + sym_path
 
-    def _add_name_ref(
-        self, sl: Any, length: int, cls: str, rel: str, end_off: Optional[int] = None
-    ) -> None:
-        """Record one identifier occurrence, deduped by (file, offset).
+    def _add_name_ref(self, start: Any, end: Any, pasted: bool, cls: str, rel: str) -> None:
+        """Record one identifier occurrence, deduped by (file, offset). A name that
+        only a macro's own text or token pasting gives is written nowhere in the files
+        (the call is not that name), so it yields no record.
 
         The same span is reached once per elaborated instance of its module, so
         dedup keeps the record with the **shortest `rel`** — which is the one taken
         against the innermost enclosing instance, i.e. the correct scope. Equal
         `rel`s (the port/backing-net dual declaration) break by `_NAME_CLASS_RANK`.
         """
-        if length <= 0 and end_off is None:
-            return
         try:
-            loc = self._loc(sl)
-            fid = self._file_id(self.sm.getFileName(sl))
+            start, end, written = self._file_span(start, end, pasted)
+            if not written:
+                return
+            loc = self._loc(start)
+            fid = self._file_id(self.sm.getFileName(start))
         except Exception:
             return
-        span = length if end_off is None else end_off - loc["offset"]
+        span = end.offset - loc["offset"]
         if span <= 0:
             return
         key = (fid, loc["offset"])
@@ -2211,6 +2298,11 @@ class Elaborator:
             "class": cls,
             "rel": rel,
         }
+
+    def _add_decl_ref(self, sl: Any, name: str, cls: str, rel: str) -> None:
+        """Record the name token of a declaration at `sl`."""
+        end = SourceLocation(sl.buffer, sl.offset + len(name))
+        self._add_name_ref(sl, end, self._is_pasted(sl, name), cls, rel)
 
     def _scan_name_refs(self) -> None:
         """Collect every identifier occurrence the elaboration can classify (#225).
@@ -2243,7 +2335,7 @@ class Elaborator:
                 )
                 dname = getattr(defn, "name", None)
                 if defn is not None and dname:
-                    self._add_name_ref(defn.location, len(dname), "module", "")
+                    self._add_decl_ref(defn.location, dname, "module", "")
                 if scope is None:
                     # A top instance has no instantiation site — its `location` *is* the
                     # definition name token just emitted.
@@ -2251,9 +2343,7 @@ class Elaborator:
             name = node["name"]
             loc = getattr(sym, "location", None)
             if name and loc is not None:
-                self._add_name_ref(
-                    loc, len(name), cls, self._name_ref_rel(node["path"], scope)
-                )
+                self._add_decl_ref(loc, name, cls, self._name_ref_rel(node["path"], scope))
 
         for nid, sym in self.instances:
             scope = self.nodes[nid]["path"]
@@ -2274,9 +2364,8 @@ class Elaborator:
                     sr = n.sourceRange
                 except Exception:
                     return
-                self._add_name_ref(
-                    sr.start, 0, cls, self._name_ref_rel(path, _scope), sr.end.offset
-                )
+                rel = self._name_ref_rel(path, _scope)
+                self._add_name_ref(sr.start, sr.end, self._has_pasted_end(n.syntax), cls, rel)
 
             try:
                 body.visit(cb)
