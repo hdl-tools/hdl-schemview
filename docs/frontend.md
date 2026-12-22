@@ -70,8 +70,17 @@ full-window.
 - State is seeded from `localStorage` per label: `detach:<label>:scope` (a schematic
   pane's scope), `detach:<label>:wave` (a `WaveSnapshot`), and `detach:<label>:trace`
   (`{steps}`). A trace pop-out needs **both** trace and scope keys — the trace it shows and
-  the scope its Hierarchy button falls back to. `storedTraceSteps` validates defensively,
-  so a stale or hand-edited snapshot boots into hierarchy mode rather than throwing.
+  the scope its Hierarchy button falls back to. Reading either back (`decodeWave`,
+  `decodeTraceSteps`) leaves out what is malformed, so a stale or hand-edited snapshot
+  costs a lane or a step rather than the window.
+- A `WaveSnapshot` names the lanes but **not their values**: storage holds a few MB, and
+  one clock with 200,000 changes exceeds it. The pop-out loads the design and trace named
+  in the snapshot into its own session, whatever main has loaded since. It shows the
+  lanes' names at once, and their values when all are fetched, by model path
+  (`refetchLanes`). A snapshot from before that change still brings its values, and they
+  are used as they are.
+- If storage refuses the snapshot, the log says so and no window opens. In a pop-out that
+  just loaded another trace it is only a warning, and the pane shows the new trace.
 - On pop-out, `hideTab` closes the originating in-app tab; the toolbar button re-reveals
   it.
 - **Gotcha:** the blanket `body.detached .pop-btn { display: none }` rule hides controls
@@ -257,13 +266,21 @@ Because one signal can be several lanes ("add another view" stacks the same sign
 can be read as hex *and* state name at once), **`ref` no longer identifies a lane**. Each
 lane carries a stable `WaveTrace.key`, minted per window, round-tripped in the snapshot,
 with counters reseeded on load via `laneCounterSeeds` so a pop-out never re-mints a
-collision. Reorder and remove stay index-keyed; the picker's *added* mark stays
-path-keyed.
+collision. Reorder and remove stay index-keyed.
+
+Whether a signal is already shown (`isShown`: the check on adding, and the *added* marks)
+goes by model path, **not** by `ref`: a simulator stores one entry for several names of a
+net, and a port and the net it connects to are still two signals. A sub-bus has its
+parent's path and does not count as the parent.
 
 `WaveTrace.path` carries the lane's canonical model node path, because a `signal_ref` is
 trace-specific and the model path is the portable key. That is what lets `loadTraceOnly`
 re-resolve every lane against a newly picked trace (`reresolveLane`), dropping signals the
-new trace lacks and re-deriving sub-buses from `WaveTrace.slice` + the parent path.
+new trace lacks and re-deriving sub-buses from `WaveTrace.slice` + the signal's path. A
+sub-bus of a sub-bus stores its bits counted in the signal itself. The fetches can take
+seconds and the pane stays usable meanwhile: lanes made in that time are fetched too, and
+all are replaced together, just before the pane is rebuilt, because `redrawTracks` matches
+lanes to rows by position.
 
 ### Geometry and reading
 
@@ -403,7 +420,8 @@ DOM environment:
 | --- | --- |
 | `log.ts` | `formatTime` (`HH:MM:SS`) + `formatLogEntry` for the status pane |
 | `prefs.ts` | `parseExcluded`/`formatExcluded`/`coerceExcluded` + thin localStorage wrappers (`excludedScopes`, `theme`, `semanticNames`, gate-level, picker-open) |
-| `schempick.ts` | `filterSignals`, `isTextEntryTag` (so the bare `a` hotkey doesn't fire while typing), `moveIndex` (clamped, no-wrap, floors at 0), and the trace step list |
+| `schempick.ts` | `filterSignals`, `isTextEntryTag` (so the bare `a` hotkey doesn't fire while typing), `moveIndex` (clamped, no-wrap, floors at 0), and the trace step list with its stored form |
+| `snapshot.ts` | `encodeWave`/`decodeWave`: what a waveform pop-out starts from, older formats included |
 | `schemhit.ts` | `resolveHit` (which model object a schematic click meant) and `isWireLit` (the #117 bundle rule: a member lights its trunk, never its siblings) |
 | `csrc.ts` | `isCLanguage`, `cSourceFiles`, and the RTL-vs-C pane decision |
 

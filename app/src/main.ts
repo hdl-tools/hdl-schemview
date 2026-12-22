@@ -36,6 +36,7 @@ import type {
   StartupArgs,
   TraceStep,
   TraceTimescale,
+  ValueChange,
   WaveLink,
 } from "./types";
 import { cSourceFiles, isCLanguage } from "./csrc";
@@ -54,6 +55,8 @@ import {
 } from "./bus";
 import { formatLogEntry, type LogLevel } from "./log";
 import {
+  decodeTraceSteps,
+  encodeTraceSteps,
   filterSignals,
   isTextEntryTag,
   moveIndex,
@@ -76,6 +79,7 @@ import {
   saveGateLevel,
   saveSemanticNames,
 } from "./prefs";
+import { decodeWave, encodeWave, type LoadSpec } from "./snapshot";
 import {
   defaultDisplayUnit,
   displayScale,
@@ -83,6 +87,7 @@ import {
   drawTrack,
   drawRuler,
   flattenLanes,
+  isShown,
   laneCounterSeeds,
   maxTime,
   moveLaneTo,
@@ -164,8 +169,9 @@ const state = {
   // User-set widths (px) for the resizable name/value columns; undefined → the CSS
   // default (minmax). Persisted in localStorage (#84).
   waveCol: {} as { name?: number; value?: number },
-  // The design main last loaded (#170), so a waveform pop-out can boot its own
-  // session on the same model. Null until the first successful load.
+  // What this window last loaded (#170), so that a waveform pop-out can boot its own
+  // session on the same design and trace. Null until the first successful load, and in a
+  // schematic pop-out. Presence gates waveform detach.
   loaded: null as LoadSpec | null,
   // This window's loaded design top (#171), so the waveform pane's signal picker can
   // seed its tree in a pop-out too — which has no #hierarchy and no nav stack to read
@@ -236,22 +242,6 @@ let wavePops = 0;
 // schematic panes use the default "main" session (an undefined session id).
 const sid: string | undefined = windowMode === "waveform" ? selfLabel : undefined;
 
-// What the main window last loaded, captured so a waveform pop-out can boot its own
-// session on the same design (#170): a pre-elaborated model, or a designlist to
-// re-elaborate. Presence gates waveform detach.
-type LoadSpec =
-  | { mode: "model"; model: string; trace: string; excluded: string[]; srcRoot: string }
-  | {
-      mode: "filelist";
-      filelist: string;
-      top: string;
-      incdirs: string[];
-      trace: string;
-      excluded: string[];
-      srcRoot: string;
-      hlsSrc: string[]; // declared C/C++ sources / search roots (#222)
-    };
-
 // Per-label localStorage seed keys. The main window writes a pop-out's initial state
 // before creating the window; the pop-out reads it synchronously on boot, so there is
 // no event race. Schematic seeds its scope (#169); waveform seeds its load spec + lanes
@@ -264,80 +254,14 @@ const detachWaveKey = (label: string) => `detach:${label}:wave`;
 // the scope its Hierarchy button falls back to.
 const detachTraceKey = (label: string) => `detach:${label}:trace`;
 
-// One seeded waveform pop-out: the design to (re)load under its own session, plus the
-// lanes/view/markers main was showing at pop-out time.
-interface WaveSnapshot {
-  load?: LoadSpec;
-  groups?: StoredGroup[]; // #182; pre-#182 snapshots carry `waves` instead (migrated on load)
-  waves?: StoredTrace[];
-  waveView?: TimeWindow | null;
-  markers?: Markers;
-  waveUnit?: DisplayUnit;
-}
-
-// A group serialized for a pop-out snapshot (#182): its lanes as StoredTraces.
-interface StoredGroup {
-  name: string;
-  collapsed: boolean;
-  waves: StoredTrace[];
-}
-function storeGroup(g: WaveGroup): StoredGroup {
-  return { name: g.name, collapsed: g.collapsed, waves: g.waves.map(storeTrace) };
-}
-function loadGroup(s: StoredGroup): WaveGroup {
-  return { name: s.name, collapsed: s.collapsed ?? false, waves: (s.waves ?? []).map(loadTrace) };
-}
-// Restore the pane's groups from a snapshot, migrating a pre-#182 flat `waves` list into
-// a single group. Always normalized so the trailing empty group is present.
-function loadGroups(snap: WaveSnapshot): WaveGroup[] {
-  const groups = snap.groups
-    ? snap.groups.map(loadGroup)
-    : snap.waves
-      ? [{ name: nextGroupName(), collapsed: false, waves: snap.waves.map(loadTrace) }]
-      : [];
-  return normalizeGroups(groups, nextGroupName);
-}
-
-// A WaveTrace carries an enumMap Map that JSON.stringify drops; (de)serialize it
-// as pairs so a detached waveform window rebuilds the exact lanes main has.
-interface StoredTrace {
-  key?: number; // #179 lane identity; optional so a pre-#179 snapshot still loads
-  ref: number;
-  name: string;
-  // Canonical model path of the signal (#170), so a lane survives a trace switch and
-  // an addressed append can re-resolve it against a different session's trace.
-  path?: string;
-  slice?: { hi: number; lo: number }; // a sub-bus of `path` (#179)
-  values: WaveTrace["values"];
-  radix?: Radix;
-  enumPairs?: [number, string][];
-  showName?: boolean;
-}
-function storeTrace(tr: WaveTrace): StoredTrace {
-  return {
-    key: tr.key,
-    ref: tr.ref,
-    name: tr.name,
-    path: tr.path,
-    slice: tr.slice,
-    values: tr.values,
-    radix: tr.radix,
-    enumPairs: tr.enumMap ? [...tr.enumMap] : undefined,
-    showName: tr.showName,
-  };
-}
-function loadTrace(s: StoredTrace): WaveTrace {
-  return {
-    key: s.key ?? nextLaneKey(), // mint one for a pre-#179 snapshot that lacks it
-    ref: s.ref,
-    name: s.name,
-    path: s.path,
-    slice: s.slice,
-    values: s.values,
-    radix: s.radix,
-    enumMap: s.enumPairs ? new Map(s.enumPairs) : undefined,
-    showName: s.showName,
-  };
+// Save what this waveform pane shows, for the pop-out `label` to start from. Throws when
+// storage refuses.
+function saveWaveSnapshot(label: string) {
+  const { loaded: load, groups, waveView, markers, waveUnit } = state;
+  localStorage.setItem(
+    detachWaveKey(label),
+    encodeWave({ load, groups, waveView, markers, waveUnit }),
+  );
 }
 
 type DetachablePane = "schematic" | "waveform";
@@ -358,28 +282,21 @@ async function popOut(pane: DetachablePane) {
   // #170 waveform), seeded once from main's current state; main keeps its own pane.
   const label =
     pane === "schematic" ? `schematic-${++schematicPops}` : `waveform-${++wavePops}`;
-  if (pane === "schematic") {
-    localStorage.setItem(detachScopeKey(label), context() ?? "");
-    // The trace is a list of steps, which is exactly what the backend re-derives
-    // from — so a pop-out restores the same walk with no server-side state to hand
-    // over. Written only while tracing, and cleared otherwise so a recycled label
-    // can't resurrect an earlier window's trace.
-    if (schemMode === "trace" && traceSteps.length) {
-      localStorage.setItem(detachTraceKey(label), JSON.stringify({ steps: traceSteps }));
-    } else {
-      localStorage.removeItem(detachTraceKey(label));
-    }
-  } else {
-    const snap: WaveSnapshot = {
-      load: state.loaded ?? undefined,
-      groups: state.groups.map(storeGroup),
-      waveView: state.waveView,
-      markers: state.markers,
-      waveUnit: state.waveUnit,
-    };
-    localStorage.setItem(detachWaveKey(label), JSON.stringify(snap));
-  }
   try {
+    if (pane === "schematic") {
+      localStorage.setItem(detachScopeKey(label), context() ?? "");
+      // The trace is a list of steps, which is exactly what the backend re-derives
+      // from — so a pop-out restores the same walk with no server-side state to hand
+      // over. Written only while tracing, and cleared otherwise so a recycled label
+      // can't resurrect an earlier window's trace.
+      if (schemMode === "trace" && traceSteps.length) {
+        localStorage.setItem(detachTraceKey(label), encodeTraceSteps(traceSteps));
+      } else {
+        localStorage.removeItem(detachTraceKey(label));
+      }
+    } else {
+      saveWaveSnapshot(label);
+    }
     const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
     const w = new WebviewWindow(label, {
       url: `index.html?pane=${pane}&win=${label}`,
@@ -739,14 +656,14 @@ function renderSignalList(sigs: SignalEntry[]) {
     host.appendChild(empty);
     return;
   }
-  // Lanes already pinned, keyed by model path (#170's WaveTrace.path) — so a re-click
-  // reads as a no-op rather than looking broken (addToWaveform dedupes silently).
-  const added = new Set(laneList().map((w) => w.path).filter(Boolean));
+  // Mark the signals already pinned, so a re-click reads as a no-op rather than looking
+  // broken (addToWaveform dedupes silently).
+  const lanes = laneList();
   for (const s of sigs) {
     const row = document.createElement("div");
     row.className = "snode";
     if (!s.in_trace) row.classList.add("dim");
-    if (added.has(s.path)) row.classList.add("added");
+    if (isShown(lanes, s.path)) row.classList.add("added");
     const name = document.createElement("span");
     name.className = "sname";
     name.textContent = s.name;
@@ -922,9 +839,9 @@ function renderPaletteList() {
     host.appendChild(empty);
     return;
   }
-  // Already-pinned lanes (main's own pane), keyed by model path — a re-pick is a
-  // silent no-op, so mark it rather than let it look broken (as the picker does).
-  const added = new Set(laneList().map((w) => w.path).filter(Boolean));
+  // Already-pinned lanes (main's own pane) — a re-pick is a silent no-op, so mark it
+  // rather than let it look broken (as the picker does).
+  const lanes = laneList();
   const input = $("schem-palette-input");
   input.removeAttribute("aria-activedescendant");
   paletteRows.forEach((s, i) => {
@@ -937,7 +854,7 @@ function renderPaletteList() {
     // convention) would misreport a usable row as unusable.
     const usable = schemMode === "trace" || s.in_trace;
     if (!usable) row.classList.add("dim");
-    if (added.has(s.path)) row.classList.add("added");
+    if (isShown(lanes, s.path)) row.classList.add("added");
     if (i === paletteActive) {
       row.classList.add("active");
       row.setAttribute("aria-selected", "true");
@@ -1221,10 +1138,8 @@ async function rewindTrace(i: number) {
   await renderTrace();
 }
 
-// Read a pop-out's seeded trace (#244 PR3). Defensive because localStorage is
-// user-visible and survives a version change: anything that is not a list of
-// well-formed steps yields none, so the pane boots into hierarchy rather than
-// throwing during init or sending garbage to the backend.
+// Read a pop-out's seeded trace (#244 PR3). An unreadable one yields no steps, so the
+// pane boots into hierarchy rather than throwing during init.
 function storedTraceSteps(label: string): TraceStep[] {
   let raw: string | null;
   try {
@@ -1233,22 +1148,9 @@ function storedTraceSteps(label: string): TraceStep[] {
     return [];
   }
   if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    const steps = (parsed as { steps?: unknown })?.steps;
-    if (!Array.isArray(steps)) return [];
-    return steps.filter(
-      (s): s is TraceStep =>
-        !!s &&
-        typeof (s as TraceStep).path === "string" &&
-        ((s as TraceStep).dir === "in" ||
-          (s as TraceStep).dir === "out" ||
-          (s as TraceStep).dir === "inout"),
-    );
-  } catch {
-    log("warn", `ignoring an unreadable trace snapshot for ${label}`);
-    return [];
-  }
+  const steps = decodeTraceSteps(raw);
+  if (!steps) log("warn", `ignoring an unreadable trace snapshot for ${label}`);
+  return steps ?? [];
 }
 
 // Draw a pin's trace controls (#244 PR4), in the outboard band `AFFORD_GUTTER`
@@ -4265,21 +4167,21 @@ function openSignalMenu(ev: MouseEvent, key: number) {
 }
 
 // Insert a derived track of parent[hi:lo] right after the parent, in the parent's group.
-// When the parent is a plain signal, the sub-bus records the parent path + slice so a
-// trace swap re-derives it (see reresolveLane); a sub-bus of a sub-bus can't be
-// re-derived from a single path, so it carries neither and is dropped on a swap (#179).
+// The sub-bus records the signal's path and the bits it takes of it, so a trace swap or a
+// pop-out re-derives it (see reresolveLane). A sub-bus of a sub-bus counts from the bits
+// its parent starts at.
 function makeSubBus(key: number, hi: number, lo: number) {
   const found = findLane(key);
   if (!found) return;
   const tr = found.group.waves[found.index];
   const values = tr.values.map((c) => ({ time: c.time, value: sliceBits(c.value, hi, lo) }));
-  const derivable = tr.path !== undefined && tr.slice === undefined;
+  const base = tr.slice?.lo ?? 0;
   found.group.waves.splice(found.index + 1, 0, {
     key: nextLaneKey(),
     ref: derivedSeq--,
     name: `${tr.name}[${hi}:${lo}]`,
-    path: derivable ? tr.path : undefined,
-    slice: derivable ? { hi, lo } : undefined,
+    path: tr.path,
+    slice: { hi: base + hi, lo: base + lo },
     values,
     radix: tr.radix ?? "hex",
   });
@@ -4631,13 +4533,15 @@ async function showInSchematic(anchor: NodeRef) {
 }
 
 // Append the signal as a new waveform lane; a no-op when the object has no trace
-// signal. Lanes stack in append order (#15). Deduped by trace ref by default — a
+// signal. Lanes stack in append order (#15). Deduped by default (`isShown`) — a
 // picker/schematic re-click of an already-pinned signal is a no-op — while the name
 // cell's "Add another view" (#179) deliberately bypasses this to stack a second lane.
 async function addToWaveform(wave: WaveLink, path?: string) {
   if (!wave.in_trace) return;
-  if (laneList().some((w) => w.ref === wave.signal_ref)) return;
+  const shown = () => isShown(laneList(), path, wave.signal_ref);
+  if (shown()) return;
   const values = await api.signalValues(wave.signal_ref, sid);
+  if (shown()) return; // a second click while the values were on their way (#340)
   // Enum-typed signals carry a value→name map; show the state name by default.
   const enumMap = wave.enum_map
     ? new Map(wave.enum_map.map((m) => [m.value, m.name]))
@@ -4880,7 +4784,8 @@ async function initDetached(pane: DetachablePane) {
   setupWaveInteraction();
   setupResizeRedraw();
   activateTab("wave-pane");
-  const snap = readWaveSnapshot();
+  const snap = decodeWave(localStorage.getItem(detachWaveKey(selfLabel)));
+  state.loaded = snap?.load ?? null;
   // Boot this pane's own backend session on the same design main loaded (#170), so
   // its trace queries (signal_values / trace_timescale) resolve independently.
   if (snap?.load) {
@@ -4899,35 +4804,69 @@ async function initDetached(pane: DetachablePane) {
   }
   state.waveUnit = defaultDisplayUnit(state.timescale);
   if (snap) {
-    // Seeded lanes are valid as-is: the pane booted on main's current trace, so their
-    // signal_refs still resolve. A later "Load trace…" re-resolves them by model path.
-    // Groups round-trip (#182); a pre-#182 snapshot's flat `waves` migrates to one group.
-    state.groups = loadGroups(snap);
+    state.groups = snap.groups;
     reseedLaneCounters(); // resume key/sub-bus-ref/group counters past the restored lanes
-    state.waveView = snap.waveView ?? null;
-    state.markers = snap.markers ?? { a: null, b: null };
     if (snap.waveUnit) state.waveUnit = snap.waveUnit;
   }
   // This pane's own trace picker (#170) — swaps only this pane's trace.
   $("load-trace").addEventListener("click", () => void loadTraceOnly());
   syncUnitSelect();
   loadColWidths();
-  renderWaves();
+  renderWaves(); // the lanes' names; their values can take seconds
   // This pane's own signal picker (#171), on this pane's session.
   setupPicker();
   await initPicker();
+  if (!snap) return;
+  // Without a session there is nothing to fetch from, and the names are worth keeping.
+  if (state.top) {
+    // Lanes that brought their values, from the version before #343, are valid as they
+    // are: the session above is on the trace they were read from.
+    const lost = await refetchLanes((t) => !t.values.length);
+    if (lost.length) {
+      log("warn", `could not fetch ${lost.join(", ")}`);
+      renderSignalList(pickerSigs); // refresh the "added" marks
+    }
+  }
+  // Only now: a zoom or marker set on lanes without values means nothing.
+  state.waveView = snap.waveView;
+  state.markers = snap.markers;
+  renderWaves();
 }
 
-// Read this waveform pane's seed snapshot (its design load spec + lanes), written by
-// the main window before it created the pop-out (#170).
-function readWaveSnapshot(): WaveSnapshot | null {
-  const raw = localStorage.getItem(detachWaveKey(selfLabel));
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as WaveSnapshot;
-  } catch {
-    return null; // malformed snapshot; start with an empty pane
+// Fetch the lanes that are `due` from this window's session, and drop those its trace
+// doesn't carry; returns the names dropped. Found by model path (#170): a `signal_ref`
+// belongs to the trace it came from. reresolveLane keeps a sub-bus sliced (and its
+// synthetic ref) rather than reverting it (#179).
+async function refetchLanes(due: (t: WaveTrace) => boolean): Promise<string[]> {
+  // By path: views and sub-buses of one signal share a fetch, which can take seconds.
+  const fetched = new Map<string, { ref: number; values: ValueChange[] } | null>();
+  // The lanes are listed anew each time: the user can add one meanwhile.
+  const nextPath = () =>
+    laneList().find((t) => t.path !== undefined && !fetched.has(t.path) && due(t))?.path;
+  for (let path = nextPath(); path !== undefined; path = nextPath()) {
+    fetched.set(path, null);
+    try {
+      const wave = (await api.probeNode(path, null, sid))?.wave;
+      if (!wave?.in_trace) continue;
+      const values = await api.signalValues(wave.signal_ref, sid);
+      fetched.set(path, { ref: wave.signal_ref, values });
+    } catch {
+      /* drop a lane that fails to re-resolve */
+    }
   }
+  // All at once, for the caller to render: redrawTracks matches lanes to rows by position.
+  const lost: string[] = [];
+  for (const group of state.groups) {
+    group.waves = group.waves.filter((t) => {
+      if (!due(t)) return true;
+      const sig = t.path === undefined ? null : fetched.get(t.path);
+      // Into the same object: an open menu holds on to it.
+      if (sig) Object.assign(t, reresolveLane(t, sig.ref, sig.values));
+      else lost.push(t.name);
+      return !!sig;
+    });
+  }
+  return lost;
 }
 
 // (Re)load `id`'s backend session on a design (#170) — a pre-elaborated model, or a
@@ -4955,8 +4894,7 @@ function loadPaneSession(spec: LoadSpec, id?: string): Promise<string> {
 // waveform pop-out it swaps only that pane's trace, leaving main and every other pane
 // untouched. Which session it hits is just `sid`.
 async function loadTraceOnly() {
-  // main reloads the design it last loaded; a pop-out reloads the one it was seeded with.
-  const spec = sid === undefined ? (state.loaded ?? undefined) : readWaveSnapshot()?.load;
+  const spec = state.loaded;
   if (!spec) {
     log("error", "load a design before loading a trace");
     return;
@@ -4973,7 +4911,6 @@ async function loadTraceOnly() {
     return;
   }
   if (!picked) return; // cancelled
-  const next: LoadSpec = { ...spec, trace: picked };
   log("info", `loading trace ${picked}…`);
   try {
     // Swap only the trace (#176): the design is unchanged, so this skips the model
@@ -4983,52 +4920,31 @@ async function loadTraceOnly() {
     log("error", `trace load failed: ${e}`);
     return;
   }
+  state.loaded = { ...spec, trace: picked }; // what a pop-out starts on from here
   try {
     state.timescale = await api.traceTimescale(sid);
   } catch {
     state.timescale = null;
   }
   state.waveUnit = defaultDisplayUnit(state.timescale);
-  // Re-resolve lanes against the new trace by model path, in place per group so grouping
-  // survives the swap (#182); drop any lane the new trace doesn't carry. reresolveLane
-  // keeps a sub-bus sliced (and its synthetic ref) rather than reverting it (#179).
-  for (const group of state.groups) {
-    const resolved: WaveTrace[] = [];
-    for (const t of group.waves) {
-      if (!t.path) continue; // no model path → can't re-resolve across traces
-      try {
-        const local = await api.probeNode(t.path, null, sid);
-        if (local?.wave?.in_trace) {
-          const values = await api.signalValues(local.wave.signal_ref, sid);
-          resolved.push(reresolveLane(t, local.wave.signal_ref, values));
-        }
-      } catch {
-        /* skip a lane that fails to re-resolve */
-      }
-    }
-    group.waves = resolved;
-  }
+  await refetchLanes(() => true); // grouping survives the swap (#182)
   normalizeWaveGroups(); // prune groups the swap emptied; keep the trailing empty
   state.waveView = null;
   state.markers = { a: null, b: null };
   if (sid === undefined) {
-    // main: remember the swap so a later pop-out seeds on the trace now on screen, and
-    // keep the toolbar's trace field honest about what is actually loaded.
-    state.loaded = next;
+    // Keep main's trace field honest about what is actually loaded.
     const field = document.getElementById("trace") as HTMLInputElement | null;
     if (field) field.value = picked;
   } else {
-    // A pop-out persists the new trace *and* the re-resolved groups together, so
-    // reopening it reseeds against the trace it is actually showing (pre-switch refs
-    // would mis-render).
-    const saved: WaveSnapshot = {
-      load: next,
-      groups: state.groups.map(storeGroup),
-      waveView: state.waveView,
-      markers: state.markers,
-      waveUnit: state.waveUnit,
-    };
-    localStorage.setItem(detachWaveKey(selfLabel), JSON.stringify(saved));
+    // Save the new trace *and* the lanes it carries together, so reopening this window
+    // reseeds on what it is showing.
+    try {
+      saveWaveSnapshot(selfLabel);
+    } catch (e) {
+      // Not an error: that would switch to the Status tab, and a pop-out has no tabs to
+      // come back by.
+      log("warn", `could not save this window's state: ${e}`);
+    }
   }
   syncUnitSelect();
   renderWaves();

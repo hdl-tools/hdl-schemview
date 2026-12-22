@@ -10,6 +10,7 @@ import type { NodeRef, ProbeResponse, SourceFile } from "./types";
 
 const api = vi.hoisted(() => ({
   loadDesign: vi.fn(),
+  loadTrace: vi.fn(),
   hierarchyTree: vi.fn(),
   scopeSignals: vi.fn(),
   scopeGraph: vi.fn(),
@@ -25,6 +26,20 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("./api", () => ({ api }));
 
+// The windows a pop-out creates, and the file picker "Load trace…" opens.
+const windows = vi.hoisted(() => ({ opened: vi.fn() }));
+vi.mock("@tauri-apps/api/webviewWindow", () => ({
+  WebviewWindow: class {
+    static getAll = async () => [];
+    constructor(label: string, opts: { url: string }) {
+      windows.opened(label, opts.url);
+    }
+    once = async () => () => {};
+  },
+}));
+const dialog = vi.hoisted(() => ({ open: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => dialog);
+
 // happy-dom has no layout, so main.ts's resize watcher has nothing to observe.
 vi.stubGlobal(
   "ResizeObserver",
@@ -38,10 +53,24 @@ vi.stubGlobal(
 const raf = globalThis.requestAnimationFrame;
 const $ = (id: string) => document.getElementById(id)!;
 const flush = () => new Promise((r) => setTimeout(r, 0));
+const frame = () => new Promise((r) => requestAnimationFrame(r));
 const shown = (pane: string) =>
   [...$(pane).querySelectorAll(".line")].map((l) =>
     l.textContent!.slice(l.querySelector(".ln")!.textContent!.length),
   );
+
+const storage = localStorage;
+/** A storage that is full: happy-dom's own can't be spied on. */
+const failWrites = () => {
+  const full = {
+    getItem: () => null,
+    removeItem: () => {},
+    setItem: () => {
+      throw new Error("quota exceeded");
+    },
+  };
+  vi.stubGlobal("localStorage", full);
+};
 
 /** A promise settled by hand, for holding a backend call open across a load. */
 function deferred<T>() {
@@ -111,8 +140,20 @@ beforeEach(async () => {
   api.nameRefs.mockResolvedValue([]);
   api.startupArgs.mockResolvedValue(null);
 
+  vi.stubGlobal("localStorage", storage);
+  storage.clear();
+  await bootPage();
+  ($("load-mode") as HTMLSelectElement).value = "model";
+  await load();
+  expect($("status-log").querySelector(".log-error")).toBeNull();
+});
+
+/** Open index.html as a window of its own; `url` is how a pop-out is told its pane. */
+async function bootPage(url = "index.html") {
+  history.replaceState(null, "", url);
+  document.body.className = "";
   document.body.innerHTML = html.replace(/^[\s\S]*<body[^>]*>|<script[\s\S]*$/g, "");
-  // Each test gets its own main.ts. Its boot handler is called directly: dispatching
+  // Each window gets its own main.ts. Its boot handler is called directly: dispatching
   // DOMContentLoaded would re-boot every earlier test's copy as well.
   vi.resetModules();
   const listen = vi.spyOn(document, "addEventListener");
@@ -122,10 +163,7 @@ beforeEach(async () => {
   bus = await import("./bus");
   (boot as () => void)();
   await flush();
-  ($("load-mode") as HTMLSelectElement).value = "model";
-  await load();
-  expect($("status-log").querySelector(".log-error")).toBeNull();
-});
+}
 
 describe("loading a design over another (#325)", () => {
   it("shows the file's new text on the next source jump", async () => {
@@ -288,6 +326,509 @@ describe("loading a design over another (#325)", () => {
     slow.resolve({ root: "top", nodes: [], edges: [] });
     await flush();
     expect($("schematic").textContent).toBe("new design");
+  });
+});
+
+// A design of a few signals for the waveform tests, by model path. The trace of a session
+// is what `signalValues` answers from; `refs` maps each path to its entry there.
+const changes = (...values: string[]) => values.map((value, i) => ({ time: i * 10, value }));
+let refs: Record<string, number>;
+let trace: Record<number, ReturnType<typeof changes>>;
+
+const signal = (path: string): ProbeResponse =>
+  ({
+    anchor: node(path),
+    source: null,
+    wave: {
+      in_trace: path in refs,
+      var_ref: 0,
+      signal_ref: refs[path] ?? 0,
+      full_name: path,
+      ...(path === "top.state" ? { enum_map: [{ name: "BUSY", value: 1 }] } : {}),
+    },
+    alternatives: [],
+  }) as unknown as ProbeResponse;
+
+function useSignals() {
+  // As in the fixture, a port and the net it connects to share one trace entry.
+  refs = { "top.bus.valid": 5, "top.core.mem_valid": 5, "top.bus": 6, "top.state": 7 };
+  trace = {
+    5: changes("0", "1"),
+    6: changes("0000000000000000", "1010101100010010"),
+    7: changes("0", "1"),
+  };
+  api.probeNode.mockImplementation(async (path: string) => signal(path));
+  api.signalValues.mockImplementation(async (ref: number) => trace[ref]);
+  api.scopeSignals.mockImplementation(async () =>
+    Object.keys(refs).map((path) => ({ path, name: path, kind: "Net", in_trace: true })),
+  );
+}
+
+/** The pane as the user reads it: group headers, and each lane with its last value. */
+const pane = () =>
+  [...$("wave-list").querySelectorAll(".wave-group-name, .wave-row-name, .wave-val-lbl")].map((e) =>
+    // A new group's number depends on how many loads came before.
+    e.textContent!.replace(/^Group \d+/, "Group"),
+  );
+const laneNames = () =>
+  [...$("wave-list").querySelectorAll(".wave-row-name")].map((e) => e.textContent!);
+const pickerRow = (path: string) =>
+  [...$("wave-picker-sigs").querySelectorAll<HTMLElement>(".snode")].find(
+    (r) => r.querySelector(".sname")!.textContent === path,
+  )!;
+async function pick(path: string) {
+  pickerRow(path).click();
+  await flush();
+}
+const choose = (item: string) =>
+  [...document.querySelectorAll<HTMLElement>("#ctxmenu .ctx-item")]
+    .find((i) => i.textContent!.startsWith(item))!
+    .click();
+const laneMenu = (i: number) =>
+  $("wave-list")
+    .querySelectorAll(".wave-row-name")
+    [i].dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+function subBus(lane: number, hi: number, lo: number) {
+  laneMenu(lane);
+  choose("Create sub-bus");
+  $("subbus-pop").querySelector<HTMLInputElement>(".hi")!.value = String(hi);
+  $("subbus-pop").querySelector<HTMLInputElement>(".lo")!.value = String(lo);
+  $("subbus-pop").querySelector("button")!.click();
+}
+function toGroup(lane: number, group: string) {
+  laneMenu(lane);
+  const item = [...document.querySelectorAll<HTMLElement>("#ctxmenu .ctx-item")].find((i) =>
+    i.textContent!.startsWith("Move to group"),
+  )!;
+  item.dispatchEvent(new MouseEvent("mouseenter"));
+  [...document.querySelectorAll<HTMLElement>("#ctxsubmenu .ctx-item")]
+    .find((i) => i.textContent!.startsWith(group))!
+    .click();
+}
+function removeLane(i: number) {
+  const buttons = $("wave-list").querySelectorAll<HTMLButtonElement>(".wave-btn");
+  [...buttons].filter((b) => b.textContent === "×")[i].click();
+}
+
+describe("adding a signal to the waveform (#340)", () => {
+  beforeEach(async () => {
+    useSignals();
+    await load();
+  });
+
+  it("adds two signals that share a trace entry", async () => {
+    await pick("top.bus.valid");
+    expect(pickerRow("top.core.mem_valid").classList.contains("added")).toBe(false);
+    await pick("top.core.mem_valid");
+    expect(laneNames()).toEqual(["top.bus.valid", "top.core.mem_valid"]);
+  });
+
+  it("adds the same signal once", async () => {
+    await pick("top.bus.valid");
+    expect(pickerRow("top.bus.valid").classList.contains("added")).toBe(true);
+    await pick("top.bus.valid");
+    expect(laneNames()).toEqual(["top.bus.valid"]);
+  });
+
+  it("marks it in the schematic's signal search", async () => {
+    await pick("top.bus.valid");
+    $("show-schematic").click();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    const added = () =>
+      [...$("schem-palette-list").querySelectorAll(".snode.added .sname")].map(
+        (e) => e.textContent,
+      );
+    await vi.waitFor(() => expect(added()).toEqual(["top.bus.valid"]));
+  });
+
+  it("adds the full bus next to its sub-bus", async () => {
+    await pick("top.bus");
+    subBus(0, 7, 0);
+    removeLane(0);
+    expect(laneNames()).toEqual(["top.bus[7:0]"]);
+    await pick("top.state"); // redraws the marks
+    expect(pickerRow("top.bus").classList.contains("added")).toBe(false);
+
+    await pick("top.bus");
+    expect(laneNames()).toEqual(["top.bus[7:0]", "top.state", "top.bus"]);
+  });
+
+  it("adds a slow signal once however often it is clicked", async () => {
+    const slow = deferred<unknown>();
+    api.signalValues.mockReturnValue(slow.promise);
+    await pick("top.bus.valid");
+    await pick("top.bus.valid");
+    slow.resolve(trace[5]);
+    await flush();
+    expect(laneNames()).toEqual(["top.bus.valid"]);
+  });
+});
+
+describe("loading another trace under the lanes (#343)", () => {
+  const swapped = async () => {
+    await vi.waitFor(() =>
+      expect($("status-log").textContent).toContain("loaded trace other.fst"),
+    );
+    await frame();
+  };
+  /** Load other.fst, and hold back the values of the first signal it fetches. */
+  async function startSwap() {
+    const slow = deferred<unknown>();
+    dialog.open.mockResolvedValue("other.fst");
+    trace = { 5: changes("1", "0"), 6: changes("0", "1100110000110100"), 7: changes("0", "0") };
+    api.signalValues.mockClear().mockReturnValueOnce(slow.promise);
+    $("load-trace").click();
+    await vi.waitFor(() => expect(api.signalValues).toHaveBeenCalled());
+    return () => slow.resolve(trace[api.signalValues.mock.calls[0][0]]);
+  }
+
+  beforeEach(async () => {
+    useSignals();
+    await load();
+    for (const path of ["top.bus.valid", "top.bus", "top.state"]) await pick(path);
+  });
+
+  it("keeps a signal added meanwhile", async () => {
+    const release = await startSwap();
+    await pick("top.core.mem_valid");
+    release();
+    await swapped();
+    expect(pane().slice(-3, -1)).toEqual(["top.core.mem_valid", "0"]);
+    expect(laneNames()).toHaveLength(4);
+  });
+
+  it("fetches a view and a sub-bus made meanwhile as well", async () => {
+    const release = await startSwap();
+    laneMenu(0);
+    choose("Add another view");
+    subBus(2, 15, 8);
+    release();
+    await swapped();
+    expect(pane().slice(1, -1)).toEqual([
+      "top.bus.valid", "0",
+      "top.bus.valid", "0",
+      "top.bus", "cc34",
+      "top.bus[15:8]", "cc",
+      "top.state", "0",
+    ]);
+  });
+
+  it("applies what a menu opened meanwhile does to the new values", async () => {
+    const release = await startSwap();
+    laneMenu(1);
+    release();
+    await swapped();
+    choose("Add another view");
+    await frame();
+    expect(pane().slice(3, 7)).toEqual(["top.bus", "cc34", "top.bus", "cc34"]);
+  });
+
+  it("keeps each value beside its own name when a lane is dropped", async () => {
+    const before = pane();
+    delete refs["top.bus.valid"];
+    const release = await startSwap(); // holds back top.bus
+    $("wave-zoom-reset").click(); // redraws the tracks
+    await frame();
+    expect(pane()).toEqual(before);
+    release();
+    await swapped();
+    expect(pane().slice(1, -1)).toEqual(["top.bus", "cc34", "top.state", "0"]);
+  });
+
+  it("drops a lane that fails to load, and no other", async () => {
+    api.probeNode.mockImplementation(async (path: string) => {
+      if (path === "top.bus") throw new Error("no such node");
+      return signal(path);
+    });
+    (await startSwap())();
+    await swapped();
+    expect(pane().slice(1, -1)).toEqual(["top.bus.valid", "0", "top.state", "0"]);
+  });
+});
+
+describe("popping out the waveform (#343)", () => {
+  const seeded = () => localStorage.getItem("detach:waveform-1:wave")!;
+  const popOut = async () => {
+    $("pop-waveform").click();
+    await vi.waitFor(() => expect(windows.opened).toHaveBeenCalled());
+  };
+  /** Continue as the window the last pop-out opened. */
+  const enterPopOut = async () => {
+    await bootPage(windows.opened.mock.lastCall![1]);
+    await vi.waitFor(() => expect($("wave-picker-sigs").children.length).toBeGreaterThan(0));
+  };
+  const logged = () => $("status-log").textContent;
+  /** Set a marker `x` percent along the ruler. */
+  const at = (x: number, button: string) => {
+    const ruler = $("wave-list").querySelector<HTMLElement>(".wave-ruler")!;
+    ruler.getBoundingClientRect = () => ({ left: 0, width: 100 }) as DOMRect;
+    const init = { bubbles: true, cancelable: true, clientX: x };
+    if (button === "right") ruler.dispatchEvent(new MouseEvent("contextmenu", init));
+    else for (const e of ["mousedown", "mouseup"]) ruler.dispatchEvent(new MouseEvent(e, init));
+  };
+  const readout = () => $("wave-readout").textContent;
+
+  beforeEach(async () => {
+    useSignals();
+    await load();
+    await pick("top.bus.valid");
+    await pick("top.bus");
+    await pick("top.state");
+  });
+
+  it("shows the same groups, lanes and sub-buses, with values of its own session", async () => {
+    subBus(1, 15, 8);
+    subBus(2, 3, 0); // a sub-bus of the sub-bus
+    laneMenu(0);
+    choose("Add another view");
+    toGroup(5, "Group");
+    const shown = [
+      "Group",
+      "top.bus.valid", "1",
+      "top.bus.valid", "1",
+      "top.bus", "ab12",
+      "top.bus[15:8]", "ab",
+      "top.bus[15:8][3:0]", "b",
+      "Group",
+      "top.state", "BUSY",
+      "Group — drop signals here",
+    ];
+    await vi.waitFor(() => expect(pane()).toEqual(shown));
+
+    await popOut();
+    expect(windows.opened).toHaveBeenCalledWith(
+      "waveform-1",
+      "index.html?pane=waveform&win=waveform-1",
+    );
+    api.signalValues.mockClear();
+    await enterPopOut();
+    await vi.waitFor(() => expect(pane()).toEqual(shown));
+    // Once per signal, however many lanes show it.
+    expect(api.signalValues.mock.calls).toEqual([5, 6, 7].map((ref) => [ref, "waveform-1"]));
+  });
+
+  it("tells what is added in the pop-out from what came along", async () => {
+    await popOut();
+    await enterPopOut();
+    await vi.waitFor(() => expect(pane()).toContain("BUSY"));
+    laneMenu(2);
+    choose("Add another view");
+    removeLane(3); // found by its key, as is the group's number below
+    expect(laneNames()).toEqual(["top.bus.valid", "top.bus", "top.state"]);
+    toGroup(2, "Group");
+    const groups = [...$("wave-list").querySelectorAll(".wave-group-name")].map(
+      (e) => /^Group \d+/.exec(e.textContent!)![0],
+    );
+    expect(new Set(groups).size).toBe(3);
+  });
+
+  it("names the lanes and can be used while their values are fetched", async () => {
+    await popOut();
+    const slow = deferred<unknown>();
+    api.signalValues.mockReturnValueOnce(slow.promise);
+    await enterPopOut();
+    await vi.waitFor(() => expect(api.signalValues).toHaveBeenCalled());
+    expect(pane().slice(1, -1)).toEqual(["top.bus.valid", "", "top.bus", "", "top.state", ""]);
+    $("wave-zoom-in").click(); // into nothing yet: must not outlast the wait
+    dialog.open.mockResolvedValue(null);
+    $("load-trace").click();
+    await vi.waitFor(() => expect(dialog.open).toHaveBeenCalled());
+
+    slow.resolve(trace[5]);
+    await vi.waitFor(() =>
+      expect(pane().slice(1, -1)).toEqual([
+        "top.bus.valid", "1", "top.bus", "ab12", "top.state", "BUSY",
+      ]),
+    );
+    at(100, "left");
+    await vi.waitFor(() => expect(readout()).toBe("A 10"));
+  });
+
+  it("keeps the lanes' names when its design does not load", async () => {
+    await popOut();
+    api.loadDesign.mockRejectedValue("no such file");
+    api.probeNode.mockRejectedValue("no design loaded");
+    await bootPage(windows.opened.mock.lastCall![1]);
+    await vi.waitFor(() => expect(logged()).toContain("pane load failed: no such file"));
+    await flush();
+    expect(laneNames()).toEqual(["top.bus.valid", "top.bus", "top.state"]);
+  });
+
+  it("keeps the view, the markers, the unit and a folded group", async () => {
+    trace[5] = changes(...Array.from({ length: 101 }, (_, i) => String(i % 2)));
+    api.traceTimescale.mockResolvedValue({ factor: 1, unit: "ns" });
+    await load();
+    for (const path of ["top.bus.valid", "top.bus", "top.state"]) await pick(path);
+    ($("wave-unit") as HTMLSelectElement).value = "us";
+    $("wave-unit").dispatchEvent(new Event("change"));
+    at(20, "left");
+    at(60, "right");
+    await vi.waitFor(() => expect(readout()).toBe("A 0.2 us   B 0.6 us   Δ 0.4 us"));
+    for (let i = 0; i < 4; i++) $("wave-zoom-in").click();
+    $("wave-list").querySelector<HTMLElement>(".wave-twist")!.click();
+
+    await popOut();
+    await enterPopOut();
+    await vi.waitFor(() => expect(readout()).toBe("A 0.2 us   B 0.6 us   Δ 0.4 us"));
+    expect(($("wave-unit") as HTMLSelectElement).value).toBe("us");
+    expect(pane()).toEqual(["Group", "Group — drop signals here"]);
+    $("wave-list").querySelector<HTMLElement>(".wave-twist")!.click();
+    expect(laneNames()).toHaveLength(3);
+    // Zoomed in about the middle: the left edge is no longer time 0.
+    at(0, "left");
+    await vi.waitFor(() => expect(readout()).toMatch(/^A 0\.3 us/));
+  });
+
+  it("does not store the values", async () => {
+    await popOut();
+    const before = seeded().length;
+    trace[5] = changes(...Array.from({ length: 5000 }, (_, i) => String(i % 2)));
+    await load();
+    for (const path of ["top.bus.valid", "top.bus", "top.state"]) await pick(path);
+    $("pop-waveform").click();
+    await vi.waitFor(() => expect(windows.opened).toHaveBeenCalledTimes(2));
+    expect(localStorage.getItem("detach:waveform-2:wave")!.length).toBe(before);
+  });
+
+  it("starts on the trace it was popped out from, whatever main loads next", async () => {
+    ($("trace") as HTMLInputElement).value = "a.fst";
+    await load();
+    await pick("top.bus");
+    await popOut();
+    ($("trace") as HTMLInputElement).value = "b.fst";
+    await load();
+    await enterPopOut();
+    expect(api.loadDesign.mock.lastCall![1]).toBe("a.fst");
+    // A trace entry number means nothing to another session: the lane is found by path.
+    expect(laneNames()).toEqual(["top.bus"]);
+  });
+
+  it("looks a lane up by path, and names one its trace no longer has", async () => {
+    await popOut();
+    refs = { "top.bus.valid": 8, "top.state": 7 };
+    trace[8] = changes("1", "0");
+    await enterPopOut();
+    await vi.waitFor(() =>
+      expect(pane()).toEqual([
+        "Group",
+        "top.bus.valid", "0",
+        "top.state", "BUSY",
+        "Group — drop signals here",
+      ]),
+    );
+    expect(logged()).toContain("top.bus");
+  });
+
+  it("no longer marks a lane as added when it fails to load", async () => {
+    await popOut();
+    const slow = deferred<unknown>();
+    api.signalValues.mockReturnValueOnce(slow.promise);
+    await enterPopOut();
+    expect(pickerRow("top.bus.valid").classList.contains("added")).toBe(true);
+    slow.resolve(Promise.reject(new Error("trace reader died")));
+    await vi.waitFor(() => expect(laneNames()).toEqual(["top.bus", "top.state"]));
+    expect(pickerRow("top.bus.valid").classList.contains("added")).toBe(false);
+  });
+
+  it("keeps a signal appended while the lanes are being fetched", async () => {
+    await popOut();
+    const slow = deferred<unknown>();
+    api.signalValues.mockReturnValueOnce(slow.promise);
+    refs["top.late"] = 5;
+    await bootPage(windows.opened.mock.lastCall![1]);
+    await vi.waitFor(() => expect(api.signalValues).toHaveBeenCalled());
+    await bus.publish(
+      bus.crossProbeSelection(signal("top.late"), ["waveform"], "main", "waveform-1"),
+    );
+    await flush();
+    slow.resolve(trace[5]);
+    await vi.waitFor(() =>
+      expect(laneNames()).toEqual(["top.bus.valid", "top.bus", "top.state", "top.late"]),
+    );
+  });
+
+  it("says so when the state cannot be stored, and opens no empty window", async () => {
+    failWrites();
+    $("pop-waveform").click();
+    await flush();
+    expect($("status-log").querySelector(".log-error")!.textContent).toContain("quota exceeded");
+    expect(windows.opened).not.toHaveBeenCalled();
+    expect(laneNames()).toHaveLength(3);
+  });
+
+  it("redraws on a new trace even when that cannot be stored", async () => {
+    await popOut();
+    await enterPopOut();
+    dialog.open.mockResolvedValue("other.fst");
+    trace[7] = changes("0", "0");
+    trace[5] = changes("1", "0");
+    failWrites();
+    $("load-trace").click();
+    await vi.waitFor(() => expect(logged()).toContain("loaded trace other.fst"));
+    expect(api.loadTrace).toHaveBeenCalledWith("other.fst", "waveform-1");
+    await vi.waitFor(() => expect(pane().slice(0, 3)).toEqual(["Group", "top.bus.valid", "0"]));
+    expect(logged()).toContain("quota exceeded");
+    // An error would switch to the log, and a pop-out has no tab to come back by.
+    expect($("wave-pane").classList.contains("active")).toBe(true);
+  });
+
+  it("stores the trace a pop-out swaps to", async () => {
+    await popOut();
+    await enterPopOut();
+    dialog.open.mockResolvedValue("other.fst");
+    $("load-trace").click();
+    await vi.waitFor(() => expect(logged()).toContain("loaded trace other.fst"));
+    await enterPopOut(); // the same window, reloaded
+    expect(api.loadDesign.mock.lastCall![1]).toBe("other.fst");
+    expect(laneNames()).toEqual(["top.bus.valid", "top.bus", "top.state"]);
+  });
+
+  it("shows what the previous version stored", async () => {
+    await popOut();
+    const snap = JSON.parse(seeded());
+    snap.groups[0].waves = [
+      { key: 1, ref: 6, name: "old", path: "top.bus", values: changes("0", "1"), radix: "hex" },
+      // It gave a sub-bus of a sub-bus no path.
+      { key: 2, ref: -1, name: "old[3:0][1:0]", values: changes("00", "10"), radix: "hex" },
+    ];
+    localStorage.setItem("detach:waveform-1:wave", JSON.stringify(snap));
+    await enterPopOut();
+    await vi.waitFor(() =>
+      expect(pane().slice(0, 5)).toEqual(["Group", "old", "1", "old[3:0][1:0]", "2"]),
+    );
+  });
+});
+
+describe("popping out the schematic (#343)", () => {
+  it("restores the trace walk", async () => {
+    $("mode-trace").click();
+    await showInSchematic(probe(0, "top.s"));
+    const steps = api.traceGraph.mock.lastCall![0];
+    expect(steps).toHaveLength(1);
+    $("pop-schematic").click();
+    await vi.waitFor(() => expect(windows.opened).toHaveBeenCalled());
+    api.traceGraph.mockClear();
+    await bootPage(windows.opened.mock.lastCall![1]);
+    await vi.waitFor(() => expect(api.traceGraph).toHaveBeenCalled());
+    expect(api.traceGraph.mock.lastCall![0]).toEqual(steps);
+  });
+
+  it("shows the scope and says so when the walk cannot be read", async () => {
+    localStorage.setItem("detach:schematic-1:scope", "top");
+    localStorage.setItem("detach:schematic-1:trace", "{");
+    await bootPage("index.html?pane=schematic&win=schematic-1");
+    await vi.waitFor(() =>
+      expect($("status-log").textContent).toContain("ignoring an unreadable trace snapshot"),
+    );
+    expect(api.scopeGraph.mock.lastCall![0]).toBe("top");
+  });
+
+  it("says so when the state cannot be stored", async () => {
+    failWrites();
+    $("pop-schematic").click();
+    await flush();
+    expect($("status-log").querySelector(".log-error")!.textContent).toContain("quota exceeded");
+    expect(windows.opened).not.toHaveBeenCalled();
   });
 });
 
