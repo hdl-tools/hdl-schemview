@@ -66,7 +66,7 @@ import {
   truncateTrace,
 } from "./schempick";
 import { blocksSpaceHotkey, panTarget, shouldStartPan } from "./pan";
-import { highlightLineRange } from "./source";
+import { highlightLineRange, splitLines } from "./source";
 import { tokenizeLines } from "./syntax";
 import { applyNameRefs } from "./names";
 import { lineColumn } from "./srcoffset";
@@ -170,7 +170,6 @@ interface ViewState {
 
 interface CachedSource {
   lines: string[];
-  lineStarts: number[];
   nameRefs?: NameRefDto[];
 }
 
@@ -230,14 +229,9 @@ interface LabelItem {
 }
 let labelItems: LabelItem[] = [];
 
-// The source pane's current file + per-line byte offsets (LF-based, matching the
-// model's source ranges), so a right-click resolves to a file byte offset for
-// `probe_source` (#19). Rebuilt by renderSource.
-let sourceCtx: { file: number; lineStarts: number[] } | null = null;
-
-// The C/C++ source pane's current click context (#159), analogous to sourceCtx but for
-// the #csrc pane, so a right-click there resolves to a C-file byte offset for probe_source.
-let csrcCtx: { file: number; lineStarts: number[] } | null = null;
+// The file each source pane shows, for `probe_source` to resolve a click in (#19, #159).
+let sourceFile: number | null = null;
+let csrcFile: number | null = null;
 // Per-file language (from source_files, #159), so a probe's SourceLoc can be routed to
 // the RTL pane or the C pane by its file's language. The C sources drive the picker.
 const fileLangs = new Map<number, string | null | undefined>();
@@ -398,7 +392,7 @@ function resetDesignState() {
   state.sourceView = null;
   for (const pane of [RTL_PANE, CSRC_PANE]) {
     $(pane.hostId).innerHTML = "";
-    pane.setCtx(null);
+    pane.setFile(null);
   }
   $("csrc-file").innerHTML = "";
   $("picker").style.display = "none";
@@ -3369,32 +3363,32 @@ async function showInSource(resp: ProbeResponse) {
 }
 
 // One source pane (RTL "Source" or "C/C++ source"): its host element id and where to
-// stash the click context. Both render the same line-list; only the target differs (#159).
+// note the file it shows. Both render the same line-list; only the target differs (#159).
 interface SourcePane {
   hostId: string;
   /** Whether to overlay model-driven name coloring (#225). The C/C++ pane is lexical
    *  only — the model never parses C, so it carries no name refs (ADR 0006). */
   semantic: boolean;
-  setCtx: (ctx: { file: number; lineStarts: number[] } | null) => void;
+  setFile: (file: number | null) => void;
   /** Counts renders: the last one asked for wins, whichever file is read first (#337). */
   gen: number;
 }
 const RTL_PANE: SourcePane = {
   hostId: "source",
   semantic: true,
-  setCtx: (c) => (sourceCtx = c),
+  setFile: (f) => (sourceFile = f),
   gen: 0,
 };
 const CSRC_PANE: SourcePane = {
   hostId: "csrc",
   semantic: false,
-  setCtx: (c) => (csrcCtx = c),
+  setFile: (f) => (csrcFile = f),
   gen: 0,
 };
 
 // Render a source file's lines into `pane`, highlighting `line..=endLine`. File ids are
 // unique design-wide, so the `state.source` cache holds both RTL and C files with no
-// collision; only the host + click-context differ between the two panes. They are *not*
+// collision; only the host + shown file differ between the two panes. They are *not*
 // unique across designs, so a render whose fetch a load overtook is dropped (#325).
 // Returns whether it drew.
 async function renderSourceInto(
@@ -3409,16 +3403,7 @@ async function renderSourceInto(
   if (!cached) {
     const text = await api.sourceText(file);
     if (gen !== designGen) return false;
-    const lines = text.split(/\r\n|\r|\n/);
-    // Byte offset of each line start, read from the RAW text (a CRLF terminator counts
-    // as its true two bytes). Only the source-click path (`offsetAt`) uses these now —
-    // the highlight below is line-based (#203), so it no longer depends on the offset
-    // basis matching slang's def_range.
-    const lineStarts: number[] = [0];
-    const term = /\r\n|\r|\n/g;
-    let m: RegExpExecArray | null;
-    while ((m = term.exec(text)) !== null) lineStarts.push(m.index + m[0].length);
-    cached = { lines, lineStarts };
+    cached = { lines: splitLines(text) };
     state.source.set(file, cached);
   }
   // Semantic name spans (#225), fetched once per file. Only the RTL pane asks: the C
@@ -3440,8 +3425,8 @@ function drawSource(
   line: number,
   endLine?: number,
 ) {
-  const { lines, lineStarts } = cached;
-  pane.setCtx({ file, lineStarts });
+  const { lines } = cached;
+  pane.setFile(file);
   // Remember the RTL pane's view so the Settings toggle can re-render in place.
   if (pane.semantic) state.sourceView = { file, line, endLine };
 
@@ -3455,7 +3440,7 @@ function drawSource(
   // Lexical syntax highlighting (#223). Tokenized once per render from the same cached
   // lines, so `lineTokens[i]` lines up with `lines[i]`. Each token renders as a bare text
   // node (`plain`) or a themed `.tok-*` span; the concatenation is the original line, so
-  // `sourceOffsetAt` still resolves a byte offset (via `lineColumn`).
+  // `sourcePositionAt` still finds the column (via `lineColumn`).
   // Semantic name coloring (#225) then splits `plain` tokens at the model's identifier
   // spans — lexer authoritative for lexical classes, model for names. Skipped when the
   // pane is lexical-only, the toggle is off, or the model carries no refs; the concat
@@ -4304,14 +4289,9 @@ function renderPicker(
 
 // -- source right-click → schematic / waveform (#19) -----------------------
 
-// Resolve a screen point in the source pane to a file byte offset, using the
-// caret position under the cursor plus the line's precomputed start offset.
-function sourceOffsetAt(
-  ctx: { lineStarts: number[] } | null,
-  x: number,
-  y: number,
-): number | null {
-  if (!ctx) return null;
+// Resolve a screen point in a source pane to the line and column of the caret position
+// under the cursor, as `api.probeSource` takes them.
+function sourcePositionAt(x: number, y: number): { line: number; col: number } | null {
   const doc = document as Document & {
     caretRangeFromPoint?: (x: number, y: number) => Range | null;
     caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
@@ -4329,13 +4309,20 @@ function sourceOffsetAt(
   const el = node.nodeType === Node.TEXT_NODE ? node.parentElement : (node as Element);
   const lineDiv = el?.closest<HTMLElement>(".line");
   if (!lineDiv?.dataset.lineIndex) return null;
-  const start = ctx.lineStarts[Number(lineDiv.dataset.lineIndex)];
+  const line = Number(lineDiv.dataset.lineIndex) + 1;
   // A click on the line-number gutter resolves to the start of the line's code.
-  if (el?.closest(".ln")) return start;
+  if (el?.closest(".ln")) return { line, col: 1 };
   // Syntax highlighting (#223) splits a line into many token nodes, so the caret's `col`
   // is an offset within one token — sum the tokens before it to recover the line column.
-  if (node.nodeType === Node.TEXT_NODE) return start + lineColumn(lineDiv, node, col);
-  return start + col; // element-level caret (rare) — preserve prior behavior
+  if (node.nodeType === Node.TEXT_NODE) col = lineColumn(lineDiv, node, col);
+  return { line, col: col + 1 }; // an element-level caret (rare) counts nodes: near enough
+}
+
+/** Ask what stands under the mouse in the source pane that shows `file`. */
+async function probeClick(file: number | null, ev: MouseEvent): Promise<ProbeResponse | null> {
+  const at = sourcePositionAt(ev.clientX, ev.clientY);
+  if (!at || file == null) return null;
+  return api.probeSource(file, at.line, at.col, context());
 }
 
 function closeContextMenu() {
@@ -4435,10 +4422,8 @@ function onSourceClick(ev: MouseEvent) {
 // object has no trace signal).
 async function onSourceContextMenu(ev: MouseEvent) {
   ev.preventDefault();
-  const offset = sourceOffsetAt(sourceCtx, ev.clientX, ev.clientY);
-  if (offset == null || !sourceCtx) return;
   const gen = designGen;
-  const resp = await api.probeSource(sourceCtx.file, offset, context());
+  const resp = await probeClick(sourceFile, ev);
   if (resp) await openSourceMenu(resp, ev, gen); // else nothing resolvable at this position
 }
 
@@ -4448,7 +4433,7 @@ async function onSourceContextMenu(ev: MouseEvent) {
 // `gen` is the `designGen` the click was made under.
 async function openSourceMenu(resp: ProbeResponse, ev: MouseEvent, gen: number) {
   const waveItem = await appendWaveItem(resp);
-  if (gen !== designGen) return; // probed at an offset in the replaced design's text
+  if (gen !== designGen) return; // probed at a place in the replaced design's text
   openContextMenu(ev.clientX, ev.clientY, [
     {
       label: "Show in schematic",
@@ -4468,10 +4453,8 @@ async function openSourceMenu(resp: ProbeResponse, ev: MouseEvent, gen: number) 
 // text drag-selection so tracing doesn't fight a copy.
 async function onCSourceClick(ev: MouseEvent) {
   if (!window.getSelection()?.isCollapsed) return;
-  const offset = sourceOffsetAt(csrcCtx, ev.clientX, ev.clientY);
-  if (offset == null || !csrcCtx) return;
   const gen = designGen;
-  const resp = await api.probeSource(csrcCtx.file, offset, context());
+  const resp = await probeClick(csrcFile, ev);
   if (resp && gen === designGen) await showInSource(resp);
 }
 
@@ -4479,10 +4462,8 @@ async function onCSourceClick(ev: MouseEvent) {
 // Append to waveform), resolved through the provenance map to the RTL node.
 async function onCSourceContextMenu(ev: MouseEvent) {
   ev.preventDefault();
-  const offset = sourceOffsetAt(csrcCtx, ev.clientX, ev.clientY);
-  if (offset == null || !csrcCtx) return;
   const gen = designGen;
-  const resp = await api.probeSource(csrcCtx.file, offset, context());
+  const resp = await probeClick(csrcFile, ev);
   if (resp) await openSourceMenu(resp, ev, gen);
 }
 

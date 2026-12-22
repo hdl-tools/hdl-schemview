@@ -104,14 +104,19 @@ async function load() {
   await vi.waitFor(() => expect(($("load") as HTMLButtonElement).disabled).toBe(false));
 }
 
+/** Have the browser find the caret at `offset` in `node`, wherever the mouse is. */
+function caretAt(node: Node, offset: number) {
+  (document as unknown as { caretRangeFromPoint: unknown }).caretRangeFromPoint = () => {
+    const range = document.createRange();
+    range.setStart(node, offset);
+    return range;
+  };
+}
+
 /** Right-click the first character of a pane's first line (or the bare pane, if empty). */
 async function rightClick(pane: string) {
   const line = $(pane).querySelector(".line");
-  (document as unknown as { caretRangeFromPoint: unknown }).caretRangeFromPoint = () => {
-    const range = document.createRange();
-    range.setStart(line?.childNodes[1] ?? $(pane), 0);
-    return range;
-  };
+  caretAt(line?.childNodes[1] ?? $(pane), 0);
   (line ?? $(pane)).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
   await flush();
 }
@@ -274,7 +279,7 @@ describe("loading a design over another (#325)", () => {
     // The backend replaces its session only on success, so the old one still answers.
     expect(shown("source")).toEqual(["module old;"]);
     await rightClick("source");
-    expect(api.probeSource).toHaveBeenCalledWith(0, 0, "top");
+    expect(api.probeSource).toHaveBeenCalledWith(0, 1, 1, "top");
   });
 
   it("re-reads the C/C++ pane, and closes it for a design without C sources", async () => {
@@ -1025,6 +1030,52 @@ describe("errors and menus in a pop-out (#342)", () => {
     menuOpen();
     button.click();
     expect($("ctxmenu").style.display).toBe("none");
+  });
+});
+
+describe("clicking in a source file that is not plain ASCII (#344)", () => {
+  const TEXT = "\ufeff// \u00a9 Andr\ufffd\r\n\r\n/* \u{1f600} */ x = sig;\rend";
+  /** Put the caret on `sig`, whose line the browser sees as several tokens. */
+  const caretOnSig = (pane: string) => {
+    const line = $(pane).querySelectorAll(".line")[2];
+    const token = [...line.childNodes].find((n) => n.textContent!.includes("sig"))!;
+    const node = token.firstChild ?? token;
+    caretAt(node, node.textContent!.indexOf("sig"));
+    return line as HTMLElement;
+  };
+
+  beforeEach(async () => {
+    files = [...files, { id: 1, path: "foo.cpp", language: "cpp" }];
+    texts = { 0: TEXT, 1: TEXT };
+    api.nameRefs.mockResolvedValue([{ line: 3, col: 14, len: 3, cls: "signal" }]);
+    await load();
+    await showInSource(probe(0));
+  });
+
+  it.each([
+    ["source", 0],
+    ["csrc", 1],
+  ])("sends the line and column of a right-click in #%s", async (pane, file) => {
+    const line = caretOnSig(pane);
+    line.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+    expect(api.probeSource.mock.calls).toEqual([[file, 3, 14, "top"]]);
+  });
+
+  it("sends the line and column of a left-click in the C/C++ pane", () => {
+    caretOnSig("csrc").click();
+    expect(api.probeSource.mock.calls).toEqual([[1, 3, 14, "top"]]);
+  });
+
+  it("takes a click on a line number as one on the start of the line", () => {
+    const line = $("source").querySelectorAll(".line")[2];
+    caretAt(line.querySelector(".ln")!.firstChild!, 1);
+    line.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+    expect(api.probeSource.mock.calls).toEqual([[0, 3, 1, "top"]]);
+  });
+
+  it("colors the name the model has there", () => {
+    const names = [...$("source").querySelectorAll(".tok-name-signal")];
+    expect(names.map((n) => n.textContent)).toEqual(["sig"]);
   });
 });
 

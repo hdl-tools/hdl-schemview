@@ -7,12 +7,13 @@
 // identifier the model didn't classify stays plain rather than guessed at).
 //
 // Invariant (shared with syntax.ts / srcoffset.ts): a line's tokens still concatenate
-// back to the original line exactly — `lineColumn`, and thus the whole byte-offset
-// cross-probe, depend on it. Unit-tested here.
+// back to the original line exactly — `lineColumn`, and thus where a click lands, depend
+// on it. Unit-tested here.
 
 import type { Token } from "./syntax";
 
-/** One identifier occurrence from the backend (`NameRefDto`); `line`/`col` are 1-based. */
+/** One identifier occurrence from the backend (`NameRefDto`); `line`/`col` are 1-based, and
+ *  `col`/`len` count UTF-16 units, so they index the line as a string. */
 export interface NameRef {
   line: number;
   col: number;
@@ -30,8 +31,7 @@ export interface RenderToken {
 /**
  * Split each line's `plain` tokens at the identifier spans for that line, tagging the
  * covered slice `name-<cls>`. `refs` is the whole file's ref list; it is grouped by line
- * once. Source is ASCII (RTL identifiers are), so a 1-based byte `col` equals a JS
- * string index — the same basis `syntax.ts` and `srcoffset.ts` already assume.
+ * once.
  */
 export function applyNameRefs(lines: Token[][], refs: NameRef[]): RenderToken[][] {
   if (!refs.length) return lines;

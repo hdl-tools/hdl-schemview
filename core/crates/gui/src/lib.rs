@@ -5,18 +5,20 @@
 //! as serializable DTOs. UI-toolkit-free so it builds and tests in CI; the Tauri
 //! shell in `app/src-tauri` is a thin wrapper that exposes these as commands.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
+mod source;
 pub mod startup;
 use serde::{Deserialize, Serialize};
+pub use source::Source;
 pub use startup::{StartupArgs, StartupError};
 use svxprobe_matcher::MatchOptions;
-use svxprobe_model::{Design, Dir, EnumMember, NodeId, NodeKind};
+use svxprobe_model::{Design, Dir, EnumMember, NameRef, NodeId, NodeKind};
 use svxprobe_schematic::{
     cone, expand, expand_with, is_navigable_scope, module_of, pin_width, scope_graph,
     scope_graph_with, trace_graph, TraceStep,
@@ -258,6 +260,7 @@ pub struct SourceLoc {
     /// so the highlight is correct whether the `def_range` byte offsets were computed
     /// against an LF or CRLF checkout (#203).
     pub end_line: u32,
+    /// 1-based byte column in the file, like the offsets: not a column of the text shown.
     pub col: u32,
     pub offset: u32,
     pub end_offset: u32,
@@ -303,9 +306,11 @@ pub struct SourceFile {
 }
 
 /// One identifier occurrence in a source file (#225), for the source pane's semantic
-/// coloring: a declaration name token or a resolved value reference, with the byte span
-/// (`line`/`col`/`len`) the frontend paints over and the kind that picks the color. The
-/// model's `rel`/`offset` stay backend-only — the pane needs neither to render.
+/// coloring: a declaration name token or a resolved value reference, with the span the
+/// frontend paints over and the kind that picks the color. The span is one of the text that
+/// `source_text` returns: `line` and `col` are 1-based, and `col` and `len` count UTF-16
+/// units (the model has bytes). The model's `rel`/`offset` stay backend-only — the pane
+/// needs neither to render.
 #[derive(Debug, Clone, Serialize)]
 pub struct NameRefDto {
     pub line: u32,
@@ -473,25 +478,6 @@ fn pick_source_path(src_root: &Path, path: &Path, exists: impl Fn(&Path) -> bool
     }
 }
 
-/// A source file of the model, not looked at on disk yet. Apart from the session, so that
-/// reading it (from a slow network share, say) does not keep the session busy (#337).
-pub struct SourcePath {
-    src_root: PathBuf,
-    path: String,
-}
-
-impl SourcePath {
-    pub fn read(&self) -> Result<String> {
-        let full = pick_source_path(&self.src_root, Path::new(&self.path), |p| p.exists());
-        let context = || format!("reading {}", full.display());
-        // Checked before opening: opening a named pipe waits for a writer that may never
-        // come. `metadata` follows symlinks.
-        let meta = std::fs::metadata(&full).with_context(context)?;
-        anyhow::ensure!(meta.is_file(), "{} is not a regular file", full.display());
-        std::fs::read_to_string(&full).with_context(context)
-    }
-}
-
 /// Opens traces for one session's design. Apart from the session, which can keep
 /// answering for its current trace in the meantime (#337).
 pub struct TraceLoader {
@@ -528,7 +514,8 @@ pub struct Session {
     cross: CrossProbe,
     /// `None` until a trace is loaded, for a design opened without one (#339).
     wave: Option<LoadedWave>,
-    src_root: PathBuf,
+    /// The design's source files by id, each with its text once that has been shown.
+    sources: HashMap<u32, Arc<Source>>,
     /// The model file the design was ingested from — `None` when it was elaborated
     /// in-memory (no on-disk path, so no wave_index cache key). Kept, with `opts`,
     /// so [`load_trace`](Self::load_trace) can re-match a new trace against this
@@ -609,10 +596,13 @@ impl Session {
             }
             (Some(wave), None) => CrossProbe::build(design, wave, &opts),
         };
+        let source = |path: &str| Arc::new(Source::new(src_root.as_ref(), path));
+        let files = &cross.design().doc.files;
+        let sources = files.iter().map(|f| (f.id, source(&f.path))).collect();
         Ok(Self {
             cross,
             wave,
-            src_root: src_root.as_ref().to_path_buf(),
+            sources,
             model: model.map(PathBuf::from),
             opts,
         })
@@ -849,30 +839,15 @@ impl Session {
     }
 
     pub fn source_text(&self, file: u32) -> Result<String> {
-        self.source_path(file)?.read()
+        self.source(file)?.read()
     }
 
-    /// Where `file` is, for reading it without the session. Resolved against the source
-    /// root, robustly: an absolute path is used as-is; otherwise `src_root/path` is
-    /// preferred, but when that does not exist and the path resolves as stored (already
-    /// relative to the process CWD — e.g. a designlist whose model records
-    /// `../../fixtures/...`) the stored path is used. This stops a mismatched src root
-    /// from double-applying `../..` into a path that points nowhere (the
-    /// `src_root/../../fixtures/...` "source unavailable" error).
-    pub fn source_path(&self, file: u32) -> Result<SourcePath> {
-        let path = self
-            .cross
-            .design()
-            .doc
-            .files
-            .iter()
-            .find(|f| f.id == file)
-            .map(|f| f.path.clone())
-            .with_context(|| format!("unknown file id {file}"))?;
-        Ok(SourcePath {
-            src_root: self.src_root.clone(),
-            path,
-        })
+    /// The source file `file`, for reading it without the session.
+    pub fn source(&self, file: u32) -> Result<Arc<Source>> {
+        self.sources
+            .get(&file)
+            .cloned()
+            .with_context(|| format!("unknown file id {file}"))
     }
 
     /// Every source file in the loaded design, with its language (#159). The frontend
@@ -896,18 +871,21 @@ impl Session {
     /// coloring. The bulk feed — one call per rendered file — so the pane never point-
     /// probes per token. Answered straight from the model's `name_refs` index; empty for
     /// a model elaborated without `--name-refs` (so the pane just renders lexically).
-    pub fn name_refs(&self, file: u32) -> Vec<NameRefDto> {
-        self.cross
-            .design()
-            .name_refs_in_file(file)
-            .into_iter()
-            .map(|r| NameRefDto {
+    /// They are places in the file's text, so that has to be read first.
+    pub fn name_refs(&self, file: u32) -> Result<Vec<NameRefDto>> {
+        let source = self.source(file)?;
+        let text = source.text()?;
+        let refs = self.cross.design().name_refs_in_file(file).into_iter();
+        let dto = |r: &NameRef| {
+            let (col, len) = text.columns(r.line, r.col, r.len)?;
+            Some(NameRefDto {
                 line: r.line,
-                col: r.col,
-                len: r.len,
+                col,
+                len,
                 cls: r.class.as_str().to_string(),
             })
-            .collect()
+        };
+        Ok(refs.filter_map(dto).collect())
     }
 
     pub fn signal_values(&mut self, signal_ref: u32) -> Vec<ValueChange> {
@@ -940,15 +918,20 @@ impl Session {
         Some(self.response(r))
     }
 
+    /// What stands at a place in the text of `file`: `line` and `col` are 1-based, and
+    /// `col` counts UTF-16 units, as a browser does. The text has to be read first: a place
+    /// is only known in the text that was shown.
     pub fn probe_source(
         &mut self,
         file: u32,
-        offset: usize,
+        line: u32,
+        col: u32,
         context: Option<&str>,
-    ) -> Option<ProbeResponse> {
+    ) -> Result<Option<ProbeResponse>> {
+        let offset = self.source(file)?.text()?.offset_at(line, col);
         self.set_context(context);
-        let r = self.cross.from_source(file, offset)?;
-        Some(self.response(r))
+        let r = offset.and_then(|offset| self.cross.from_source(file, offset));
+        Ok(r.map(|r| self.response(r)))
     }
 
     // -- helpers ------------------------------------------------------------

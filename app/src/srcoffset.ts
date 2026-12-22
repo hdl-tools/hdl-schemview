@@ -1,12 +1,12 @@
-// The caret→line-column DOM walk (#223), extracted from main.ts's `sourceOffsetAt` so the
+// The caret→line-column DOM walk (#223), extracted from main.ts's `sourcePositionAt` so the
 // part that must survive inline highlight spans (#223/#224) is unit-tested (happy-dom).
 //
 // Before highlighting, a rendered line held exactly one text node, so the caret's offset
 // within that node *was* the column. Now a line is a run of token nodes (bare text for
 // `plain`, `<span class="tok-…">` otherwise), so the caret offset is relative to one token.
 // `lineColumn` recovers the true column by summing the text length of the token nodes
-// before the caret's, keeping `lineStarts[line] + column` — the byte offset the source
-// cross-probe resolves through — correct.
+// before the caret's. It counts UTF-16 units, like all lengths and offsets in the DOM;
+// only the backend has the file's bytes, so it turns the column into a byte offset (#344).
 
 // The line-number gutter span rendered by `renderSourceInto`; not part of the code text.
 const GUTTER = "ln";

@@ -4,10 +4,11 @@
 // `/* */` block-comment state across line boundaries and returns one token row per line.
 //
 // Invariant: for every line, concatenating its tokens' `text` reproduces the line exactly.
-// `sourceOffsetAt` (via srcoffset.ts `lineColumn`) relies on it to keep the byte-offset
-// cross-probe correct now that a line renders as many nodes instead of one text node.
+// `sourcePositionAt` (via srcoffset.ts `lineColumn`) relies on it to find a click's column
+// now that a line renders as many nodes instead of one text node.
 
 import { isCLanguage } from "./csrc";
+import { splitLines } from "./source";
 
 export type TokenClass =
   | "keyword"
@@ -287,7 +288,7 @@ function scanLine(
 // `SourceFile.language` (omitted/null ⇒ SystemVerilog).
 export function tokenizeLines(text: string, lang?: string | null): Token[][] {
   const g = grammarFor(lang);
-  const lines = text.split(/\r\n|\r|\n/);
+  const lines = splitLines(text);
   const out: Token[][] = [];
   let inBlock = false;
   for (const line of lines) {

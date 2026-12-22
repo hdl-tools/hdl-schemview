@@ -365,17 +365,18 @@ which is why adding the C pane needed no `main.ts` change.
    pref. **RTL pane only** — the C pane is lexical-only per ADR 0006.
 
 > **Invariant (unit-tested in both modules):** a line's tokens concatenate back to the
-> original line **exactly**. This is what keeps the byte-offset cross-probe correct.
+> original line **exactly**. This is what makes a click land where it was made.
 
 Because a rendered line is now a run of token nodes rather than one text node, a caret
 offset is no longer the column. `srcoffset.ts` `lineColumn(lineDiv, node, offsetInNode)`
 sums the text length of the tokens before the caret's (skipping the `.ln` gutter) to
-recover the true column, keeping `lineStarts[line] + column` — the offset the source
-cross-probe resolves through — correct.
+recover the true column. `sourcePositionAt` sends that, with the line, to `probe_source`,
+which turns it into a byte offset: the frontend cannot, because it has the decoded text and
+not the file's bytes (#344). `splitLines` ends a line exactly where the backend and slang do.
 
 **Source state is per design.** File numbers are reused between designs, so once the
 backend has swapped designs, `load()` calls `resetDesignState`: it empties `state.source`,
-both panes and their click contexts, the pickers, the selection and the trace steps. It also
+both panes and the files they show, the pickers, the selection and the trace steps. It also
 bumps `designGen`, which a source fetch or source right-click checks after each `await`, so
 an answer that belongs to the replaced design is dropped. A **failed** load resets nothing:
 the backend replaces its session only on success, so the old design is still the one being
@@ -400,10 +401,9 @@ background, so the user can act in between and answers can arrive out of order:
 `end_line`, and `highlightLineRange` lights `line..=end_line`, so Show-in-source lands on
 the right line regardless of the `def_range` offset basis. An earlier byte-offset approach
 assumed offsets were raw file bytes, which is wrong for the committed golden (LF-based), so
-deep constructs drifted up on a CRLF checkout. `lineStarts` is retained only for the
-source-*click* path, which shares the same offset basis, and a repo-wide
-`.gitattributes eol=lf` pins RTL sources and goldens to LF on every platform so the working
-tree matches.
+deep constructs drifted up on a CRLF checkout. The source-*click* path does depend on the
+offset basis, so a repo-wide `.gitattributes eol=lf` pins RTL sources and goldens to LF on
+every platform and the working tree matches.
 
 `csrc.ts` routes each `SourceLoc` to the RTL or C pane. Its `isCLanguage` is the single
 list of C/C++ language tags and is **reused by `syntax.ts`'s `grammarFor`**, so the pane a

@@ -3,6 +3,15 @@
 // result to the per-line divs.
 
 /**
+ * The lines of a source file. A line ends only where slang ends it, because the model's
+ * line numbers are slang's. The backend finds a clicked line by the same rule
+ * (`line_starts` in core/crates/gui/src/source.rs).
+ */
+export function splitLines(text: string): string[] {
+  return text.split(/\r\n|\n\r|\r|\n/);
+}
+
+/**
  * Index of the line containing byte `offset`: the largest `i` with
  * `lineStarts[i] <= offset`, clamped into `[0, lineStarts.length - 1]`.
  * `lineStarts` is the monotonically increasing byte offset of each line start.
