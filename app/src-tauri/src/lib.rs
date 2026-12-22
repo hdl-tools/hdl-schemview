@@ -19,9 +19,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use serde::Serialize;
 use svxprobe_gui::{
-    ConeLimits, NameRefDto, ProbeResponse, Projection, Session, SignalEntry, SourceFile,
-    StartupArgs, StartupError, TraceStepReq, TreeNode,
+    ConeLimits, HarnessReport, NameRefDto, ProbeResponse, Projection, Session, SignalEntry,
+    SourceFile, StartupArgs, StartupError, TraceStepReq, TreeNode,
 };
 
 mod bench;
@@ -60,14 +61,24 @@ impl Slot {
         f(session)
     }
 
-    /// Put `session` in place and return the design's top scope. The previous session is
-    /// freed after the lock is released, since that takes a while for a large one.
-    fn store(&self, session: Session) -> String {
+    /// Put `session` in place. The previous session is freed after the lock is released,
+    /// since that takes a while for a large one.
+    fn store(&self, session: Session, report: HarnessReport) -> Loaded {
         let top = session.design_top();
         let old = lock(&self.session).replace(session);
         drop(old);
-        top
+        Loaded { top, report }
     }
+}
+
+/// The answer to loading a design. Mirrors `app/src/types.ts` `Loaded`.
+#[derive(Debug, Serialize)]
+struct Loaded {
+    /// The design's top scope.
+    top: String,
+    /// Empty for a model file, which carries no such report.
+    #[serde(flatten)]
+    report: HarnessReport,
 }
 
 /// Lock `m` even if a command panicked while holding it. Nothing here is left half
@@ -158,10 +169,10 @@ async fn load_design(
     trace: String,
     excluded: Vec<String>,
     src_root: String,
-) -> CmdResult<String> {
+) -> CmdResult<Loaded> {
     change_session(&state, session_id, move |slot| {
         let session = Session::load(&model, &trace, excluded, &src_root).map_err(fmt_err)?;
-        Ok(slot.store(session))
+        Ok(slot.store(session, HarnessReport::default()))
     })
     .await
 }
@@ -180,16 +191,16 @@ async fn elaborate_and_load(
     excluded: Vec<String>,
     src_root: String,
     hls_src: Option<Vec<String>>,
-) -> CmdResult<String> {
+) -> CmdResult<Loaded> {
     // Optional so an omitted arg means "no C sources declared" (#222) — the same
     // shape as session_id, keeping existing callers working unchanged.
     let hls_src = hls_src.unwrap_or_default();
     change_session(&state, session_id, move |slot| {
-        let session = Session::elaborate_and_load(
+        let (session, report) = Session::elaborate_and_load(
             &filelist, &top, &incdirs, &trace, excluded, &src_root, &hls_src,
         )
         .map_err(fmt_err)?;
-        Ok(slot.store(session))
+        Ok(slot.store(session, report))
     })
     .await
 }
@@ -546,13 +557,13 @@ mod tests {
         id: &str,
         trace: String,
         src_root: &Path,
-    ) -> CmdResult<String> {
+    ) -> CmdResult<Loaded> {
         let (id, model) = (Some(id.to_string()), fixture("golden/hierarchy.json"));
         let src_root = src_root.to_string_lossy().into_owned();
         load_design(app.state(), id, model, trace, vec![], src_root).await
     }
 
-    async fn load(app: &AppHandle<MockRuntime>, id: &str) -> CmdResult<String> {
+    async fn load(app: &AppHandle<MockRuntime>, id: &str) -> CmdResult<Loaded> {
         let trace = fixture("traces/picorv32_soc.fst");
         load_from(app, id, trace, Path::new(&fixture("../.."))).await
     }
@@ -753,12 +764,12 @@ mod tests {
 
         // Another window is not held up.
         assert_eq!(
-            block_on(load(app.handle(), "waveform-2")).unwrap(),
+            block_on(load(app.handle(), "waveform-2")).unwrap().top,
             "picorv32_soc"
         );
 
         release.send(()).unwrap();
-        assert_eq!(block_on(loading).unwrap().unwrap(), "picorv32_soc");
+        assert_eq!(block_on(loading).unwrap().unwrap().top, "picorv32_soc");
         block_on(closing).unwrap().unwrap();
         let e = trace_timescale(app.state(), Some("waveform-1".into())).unwrap_err();
         assert_eq!(e, "no design loaded for session 'waveform-1'");

@@ -781,7 +781,26 @@ def test_main_surfaces_diagnostics_and_fails_on_empty_design(
     err = capsys.readouterr().err
     assert rc == 0, err
     assert "undeclared" in err, err
+    # The app reads the number off this line (#338).
+    errors = sum(": error: " in line for line in err.splitlines())
+    last = err.splitlines()[-1]
+    assert errors and last.endswith(f" files, {errors} errors"), err
     assert out.exists(), "partial model is still written (best-effort)"
+
+    good = tmp_path / "good.sv"
+    good.write_text("module good; endmodule\n")
+    assert main([str(good), "--top", "good", "-o", str(out)]) == 0
+    assert capsys.readouterr().err == "elaborated good: 1 nodes, 1 files, 0 errors\n"
+
+    # Common, and nothing is left out of the model for it: said, but not an error.
+    mixed = tmp_path / "mixed.sv"
+    mixed.write_text(
+        "module a; endmodule\n`timescale 1ns/1ps\nmodule b; a u_a(); endmodule\n"
+    )
+    assert main([str(mixed), "--top", "b", "-o", str(out)]) == 0
+    err = capsys.readouterr().err
+    assert "warning: design element does not have a time scale" in err
+    assert err.endswith(" files, 0 errors\n"), err
 
     # A top that elaborates nothing fails loudly instead of emitting a blank model.
     out2 = tmp_path / "out2.json"
