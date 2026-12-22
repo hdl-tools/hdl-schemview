@@ -106,7 +106,8 @@ the full sync rule are in [`docs/data-model.md`](docs/data-model.md).
 **What runs where:** `ci.yml` (every push/PR) covers the Rust gates, the matcher on both
 trace formats, the Python lint/test/schema gates, the RTL `always_ff` lint, and golden
 reproducibility. `app.yml` builds and bundles the Tauri app when `app/` or `core/crates/`
-change. `nightly.yml` and `nix.yml` do not gate a PR. The full account of all four
+change. Only the two `ci.yml` jobs are required to merge; check `app.yml` yourself when it
+runs. `nightly.yml` and `nix.yml` do not gate a PR. The full account of all four
 workflows — including the packaging traps they encode — is in
 [`docs/development.md`](docs/development.md).
 
