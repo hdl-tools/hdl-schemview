@@ -356,6 +356,10 @@ fn load_trace_persists_the_wave_index_cache() {
 fn load_trace_failure_leaves_the_session_intact() {
     let mut s = session(); // FST
     assert!(s.load_trace(&fixture("traces/no-such-trace.fst")).is_err());
+    assert!(
+        s.load_trace(&fixture("golden/hierarchy.json")).is_err(),
+        "a file that is not a trace"
+    );
 
     assert_eq!(s.design_top(), "picorv32_soc");
     let r = s
@@ -366,6 +370,51 @@ fn load_trace_failure_leaves_the_session_intact() {
         s.signal_values(r.wave.signal_ref).len() > 2,
         "the original trace's values are still loadable"
     );
+}
+
+/// A copy of the fixture model and VCD whose wave_index cache write lands on the trace
+/// itself: the cache's temp file is hard-linked to it. That write happens after matching,
+/// so a second open of the trace would find garbage (#336).
+fn trace_overwritten_by_the_match(test: &str) -> (String, String) {
+    let dir = std::env::temp_dir().join(format!("svxprobe-gui-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (model, trace) = (dir.join("hierarchy.json"), dir.join("t.vcd"));
+    std::fs::copy(fixture("golden/hierarchy.json"), &model).unwrap();
+    std::fs::copy(fixture("traces/picorv32_soc.vcd"), &trace).unwrap();
+    let mut tmp = svxprobe_ingest::wave_index_cache_path(&model, &trace).into_os_string();
+    tmp.push(".tmp");
+    std::fs::create_dir_all(Path::new(&tmp).parent().unwrap()).unwrap();
+    std::fs::hard_link(&trace, &tmp).unwrap();
+    let text = |p: PathBuf| p.to_string_lossy().into_owned();
+    (text(model), text(trace))
+}
+
+fn assert_serves_the_overwritten_trace(s: &mut Session, trace: &str) {
+    assert!(
+        svxprobe_wave::LoadedWave::open(trace).is_err(),
+        "the match should have overwritten the trace, or this test proves nothing"
+    );
+    let r = s.probe_signal("tb.dut.g_lane[0].bus.valid", None).unwrap();
+    assert!(s.signal_values(r.wave.signal_ref).len() > 2);
+}
+
+#[test]
+fn load_opens_the_trace_once() {
+    let (model, trace) = trace_overwritten_by_the_match("load-once");
+    let mut s = Session::load(&model, &trace, vec![], repo_root())
+        .expect("the trace is not opened again after matching");
+    assert_serves_the_overwritten_trace(&mut s, &trace);
+}
+
+#[test]
+fn load_trace_opens_the_trace_once() {
+    let (model, trace) = trace_overwritten_by_the_match("swap-once");
+    let fst = fixture("traces/picorv32_soc.fst");
+    let mut s = Session::load(&model, &fst, vec![], repo_root()).unwrap();
+    s.load_trace(&trace)
+        .expect("the trace is not opened again after matching");
+    assert_serves_the_overwritten_trace(&mut s, &trace);
 }
 
 // --- scope_signals: the waveform pane's signal picker (#171) ---

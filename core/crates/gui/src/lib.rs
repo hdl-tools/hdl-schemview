@@ -483,7 +483,7 @@ impl Session {
         hls_src: &[String],
     ) -> Result<Self> {
         let (json, log) = elaborate_to_json(filelist, top, incdirs, hls_src)?;
-        let design = svxprobe_ingest::from_slice(&json)?;
+        let design = svxprobe_ingest::from_vec(json)?;
         // The harness itself fails a top that elaborates nothing, so this is
         // belt-and-braces against a *different* design coming back than the one
         // asked for; keep it, and surface whatever the harness said on stderr.
@@ -503,7 +503,7 @@ impl Session {
         excluded: Vec<String>,
         src_root: impl AsRef<Path>,
     ) -> Result<Self> {
-        let mut wave = LoadedWave::open(trace)?;
+        let wave = LoadedWave::open(trace)?;
         let opts = MatchOptions {
             excluded_scopes: excluded,
             anchor: None,
@@ -516,9 +516,6 @@ impl Session {
             }
             None => CrossProbe::build(design, &wave, &opts),
         };
-        // Re-open: build() borrowed `wave`; we keep a fresh handle for lazy value
-        // loading. (Opening twice is cheap — only the header is parsed.)
-        wave = LoadedWave::open(trace)?;
         Ok(Self {
             cross,
             wave,
@@ -539,18 +536,16 @@ impl Session {
     /// The trace is opened *before* any state changes, so a bad path leaves the
     /// session intact and still serving its current trace.
     pub fn load_trace(&mut self, trace: &str) -> Result<()> {
-        let probe = LoadedWave::open(trace)?;
+        let wave = LoadedWave::open(trace)?;
         // With the model on disk, the new trace's index is cached like a fresh load's
         // (#153); an in-memory (elaborated) design has no cache key, so it matches.
         match &self.model {
             Some(m) => self
                 .cross
-                .rematch_cached(&probe, &self.opts, m, Path::new(trace)),
-            None => self.cross.rematch(&probe, &self.opts),
+                .rematch_cached(&wave, &self.opts, m, Path::new(trace)),
+            None => self.cross.rematch(&wave, &self.opts),
         }
-        // Re-open: rematch borrowed `probe`; keep a fresh handle for lazy value
-        // loading, mirroring `from_design`.
-        self.wave = LoadedWave::open(trace)?;
+        self.wave = wave;
         Ok(())
     }
 

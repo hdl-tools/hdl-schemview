@@ -27,8 +27,8 @@ storage swap. The navigation and `cone()` rows are what make that case if it hol
   `--offline`, so nothing is fetched — but the crates (incl. `criterion`) must already
   be in the local cargo registry cache. If `cargo build --offline -p scale-bench` fails,
   the cache is incomplete and the run cannot proceed.
-- **~2–3 GB of free RAM** for the optional 1M basis (measured peak is 1,549 MB, in the
-  `prepare` step — the load itself peaks lower). It runs last on purpose.
+- **~2–3 GB of free RAM** for the optional 1M basis (the measured peak was 1,549 MB, in the
+  `prepare` step, before #336 took about the size of the JSON off it). It runs last on purpose.
 - Close other heavy applications: peak-RSS and latency numbers are both sensitive to
   background load, and the report records free RAM at start so the reading can be judged.
 
@@ -229,7 +229,7 @@ Three layers, because no single tool covers all the axes:
    | mode | measures |
    | --- | --- |
    | `prepare` | materializes the model JSON into a scratch dir and times `build_cache` — the one-time cost any Phase-B store must beat. Run first; the others need it. |
-   | `from_slice` | cold path: JSON parse + referential-integrity validation + index build |
+   | `from_slice` | cold path: JSON parse + referential-integrity validation + index build. The scenario itself keeps the JSON in memory, which the app's own cold load no longer does (#336, §Findings) |
    | `cache_hit` | warm path (#21): mmap + validating access + **deserialize** + index build |
    | `access_checked` | mmap + bytecheck validation only — no deserialize (#237) |
    | `access_unchecked` | same without validation, to price validation separately (#237) |
@@ -550,6 +550,44 @@ itself, because it looks up one path per prefix (up to seven) for each signal.
 
 These rows no longer time the drop of the 100K-node design, about 12 ms per iteration here.
 Criterion matcher figures from before this change include it.
+
+### One trace open, and the JSON freed after parsing (2026-12-22, #336)
+
+Measured on a 4-core Linux cloud VM shared with other jobs (load average 3–9), so read the
+memory columns and treat wall times as rough. Before and after ran alternately.
+
+**Cold load at 1M nodes** (376 MB of JSON). The raw JSON used to stay in memory until the load
+was finished; it is now freed as soon as it is parsed.
+
+| at 1M, peak RSS | before | after |
+| --- | --: | --: |
+| `svxprobe ingest`, no cache present: parse, write the cache, build the indices | 1,383 MB | 1,007 MB |
+| `svxprobe cache` / scenario `prepare`: parse, write the cache | 1,383 MB | 1,007 MB |
+| the ingest step of a designlist load: parse, build the indices | 1,050 MB | 926 MB |
+
+Two or more runs each, agreeing within 20 MB. Wall time did not change beyond the noise: both
+versions took 2.9–3.5 s for `svxprobe cache` and for an uncached load, with the same CPU time.
+The last row feeds a finished JSON buffer to the ingest step and does not run the harness. The
+`from_slice` scenario still reports 1,050 MB, because it holds the JSON itself. So does
+`cache_hit` (1,315 MB here), although a warm load in the app never reads the JSON: a plain
+warm `svxprobe ingest` peaked at 939 MB. To repeat the first row, delete the `.schemview_data/`
+directory beside the model and read the peak RSS of `svxprobe ingest <model.json>`.
+
+**Trace open.** A load and a trace swap each opened the trace twice, on the assumption that
+opening parses only the header. That holds for FST; opening a VCD or GHW reads the whole file.
+The trace is now opened once and kept. With the `golden` model, its caches warm, and a
+generated 483 MB VCD (three runs each):
+
+| | before | after |
+| --- | --: | --: |
+| load, wall | 3.2–6.2 s | 1.5–2.3 s |
+| swap to the same VCD, wall | 3.0–4.0 s | 2.2–2.5 s |
+| load, peak RSS | 651 MB | 573 MB |
+| swap, peak RSS | 753 MB | 652 MB |
+| load of the 30 KB fixture FST, wall | 10–15 ms | 5–7 ms |
+
+These peaks include the pages of the VCD itself, which is memory-mapped while it is read. GHW
+was not timed.
 
 ## Handing the results over
 

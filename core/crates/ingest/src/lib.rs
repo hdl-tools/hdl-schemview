@@ -34,6 +34,20 @@ pub fn from_slice(bytes: &[u8]) -> Result<Design> {
     Ok(Design::from_document(doc))
 }
 
+/// [`from_slice`] for a caller done with the JSON: frees it before the index build.
+pub fn from_vec(bytes: Vec<u8>) -> Result<Design> {
+    Ok(Design::from_document(parse_and_free(bytes)?))
+}
+
+/// Parse + validate, freeing the raw JSON in between: at 1M nodes it is hundreds of MB,
+/// which must not sit under the cache write and the index build (#336).
+fn parse_and_free(bytes: Vec<u8>) -> Result<Document> {
+    let doc: Document = serde_json::from_slice(&bytes).context("deserializing Node-model JSON")?;
+    drop(bytes);
+    validate(&doc)?;
+    Ok(doc)
+}
+
 /// Read and parse a Node-model document from a file path, using a derived rkyv
 /// cache beside the JSON when a fresh, version-matched one exists.
 ///
@@ -48,8 +62,7 @@ pub fn from_path(path: impl AsRef<Path>) -> Result<Design> {
     }
     let bytes =
         std::fs::read(path).with_context(|| format!("reading model file {}", path.display()))?;
-    let doc: Document = serde_json::from_slice(&bytes).context("deserializing Node-model JSON")?;
-    validate(&doc)?;
+    let doc = parse_and_free(bytes)?;
     // Best-effort: a cache-write failure (read-only dir, full disk) must not fail
     // the load — the JSON stays golden.
     let (doc, _) = write_cache(path, doc);
@@ -64,8 +77,7 @@ pub fn build_cache(path: impl AsRef<Path>) -> Result<PathBuf> {
     let path = path.as_ref();
     let bytes =
         std::fs::read(path).with_context(|| format!("reading model file {}", path.display()))?;
-    let doc: Document = serde_json::from_slice(&bytes).context("deserializing Node-model JSON")?;
-    validate(&doc)?;
+    let doc = parse_and_free(bytes)?;
     let (_, res) = write_cache(path, doc);
     res?;
     Ok(cache_path_for(path))
@@ -824,6 +836,18 @@ mod tests {
         assert_eq!(d1.doc.name_refs, d2.doc.name_refs);
         assert_eq!(d2.doc.name_refs.len(), 2);
         assert_eq!(d2.name_ref_at(0, 20).map(|r| r.rel.as_str()), Some("a"));
+    }
+
+    #[test]
+    fn a_document_with_bad_refs_is_never_loaded_or_cached() {
+        // A cache hit skips validation, so a bad archive would load silently.
+        let bad = DOC.replace("\"children\":[1]", "\"children\":[99]");
+        assert!(from_vec(bad.clone().into_bytes()).is_err());
+        let model = scratch("bad_refs").join("m.json");
+        std::fs::write(&model, &bad).unwrap();
+        assert!(from_path(&model).is_err());
+        assert!(build_cache(&model).is_err());
+        assert!(!cache_path_for(&model).exists());
     }
 
     #[test]
