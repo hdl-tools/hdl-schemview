@@ -1015,7 +1015,7 @@ function navToScope(path: string) {
 
 // Keep the tree's selection in step with whatever sets the scope (tree click,
 // schematic drill, breadcrumb). A scope deeper than the fetched tree has no
-// row yet — the highlight simply clears until that branch is expanded. A detached
+// row yet — nothing is highlighted until that branch is expanded. A detached
 // pane has no tree at all, hence the null guard.
 function highlightTree(path: string) {
   hierTree?.highlight(path);

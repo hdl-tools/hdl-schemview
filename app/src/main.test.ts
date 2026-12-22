@@ -630,16 +630,33 @@ describe("moving between scopes (#354)", () => {
 
     it("restores its zoom if the tab is hidden before the next scope is there", async () => {
       const zoom = zoomIn();
+      $("schematic").scrollLeft = 60;
       const slow = deferred<unknown>();
       api.scopeGraph.mockReturnValueOnce(slow.promise);
       tree("top.u");
       hideSchematic();
+      $("schematic").scrollLeft = 0; // as a browser says of a hidden pane
       slow.resolve(graph("top.u"));
       await settled("top.u");
       $("show-schematic").click();
       crumb(0);
       await settled("top");
       expect(zoomed()).toBe(zoom);
+      expect($("schematic").scrollLeft).toBe(60);
+    });
+
+    it("restores its zoom if it was drawn again while its tab was hidden", async () => {
+      const zoom = zoomIn();
+      $("schematic").scrollLeft = 60;
+      hideSchematic();
+      $("schematic").scrollLeft = 0;
+      $("set-gate-level").click();
+      await vi.waitFor(() => expect($("schematic").childElementCount).toBe(0), { interval: 0 });
+      await settled("top");
+      $("schematic").scrollLeft = 0; // it could not be scrolled
+      $("show-schematic").click();
+      expect(zoomed()).toBe(zoom);
+      expect($("schematic").scrollLeft).toBe(60);
     });
 
     it("fits it when its tab is shown while it is drawn again", async () => {
@@ -748,6 +765,15 @@ describe("moving between scopes (#354)", () => {
       expect(crumbs()).toMatch(/^Trace:/);
     });
 
+    it("does not draw a trace again that is already shown", async () => {
+      await trace();
+      const calls = api.traceGraph.mock.calls.length;
+      $("mode-trace").click();
+      await flush();
+      expect(api.traceGraph.mock.calls).toHaveLength(calls);
+      await settled("top.v");
+    });
+
     it("shows no scope below the text of an empty trace", async () => {
       tree("top.u");
       await vi.waitFor(() => expect($("schematic").childElementCount).toBe(0), { interval: 0 });
@@ -778,6 +804,18 @@ describe("moving between scopes (#354)", () => {
       api.loadDesign.mockResolvedValueOnce({ ...loaded(), top: "new_top" });
       await load();
       expect(heard).toEqual(["new_top"]);
+    });
+
+    it("is where a pop-out starts that was not listening yet, or is reloaded", async () => {
+      Object.assign(scopes, newDesign);
+      await trace();
+      $("pop-schematic").click();
+      await vi.waitFor(() => expect(windows.opened).toHaveBeenCalled());
+      expect(localStorage.getItem("detach:schematic-1:scope")).toBe("top");
+      api.loadDesign.mockResolvedValueOnce({ ...loaded(), top: "new_top" });
+      await load();
+      expect(localStorage.getItem("detach:schematic-1:scope")).toBe("new_top");
+      expect(localStorage.getItem("detach:schematic-1:trace")).toBeNull();
     });
 
     it("takes the old drawing off the canvas, also when its top cannot be shown", async () => {

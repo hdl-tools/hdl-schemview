@@ -99,6 +99,18 @@ describe("createTree", () => {
     expect(rowFor(h, "soc.cpu.regs")).toBeTruthy();
   });
 
+  it("highlights a row that was not there yet once it is", async () => {
+    const h = host();
+    const fetchChildren = async (path: string) =>
+      path === "soc" ? top() : node(path, [node(`${path}.regs`)]);
+    const t = createTree({ host: h, fetchChildren, onSelect: () => {} });
+    await t.init("soc");
+    t.highlight("soc.cpu.regs");
+    expect(h.querySelector(".sel")).toBeNull();
+    await click(rowFor(h, "soc.cpu")!.querySelector(".twist") as HTMLElement);
+    expect(rowFor(h, "soc.cpu.regs")!.classList.contains("sel")).toBe(true);
+  });
+
   // The child list is reserved synchronously, so a second click landing mid-fetch
   // can't attach a duplicate one.
   it("expands once when clicked twice during the fetch", async () => {

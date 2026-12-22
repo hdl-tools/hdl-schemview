@@ -25,7 +25,8 @@ Each `.tab-group` has a `.tabbar`; a tab's own controls ride in a per-tab `.tab-
 
 `activateTab(panelId)` toggles `.active` within a group **and redraws the now-visible
 view** — schematic and waveform containers have zero size while hidden, so
-`refreshSchematic` re-fits a `schematicDirty` schematic and `redrawTracks` re-paints the
+`refreshSchematic` gives a schematic drawn meanwhile (`schematicDirty`) its saved view, or
+fits it, and `redrawTracks` re-paints the
 canvas. The Schematic and Waveform tab buttons start `hidden`; `activateTab` un-hides one
 when it is activated, so the toolbar buttons and cross-probe actions reveal the on-demand
 views.
@@ -77,7 +78,8 @@ full-window.
 - State is seeded from `localStorage` per label: `detach:<label>:scope` (a schematic
   pane's scope), `detach:<label>:wave` (a `WaveSnapshot`), and `detach:<label>:trace`
   (`{steps}`). A trace pop-out needs **both** trace and scope keys — the trace it shows and
-  the scope its Hierarchy button falls back to. Reading either back (`decodeWave`,
+  the scope its Hierarchy button falls back to. A load sets the schematic keys to the new top,
+  for a window that is still starting or is reloaded. Reading either back (`decodeWave`,
   `decodeTraceSteps`) leaves out what is malformed, so a stale or hand-edited snapshot
   costs a lane or a step rather than the window.
 - A `WaveSnapshot` names the lanes but **not their values**: storage holds a few MB, and
@@ -114,9 +116,9 @@ fetches one scope, and `showInSchematic` tries the enclosing scopes from the ins
   and an answer that is no longer the latest is dropped. So is a failure, which concerns
   nothing the user still waits for. `schemGen` does the same for the layout that follows.
 - `viewCache` holds the zoom and scroll position each scope was left with, and
-  `rememberCurrentView` fills it when a scope makes way for another or for a trace. It skips
-  a scope that is still being laid out, or was drawn in a hidden tab and not fitted yet
-  (`schematicDirty`): the zoom is not its own then.
+  `rememberCurrentView` fills it when a scope makes way for another or for a trace, or its tab
+  is hidden. It skips a scope that is still being laid out, as the zoom is not its own then,
+  and a hidden pane, which has no scroll position.
 
 ### Rendering
 
