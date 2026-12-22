@@ -1,10 +1,12 @@
 import { expect, it, vi } from "vitest";
-import shell from "../src-tauri/src/lib.rs?raw";
+import shellSource from "../src-tauri/src/lib.rs?raw";
 import { api } from "./api";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
+// A checkout on Windows has CRLF.
+const shell = shellSource.replaceAll("\r\n", "\n");
 const sorted = (names: Iterable<string>) => [...names].sort();
 
 /** Each `#[tauri::command]` of the shell, with the arguments it takes from the frontend. */

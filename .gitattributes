@@ -25,6 +25,9 @@
 # Committed elaborated model goldens (byte offsets embedded; must match the LF source).
 fixtures/**/*.json text eol=lf
 
+# Written by a Rust test, which compares the file with what it would write (#362).
+app/src/dto.samples.ts text eol=lf
+
 # VCD traces are text (keep LF); FST/GHW are binary — never EOL-convert them.
 *.vcd  text eol=lf
 *.fst  binary
