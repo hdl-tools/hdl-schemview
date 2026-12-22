@@ -238,9 +238,11 @@ struct CacheArchive {
 // of the match options (a changed model can renumber node ids; changed exclusions
 // change the mapping). It lives beside the model JSON, like the model cache.
 
-/// Bumped whenever the wave_index archive layout changes incompatibly (#153);
-/// independent of [`RKYV_FORMAT_VERSION`], which gates the model cache.
-pub const WAVE_INDEX_FORMAT_VERSION: u32 = 1;
+/// Bumped whenever the wave_index archive layout changes incompatibly (#153) or the
+/// matcher links signals differently (#323), since a fresh archive would otherwise
+/// keep serving the old links; independent of [`RKYV_FORMAT_VERSION`], which gates
+/// the model cache.
+pub const WAVE_INDEX_FORMAT_VERSION: u32 = 2;
 
 /// `<model dir>/.schemview_data/<model name>.<trace name>.waveidx.rkyv`. Keyed by
 /// both file names so distinct model/trace pairs in one dir don't collide.
@@ -946,6 +948,28 @@ mod tests {
         write_wave_index(&model, &trace, 1, &[(0u32, 7u64)]).unwrap();
 
         std::fs::write(&trace, b"$version different $end padding").unwrap();
+        assert!(try_load_wave_index(&model, &trace, 1).is_none());
+    }
+
+    #[test]
+    fn wave_index_cache_from_before_a_matcher_fix_is_a_miss() {
+        let dir = scratch("wi_version");
+        let (model, trace) = model_and_trace(&dir);
+        let (model_len, model_mtime_ns) = source_meta(&model).unwrap();
+        let (trace_len, trace_mtime_ns) = source_meta(&trace).unwrap();
+        // Fresh in every other respect, but written by version 1, which linked
+        // signals under `genblkN` to outer ones (#323).
+        let archive = WaveIndexArchive {
+            wave_index_format_version: 1,
+            model_len,
+            model_mtime_ns,
+            trace_len,
+            trace_mtime_ns,
+            opts_hash: 1,
+            pairs: vec![(0, 7)],
+        };
+        let bytes = rkyv::to_bytes::<RkyvError>(&archive).unwrap();
+        write_bytes_atomic(&wave_index_cache_path(&model, &trace), &bytes).unwrap();
         assert!(try_load_wave_index(&model, &trace, 1).is_none());
     }
 

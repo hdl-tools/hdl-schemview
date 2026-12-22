@@ -6,12 +6,15 @@
 //! a threshold with zero "mystery" (uncategorized) misses.
 
 mod anchor;
+mod genblk;
 pub mod normalize;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use svxprobe_model::{Design, NodeId, NodeKind, WaveSignalRef};
 use svxprobe_wave::WaveVar;
+
+use genblk::{is_genblock, GenblkFallback};
 
 pub use anchor::detect_anchor;
 pub use normalize::{classify, Classification, NormalizeConfig, Rule};
@@ -103,19 +106,59 @@ pub fn run_match(design: &mut Design, signals: &[WaveVar], opts: &MatchOptions) 
     // node → wave lookup then returns the canonical signal name).
     let mut to_index: Vec<(NodeId, u32, bool)> = Vec::new();
 
-    for s in signals {
-        match classify(&cfg, &s.full_name) {
+    // Look every path up as written first: the genblk fallback must know which nodes
+    // the trace already names before it may give one to another signal.
+    let looked_up: Vec<(Classification, Option<NodeId>)> = signals
+        .iter()
+        .map(|s| {
+            let class = classify(&cfg, &s.full_name);
+            let node = match &class {
+                Classification::InDesign { candidate, .. } => pick_node(design, candidate),
+                _ => None,
+            };
+            (class, node)
+        })
+        .collect();
+    let taken: HashSet<NodeId> = looked_up.iter().filter_map(|(_, node)| *node).collect();
+    let pending: HashSet<&str> = signals
+        .iter()
+        .zip(&looked_up)
+        .filter_map(|(s, looked_up)| match looked_up {
+            (Classification::InDesign { candidate, .. }, None)
+                if !s.is_parameter && !is_parameter_path(design, candidate) =>
+            {
+                Some(candidate.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let genblk = GenblkFallback::build(design, &pending, &taken);
+
+    for (s, (class, exact)) in signals.iter().zip(looked_up) {
+        match class {
             Classification::InDesign {
                 candidate,
                 mut trail,
             } => {
+                let across_genblk = genblk.leaf(&candidate);
+                let direct_signal =
+                    exact.or_else(|| across_genblk.and_then(|p| pick_node(design, p)));
                 // Resolve via the interface-alias fallback (drop a holder
                 // segment) when the direct path has no node.
-                let alias = alias_path(design, &candidate);
-                let direct_signal = pick_node(design, &candidate);
+                let alias = if direct_signal.is_some() {
+                    None
+                } else {
+                    alias_path(design, &candidate).or_else(|| {
+                        let (view, member) = candidate.rsplit_once('.')?;
+                        alias_path(design, &format!("{}.{member}", genblk.interface(view)?))
+                    })
+                };
                 let alias_signal = alias.as_deref().and_then(|p| pick_node(design, p));
 
                 if let Some(nid) = direct_signal {
+                    if across_genblk.is_some() {
+                        trail.push(Rule::GenBlockFlatten);
+                    }
                     report.matched_direct += 1;
                     record_rules(&mut report.rule_counts, &trail);
                     to_index.push((nid, s.var_ref, false));
@@ -125,7 +168,7 @@ pub fn run_match(design: &mut Design, signals: &[WaveVar], opts: &MatchOptions) 
                     record_rules(&mut report.rule_counts, &trail);
                     to_index.push((nid, s.var_ref, true));
                 } else if s.is_parameter
-                    || is_parameter_path(design, &candidate)
+                    || is_parameter_path(design, across_genblk.unwrap_or(&candidate))
                     || alias
                         .as_deref()
                         .is_some_and(|p| is_parameter_path(design, p))
@@ -187,6 +230,14 @@ fn pick_node(design: &Design, path: &str) -> Option<NodeId> {
         .map(|(_, id)| id)
 }
 
+/// True if a node of this kind stands at `path`.
+fn has_kind(design: &Design, path: &str, kind: NodeKind) -> bool {
+    design
+        .nodes_at_path(path)
+        .iter()
+        .any(|&id| design.node(id).is_some_and(|n| n.kind == kind))
+}
+
 /// True if `path` resolves to a parameter node (and no signal node).
 fn is_parameter_path(design: &Design, path: &str) -> bool {
     let ids = design.nodes_at_path(path);
@@ -200,22 +251,39 @@ fn is_parameter_path(design: &Design, path: &str) -> bool {
 /// `…memory.bus.clk`) aliases the interface instance (`…bus.clk`). Try dropping
 /// each interior segment; return the path only if exactly one variant resolves
 /// to a node (signal or parameter). Refuses to guess when ambiguous.
+///
+/// A generate level is no holder, so it is never dropped alone: that would link a
+/// block's signal to an outer one of the same name. It goes along with a holder it
+/// encloses (`….genblk1.memory.bus.clk`) when the model has an interface there.
 fn alias_path(design: &Design, candidate: &str) -> Option<String> {
     let segs: Vec<&str> = candidate.split('.').collect();
     if segs.len() < 3 {
         return None;
     }
+    let is_view = candidate
+        .rsplit_once('.')
+        .is_some_and(|(view, _)| has_kind(design, view, NodeKind::Interface));
+    // The segment before the member is then the interface itself, not a holder: without
+    // it the path would name the holder's own signal (`….memory.clk`).
+    let holders = 1..segs.len() - if is_view { 2 } else { 1 };
     let mut hit: Option<String> = None;
-    for drop in 1..segs.len() - 1 {
-        let mut alt = Vec::with_capacity(segs.len() - 1);
-        alt.extend_from_slice(&segs[..drop]);
-        alt.extend_from_slice(&segs[drop + 1..]);
-        let path = alt.join(".");
-        if !design.nodes_at_path(&path).is_empty() {
-            if hit.is_some() {
-                return None; // ambiguous — refuse to guess
+    for holder in holders {
+        if is_genblock(segs[holder]) {
+            continue;
+        }
+        let mut start = holder;
+        loop {
+            let path = [&segs[..start], &segs[holder + 1..]].concat().join(".");
+            if !design.nodes_at_path(&path).is_empty() {
+                if hit.is_some() {
+                    return None; // ambiguous — refuse to guess
+                }
+                hit = Some(path);
             }
-            hit = Some(path);
+            if !is_view || start == 1 || !is_genblock(segs[start - 1]) {
+                break;
+            }
+            start -= 1;
         }
     }
     hit

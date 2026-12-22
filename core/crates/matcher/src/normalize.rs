@@ -13,7 +13,9 @@ pub enum Rule {
     AnchorRebase,
     /// Dropped a pure array-element segment, e.g. `.[5]` (the array is one node).
     ArrayElement,
-    /// Dropped an unnamed generate segment, e.g. `genblk1` (sim flattens it).
+    /// Matched across an unnamed generate level, e.g. `genblk1`, that only the trace
+    /// or only the model has (see the matcher's `genblk` module). Never set by
+    /// [`classify`], which cannot see the model.
     GenBlockFlatten,
     /// Resolved an interface modport-port view to the interface instance by
     /// dropping the holding-instance segment (see the matcher's alias fallback).
@@ -50,13 +52,6 @@ fn is_array_element(seg: &str) -> bool {
         && seg[1..seg.len() - 1].chars().all(|c| c.is_ascii_digit())
 }
 
-/// True for an unnamed generate segment like `genblk1` (digits after `genblk`).
-fn is_genblock(seg: &str) -> bool {
-    seg.len() > "genblk".len()
-        && seg.starts_with("genblk")
-        && seg["genblk".len()..].chars().all(|c| c.is_ascii_digit())
-}
-
 fn starts_with_anchor(segs: &[&str], anchor: &[String]) -> bool {
     segs.len() >= anchor.len() && anchor.iter().zip(segs).all(|(a, s)| a == s)
 }
@@ -71,10 +66,6 @@ pub fn classify(cfg: &NormalizeConfig, full_name: &str) -> Classification {
         for &seg in &segs[cfg.anchor.len()..] {
             if is_array_element(seg) {
                 push_once(&mut trail, Rule::ArrayElement);
-                continue;
-            }
-            if is_genblock(seg) {
-                push_once(&mut trail, Rule::GenBlockFlatten);
                 continue;
             }
             out.push(seg.to_string());
@@ -143,15 +134,9 @@ mod tests {
     }
 
     #[test]
-    fn genblock_is_flattened() {
+    fn genblock_is_preserved() {
         let c = classify(&cfg(), "TOP.tb.dut.g_lane[0].core.genblk1.foo");
-        match c {
-            Classification::InDesign { candidate, trail } => {
-                assert_eq!(candidate, "picorv32_soc.g_lane[0].core.foo");
-                assert!(trail.contains(&Rule::GenBlockFlatten));
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(candidate(c), "picorv32_soc.g_lane[0].core.genblk1.foo");
     }
 
     #[test]
