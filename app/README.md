@@ -179,9 +179,10 @@ npm run tauri dev -- -- -- -f ../fixtures/picorv32_soc/picorv32_soc.f -top picor
   surrounding style by hand.
 - Backend logic: `cargo test -p svxprobe-gui` (in `core/`).
 
-The default Vitest environment is **`node`** (DOM-free and faster). The two suites that
-need a DOM — `tree.test.ts` and `srcoffset.test.ts` — opt into happy-dom with a per-file
-`// @vitest-environment` docblock rather than switching it on globally.
+The default Vitest environment is **`node`** (DOM-free and faster). The three
+suites that need a DOM — `tree.test.ts`, `srcoffset.test.ts` and `main.test.ts` — opt into
+happy-dom with a per-file `// @vitest-environment` docblock rather than switching it on
+globally.
 
 ## Windows notes
 
