@@ -194,8 +194,12 @@ is the one that just failed.
 
 - **No heuristics.** Resolve through model indices; the elaborated hierarchy is the single
   source of truth. See [architecture.md](architecture.md).
-- **DTO sync.** Rust serde ↔ `app/src/types.ts` ↔ `elaborate/svxprobe_elaborate/schema/model.schema.json` —
-  the TS layer desyncs *silently*. See [data-model.md](data-model.md).
+- **DTO sync, in part.** CI checks that the frontend and backend agree on command and
+  argument names (`app/src/api.test.ts`) and on the fields of everything they exchange
+  (`core/crates/gui/tests/dto_samples.rs` writes `app/src/dto.samples.ts`, which `tsc`
+  checks against `types.ts`). It does not check the *types* of command arguments, an
+  optional field that is left in `types.ts` after the backend dropped it, or
+  `elaborate/svxprobe_elaborate/schema/model.schema.json`. See [data-model.md](data-model.md).
 - **Docs are part of the change.** A PR that alters architecture, commands, DTOs, gates or
   workflow updates the relevant docs in the same PR, not as a follow-up. A decision with
   lasting consequences gets an ADR in [decisions/](decisions/).

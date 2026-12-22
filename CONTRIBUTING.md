@@ -100,7 +100,8 @@ diff <(jq -S . fixtures/picorv32_soc/golden/hierarchy.json) \
 
 **DTO sync:** the Rust serde DTOs in the `gui` and `schematic` crates are the
 wire format for the frontend. If you change any of them, mirror the change in
-[`app/src/types.ts`](app/src/types.ts) or the TS layer silently desyncs. A model-level
+[`app/src/types.ts`](app/src/types.ts) and update the samples that check it
+(`UPDATE_DTO_SAMPLES=1 cargo test -p svxprobe-gui`, then `npx tsc` in `app/`). A model-level
 change usually needs a third edit, in
 [`elaborate/svxprobe_elaborate/schema/model.schema.json`](elaborate/svxprobe_elaborate/schema/model.schema.json). The shapes and
 the full sync rule are in [`docs/data-model.md`](docs/data-model.md).
