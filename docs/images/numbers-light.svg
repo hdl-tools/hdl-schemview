@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-labelledby="t s" font-family="system-ui,-apple-system,'Segoe UI',sans-serif">
+<title id="t">hdl-schemview measured numbers</title>
+<desc id="s">100% of design-scope trace signals matched; a 1M-node design loads at a peak of 1.1 GB; tracing a 59,049-load net takes 3.1 ms. Opening a model takes 0.57 s the first time and 0.15 s from cache at 100K nodes, and 4.12 s and 1.41 s at 1M nodes.</desc>
+<rect width="960" height="420" rx="8" fill="#ffffff"/>
+<rect x="24" y="24" width="296" height="116" rx="8" fill="#f9f9f9"/>
+<text x="42" y="50" font-size="13" fill="#666666" font-weight="400" text-anchor="start">Trace signals matched</text>
+<text x="42" y="92" font-size="36" fill="#191919" font-weight="600" text-anchor="start">100%</text>
+<text x="42" y="122" font-size="12" fill="#666666" font-weight="400" text-anchor="start">1,577 of 1,577, FST and VCD</text>
+<rect x="332" y="24" width="296" height="116" rx="8" fill="#f9f9f9"/>
+<text x="350" y="50" font-size="13" fill="#666666" font-weight="400" text-anchor="start">Peak memory, 1M-node load</text>
+<text x="350" y="92" font-size="36" fill="#191919" font-weight="600" text-anchor="start">1.1 GB</text>
+<text x="350" y="122" font-size="12" fill="#666666" font-weight="400" text-anchor="start">first load, before any cache</text>
+<rect x="640" y="24" width="296" height="116" rx="8" fill="#f9f9f9"/>
+<text x="658" y="50" font-size="13" fill="#666666" font-weight="400" text-anchor="start">Trace a 59,049-load net</text>
+<text x="658" y="92" font-size="36" fill="#191919" font-weight="600" text-anchor="start">3.1 ms</text>
+<text x="658" y="122" font-size="12" fill="#666666" font-weight="400" text-anchor="start">capped walk, 1M-node design</text>
+<text x="24" y="180" font-size="15" fill="#191919" font-weight="600" text-anchor="start">Time to open a model</text>
+<rect x="24" y="194" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="40" y="203" font-size="12" fill="#666666" font-weight="400" text-anchor="start">First load</text>
+<rect x="120" y="194" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="136" y="203" font-size="12" fill="#666666" font-weight="400" text-anchor="start">From cache</text>
+<line x1="130" y1="222" x2="130" y2="372" stroke="#c2c2c2"/>
+<text x="130" y="392" font-size="12" fill="#666666" font-weight="400" text-anchor="middle">0 s</text>
+<line x1="310" y1="222" x2="310" y2="372" stroke="#e7e7e7"/>
+<text x="310" y="392" font-size="12" fill="#666666" font-weight="400" text-anchor="middle">1 s</text>
+<line x1="490" y1="222" x2="490" y2="372" stroke="#e7e7e7"/>
+<text x="490" y="392" font-size="12" fill="#666666" font-weight="400" text-anchor="middle">2 s</text>
+<line x1="670" y1="222" x2="670" y2="372" stroke="#e7e7e7"/>
+<text x="670" y="392" font-size="12" fill="#666666" font-weight="400" text-anchor="middle">3 s</text>
+<line x1="850" y1="222" x2="850" y2="372" stroke="#e7e7e7"/>
+<text x="850" y="392" font-size="12" fill="#666666" font-weight="400" text-anchor="middle">4 s</text>
+<text x="118" y="261" font-size="13" fill="#191919" font-weight="400" text-anchor="end">100K nodes</text>
+<path d="M130 234h98.6a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-98.6z" fill="#257de0"/>
+<text x="240.6" y="250" font-size="12" fill="#191919" font-weight="400" text-anchor="start">0.57 s</text>
+<path d="M130 258h23.0a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-23.0z" fill="#f47230"/>
+<text x="165.0" y="274" font-size="12" fill="#191919" font-weight="400" text-anchor="start">0.15 s</text>
+<text x="118" y="335" font-size="13" fill="#191919" font-weight="400" text-anchor="end">1M nodes</text>
+<path d="M130 308h738.1a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-738.1z" fill="#257de0"/>
+<text x="880.14" y="324" font-size="12" fill="#191919" font-weight="400" text-anchor="start">4.12 s</text>
+<path d="M130 332h250.5a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-250.5z" fill="#f47230"/>
+<text x="392.52" y="348" font-size="12" fill="#191919" font-weight="400" text-anchor="start">1.41 s</text>
+</svg>

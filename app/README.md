@@ -171,7 +171,7 @@ npm run tauri dev -- -- -- -f ../fixtures/picorv32_soc/picorv32_soc.f -top picor
 
 ## Tests
 
-- Frontend logic: `npm test` (vitest — 13 suites covering the ELK adapter, the
+- Frontend logic: `npm test` (vitest — 14 suites covering the ELK adapter, the
   selection bus, waveform geometry and grouping, the tokenizer and name overlay, the
   tree factory, source offsets, prefs, log, palette and pan helpers).
 - Frontend build: `npm run build` (tsc + vite). TS is strict, with

@@ -171,8 +171,8 @@ Nix either). It needs no step in this runbook, because the flake outputs are
 addressable at any tag the moment it is pushed:
 
 ```bash
-nix run   github:chuanseng-ng/hdl-schemview/v0.2.0#svxprobe -- --help
-nix build github:chuanseng-ng/hdl-schemview/v0.2.0#svxprobe
+nix run   github:hdl-tools/hdl-schemview/v0.2.0#svxprobe -- --help
+nix build github:hdl-tools/hdl-schemview/v0.2.0#svxprobe
 ```
 
 Downstream flakes consume the package through `overlays.default`.

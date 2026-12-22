@@ -14,7 +14,7 @@ PR templates and points at the gates your change needs to clear.
 - **Open a pull request** — the [PR template](.github/PULL_REQUEST_TEMPLATE.md)
   prefills automatically; fill in every section.
 - **Ask a question** — use
-  [Discussions](https://github.com/chuanseng-ng/hdl-schemview/discussions).
+  [Discussions](https://github.com/hdl-tools/hdl-schemview/discussions).
 
 ## Project shape
 

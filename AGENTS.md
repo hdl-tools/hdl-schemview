@@ -133,7 +133,7 @@ a bare `cargo run` there cannot pick one.
   Regenerating a golden on a CRLF checkout breaks source highlighting.
 - **Roadmap.** Phases 0–3e are done; **Phase 4 (scalability hardening) is active** and
   measurement-first. Status: [`docs/ROADMAP.md`](docs/ROADMAP.md). Measured numbers, and
-  the two open Phase-4 decisions they gate (#22 demand-loading, #155 zero-copy read-back):
+  the two open Phase-4 decisions they gate (#22 demand-loading, #237 zero-copy read-back):
   [`docs/benchmarking.md`](docs/benchmarking.md) §Findings — **read it before scoping
   either issue**, since the headline finding is that 1M nodes load fully in ~1.1 GB, so
   #22's "too large to materialize" premise is not met at 1M and the real bottleneck is

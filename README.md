@@ -2,13 +2,26 @@
 
 **An open, focused, RTL-level SystemVerilog cross-probe tool.**
 
+[![CI](https://github.com/hdl-tools/hdl-schemview/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hdl-tools/hdl-schemview/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/hdl-tools/hdl-schemview)](https://github.com/hdl-tools/hdl-schemview/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/hdl-tools/hdl-schemview)](LICENSE)
+
+![The desktop app: the bus "valid" signal highlighted in the schematic of a memory module, above a waveform of the same bus](docs/images/schematic-waveform.png)
+
 `hdl-schemview` links three views of a digital design and keeps them in sync:
 
 - **Source** — the SystemVerilog text (file:line:col, lexical scopes).
 - **Schematic** — a generated, navigable diagram of the elaborated design.
-- **Waveform** — simulation traces (VCD/FST/GHW, with user-supplied readers for others).
+- **Waveform** — simulation traces (VCD/FST/GHW; user-supplied readers for others are planned).
 
-Click a signal in any view and the other two jump to the corresponding object.
+Right-click a signal in the source or the schematic to show it in the other view or add
+it to the waveform. Here is the signal highlighted above after choosing **Show in source**:
+
+![The source pane with the declaration of "valid" highlighted, above the same waveform](docs/images/source-waveform.png)
+
+Going the other way, from a waveform signal to its source and schematic, works in the
+`svxprobe` command line ([Try it](#try-it)) but has no gesture in the app yet.
+
 The commercial equivalents are Synopsys Verdi and Cadence Indago; we are **not**
 matching their breadth. We are building a focused, open, RTL-level tool by
 composing existing best-in-class components.
@@ -18,7 +31,7 @@ composing existing best-in-class components.
 1. **Full SystemVerilog elaboration** — via [slang](https://github.com/MikePopoloski/slang) (IEEE 1800-2023, through elaboration).
 2. **Scalable visualization** — hierarchical, on-demand schematics that survive a real SoC.
 3. **Accurate source / schematic / waveform cross-probing** — lookups against one elaborated model, not heuristics.
-4. **VCD, FST & GHW support plus user-brought plugins** — built-in [wellen](https://github.com/ekiwi/wellen); user readers (e.g. FSDB) load out-of-process so no proprietary bits ship.
+4. **VCD, FST & GHW support plus user-brought plugins** — built-in [wellen](https://github.com/ekiwi/wellen); user readers (e.g. FSDB) will load out-of-process so no proprietary bits ship (Phase 5, not built yet).
 
 ## The one principle that governs the design
 
@@ -26,6 +39,34 @@ composing existing best-in-class components.
 waveform are three *projections* of it.** Source and waveform get bidirectional
 maps *to* the elaborated model; the schematic *is* the elaborated model rendered.
 Get this right and cross-probing is lookups, not guesswork.
+
+```mermaid
+flowchart TB
+    M(["Elaborated hierarchy<br/>the single source of truth"])
+    S["Source<br/>file, line, column"]
+    G["Schematic<br/>the model, drawn"]
+    W["Waveform<br/>VCD, FST, GHW"]
+    S <-->|"source index"| M
+    M <-->|"node ids"| G
+    M <-->|"signal matcher"| W
+```
+
+### How a design gets on screen
+
+```mermaid
+flowchart LR
+    RTL["SystemVerilog<br/>+ filelist"] --> E["elaborate/<br/>slang via pyslang"]
+    E --> J[("hierarchy.json")]
+    J --> C["core/<br/>Rust model + indices"]
+    T[("Simulation trace")] --> C
+    C --> A["app/<br/>Tauri desktop app"]
+    C --> L["svxprobe<br/>command line"]
+```
+
+`elaborate/` is the pyslang harness that emits the model JSON. `core/` is the Rust
+workspace: model, ingest, matcher, cross-probe, schematic, session logic and the
+`svxprobe` CLI. `app/` is the desktop app. See
+[docs/architecture.md](docs/architecture.md) for how they fit together.
 
 ## Status
 
@@ -35,11 +76,31 @@ measurement-first: the benchmark landed before any storage change. Phase detail 
 [docs/ROADMAP.md](docs/ROADMAP.md); the measured numbers are in
 [docs/benchmarking.md](docs/benchmarking.md).
 
-The three trees: `elaborate/` (the pyslang harness that emits the model JSON), `core/`
-(the Rust workspace — model, ingest, matcher, cross-probe, schematic, session logic and
-the `svxprobe` CLI), and `app/` (the Tauri desktop app). Committed fixtures live in
-`fixtures/picorv32_soc/`, so normal work needs no trace regeneration. See
-[docs/architecture.md](docs/architecture.md) for how they fit together.
+```mermaid
+flowchart LR
+    P0["0-1<br/>Model + matcher"] --> P2["2<br/>Source and wave"] --> P3["3-3e<br/>Schematic + desktop app"] --> P4["4<br/>Scalability"] --> P5["5<br/>Reader plugins"] --> P6["6<br/>Packaging + docs"]
+    classDef done fill:#0b6b1d,stroke:#0b6b1d,color:#ffffff
+    classDef active fill:#1b64be,stroke:#1b64be,color:#ffffff
+    classDef open fill:#ffffff,stroke:#666666,color:#191919,stroke-dasharray:4 3
+    class P0,P2,P3 done
+    class P4 active
+    class P5,P6 open
+```
+
+Green is done, blue is active, dashed is open.
+
+### Measured numbers
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/numbers-dark.svg">
+  <img alt="100% of trace signals matched; 1.1 GB peak memory for a 1M-node load; 3.1 ms to trace a 59,049-load net. Opening a model takes 0.57 s the first time and 0.15 s from cache at 100K nodes, and 4.12 s and 1.41 s at 1M nodes." src="docs/images/numbers-light.svg">
+</picture>
+
+The matcher figure is from the committed fixture and is checked in CI. The rest are single
+runs on synthetic designs: load times and memory on a 16 GB desktop (2026-07-26), the trace
+on a slower machine (2026-08-01). Opening from cache has become faster since: a later
+change took about 30% off at 1M nodes, measured on another machine. Method and full tables:
+[docs/benchmarking.md](docs/benchmarking.md).
 
 ### What it does beyond the three panes
 
@@ -49,9 +110,17 @@ the `svxprobe` CLI), and `app/` (the Tauri desktop app). Committed fixtures live
   inverters, inline constant/parameter tie values, and `case` statements shown as mux
   trees. Both are projections of the same model, so cross-probe works identically in
   either ([ADR 0005](docs/decisions/0005-optional-gate-level-projection.md)).
+
+  | Process level (default) | Gate level |
+  | --- | --- |
+  | ![A multiply-accumulate module drawn as two plain assign boxes](docs/images/process-level.png) | ![The same module drawn with a multiplier and an adder](docs/images/gate-level.png) |
+
 - **Signal tracing.** Trace mode walks fan-in/fan-out from any signal, accumulating the
   cone step by step across module boundaries, with every level-of-detail cap shown rather
   than applied silently ([ADR 0010](docs/decisions/0010-schematic-trace-mode.md)).
+
+  ![Trace mode showing what drives and reads mem_valid, inside the core and across its boundary to the bus](docs/images/trace-mode.png)
+
 - **HLS C/C++ ↔ RTL tracing.** For designs generated by an HLS tool, a C/C++ pane traces
   to and from the generated RTL using the tool's *own* provenance comments — never
   inferred ([ADR 0006](docs/decisions/0006-hls-cpp-rtl-source-tracing.md)).
@@ -65,6 +134,29 @@ the `svxprobe` CLI), and `app/` (the Tauri desktop app). Committed fixtures live
 - **A waveform pane built for reading.** Collapsible lane groups with drag reordering,
   A/B markers with Δ, per-signal radix, derived sub-buses, and FSM **state names**
   decoded from the model's enum table.
+
+## Install
+
+Download the build for your system from the
+[latest release](https://github.com/hdl-tools/hdl-schemview/releases/latest):
+
+| System | File |
+| --- | --- |
+| Windows (x64) | `*_x64-setup.exe` |
+| Debian, Ubuntu | `*_amd64.deb` |
+| Fedora | `*.x86_64.rpm` |
+| Other Linux (x64) | `*_amd64.AppImage` |
+| macOS (Apple silicon) | `*_aarch64.dmg` (built in CI, not yet tested on a real Mac) |
+
+> **v0.2.0 on Linux** needs glibc 2.39 or later (Ubuntu 24.04 or newer), and its `.deb` and
+> `.rpm` install the command as `hdl-schemview-app`. Both are fixed on `main` for the next
+> release: glibc 2.35 (Ubuntu 22.04) will be enough, and the command will be `hdl-schemview`.
+
+To load RTL straight from a filelist, the app also needs the elaboration harness, which
+these builds do not include. Without it you can still open a `hierarchy.json` made
+elsewhere. [app/README.md](app/README.md) covers launching, the harness and offline use;
+if none of these files suit your machine, see
+[docs/building-from-source.md](docs/building-from-source.md).
 
 ## Documentation
 
@@ -83,6 +175,7 @@ the `svxprobe` CLI), and `app/` (the Tauri desktop app). Committed fixtures live
 | [app/README.md](app/README.md) | Running the desktop app: launch flags, tests, bundling, offline install |
 | [elaborate/README.md](elaborate/README.md) | The pyslang harness: setup, usage, and the full flag table |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute and the full PR gate command block |
+| [AGENTS.md](AGENTS.md) | Orientation for coding agents working in this repo |
 
 ## Try it
 
@@ -136,14 +229,14 @@ version is read out of `core/rust-toolchain.toml` at evaluation time — so the
 shell's compiler and the rustup pin cannot drift apart:
 
 ```bash
-nix develop            # full shell: verilator + rust + python + uv + jq
+nix develop            # full shell: verilator + rust + the packaged harness + jq
 nix develop .#verilator  # just a pinned Verilator (for trace regen)
 ```
 
 The CLI is also a package, so you can build or run it without a checkout:
 
 ```bash
-nix run   github:chuanseng-ng/hdl-schemview#svxprobe -- --help
+nix run   github:hdl-tools/hdl-schemview#svxprobe -- --help
 nix build .#svxprobe && ./result/bin/svxprobe --help
 nix flake check        # mirrors the Rust PR gate: fmt + clippy + test
 ```
