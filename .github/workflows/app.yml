@@ -14,9 +14,19 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths: ["app/**", "core/crates/**", ".github/workflows/app.yml"]
+    paths:
+      - "app/**"
+      - "core/crates/**"
+      - core/Cargo.toml
+      - ".github/scripts/**"
+      - .github/workflows/app.yml
   pull_request:
-    paths: ["app/**", "core/crates/**", ".github/workflows/app.yml"]
+    paths:
+      - "app/**"
+      - "core/crates/**"
+      - core/Cargo.toml
+      - ".github/scripts/**"
+      - .github/workflows/app.yml
   # `bundle` skips pull_request, so a packaging change can only be proven by
   # dispatching this workflow on the branch — and a full matrix bills ~49
   # minutes, nearly all of it the 10x macOS leg, to test something Linux-only.
@@ -34,7 +44,20 @@ on:
 permissions:
   contents: read
 
+# A tag that is pushed again cancels the run for its old commit. All other runs have a
+# group of their own.
+concurrency:
+  group: app-${{ github.ref_type == 'tag' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
+  # A tag must not be released on code that fails the main checks. On a branch or pull
+  # request ci.yml runs by itself.
+  checks:
+    name: Main checks
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Desktop app build (${{ matrix.os }})
     strategy:
@@ -363,7 +386,7 @@ jobs:
   # entirely — no partial releases.
   release:
     name: Publish draft release
-    needs: [build, bundle]
+    needs: [checks, build, bundle]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     # Job level on purpose. The workflow default stays `contents: read`, so
@@ -394,13 +417,34 @@ jobs:
           fi
           cd assets && sha256sum * > SHA256SUMS && cat SHA256SUMS
 
+      # A run for the tag's old commit is cancelled when the tag moves, but it may be
+      # this far already, or the tag may be gone.
+      - name: Tag still points at the commit that was built
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          now=$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)
+          if [ "$now" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME now points at $now, but this run built $GITHUB_SHA" >&2
+            exit 1
+          fi
+
       # Draft, not published: macOS is unverified end-to-end (ADR 0009), so
       # auto-publishing a .dmg nobody has opened would overclaim. A human checks
       # the assets and publishes. See docs/releasing.md.
+      #
+      # GitHub allows several drafts for one tag, so drafts of earlier runs go first. For
+      # a tag that is already published, `gh release create` fails.
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft and .tag_name == env.GITHUB_REF_NAME) | .id' > old-drafts
+          while read -r id; do
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done < old-drafts
           gh release create "$GITHUB_REF_NAME" --draft --generate-notes \
             --title "$GITHUB_REF_NAME" assets/*

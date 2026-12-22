@@ -13,12 +13,14 @@ on:
       - flake.nix
       - flake.lock
       - "core/**"
+      - "nix/**"
       - .github/workflows/nix.yml
   pull_request:
     paths:
       - flake.nix
       - flake.lock
       - "core/**"
+      - "nix/**"
       - .github/workflows/nix.yml
   workflow_dispatch:
 

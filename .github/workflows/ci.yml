@@ -5,6 +5,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # app.yml runs it for a tag, before it drafts a release
 
 permissions:
   contents: read
