@@ -36,5 +36,9 @@ artifacts = ["svxprobe_elaborate/schema/*.json"]
 line-length = 100
 target-version = "py311"
 
+# Written out because ruff's own default grows with new versions.
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

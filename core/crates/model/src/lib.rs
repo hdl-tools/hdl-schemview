@@ -326,12 +326,21 @@ pub struct Node {
     #[serde(default)]
     pub children: Vec<NodeId>,
     pub symbol_key: String,
+    /// Name of the module or interface definition, on `Instance` and `Interface` nodes
+    /// (#346). `None` for a generic `interface` port and in models made before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub def_name: Option<String>,
     #[serde(default)]
     pub def_range: Option<Range>,
     #[serde(default)]
     pub inst_range: Option<Range>,
     #[serde(rename = "type", default)]
     pub type_: Option<String>,
+    /// Elaborated number of bits of a signal, or of one element of an unpacked array
+    /// (#346). A `Memory` has it whatever its type; any other signal only where `type_`
+    /// does not state it, such as a multi-dimensional or struct type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_width: Option<u64>,
     /// Declared direction for `Port` nodes (drives schematic pin side); `None`
     /// otherwise.
     #[serde(default)]
@@ -947,9 +956,11 @@ mod tests {
             parent: None,
             children: vec![],
             symbol_key: path.to_string(),
+            def_name: None,
             def_range: range,
             inst_range: None,
             type_: None,
+            bit_width: None,
             dir: None,
             const_value: None,
             modport: None,

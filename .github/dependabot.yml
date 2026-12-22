@@ -1,0 +1,61 @@
+# Updates for all lockfiles and actions. See "Dependency updates" in docs/development.md.
+version: 2
+
+multi-ecosystem-groups:
+  # One pull request: `tauri build` refuses Tauri crates and npm packages of different
+  # minor versions, and a change in core/ can need the app's Cargo.lock updated too.
+  rust-and-npm:
+    schedule:
+      interval: monthly
+
+updates:
+  - package-ecosystem: cargo
+    directory: /core
+    multi-ecosystem-group: rust-and-npm
+    patterns: ["*"]
+    # Here and below: a new major version needs work by hand and would hold up the rest.
+    # Security updates come regardless.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: cargo
+    directory: /app/src-tauri
+    multi-ecosystem-group: rust-and-npm
+    patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: npm
+    directory: /app
+    multi-ecosystem-group: rust-and-npm
+    patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: uv
+    directory: /elaborate
+    schedule:
+      interval: monthly
+    groups:
+      python:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # Pinned with the goldens and nix/pyslang.nix, so updated by hand.
+      - dependency-name: pyslang
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

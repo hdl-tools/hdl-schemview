@@ -29,7 +29,7 @@ mod bench;
 mod console;
 pub use console::attach_parent_console;
 use svxprobe_schematic::SchematicGraph;
-use svxprobe_wave::{TraceTimescale, ValueChange};
+use svxprobe_wave::{SignalValues, TraceTimescale};
 use tauri::async_runtime::{spawn_blocking, Mutex as AsyncMutex};
 use tauri::State;
 
@@ -257,21 +257,6 @@ async fn scope_graph(
     })
 }
 
-/// `async` for the same reason as `scope_graph` (#266).
-#[tauri::command]
-async fn expand_node(
-    state: State<'_, AppState>,
-    session_id: Option<String>,
-    node: u32,
-    projection: Option<Projection>,
-) -> CmdResult<SchematicGraph> {
-    let projection = projection.unwrap_or_default();
-    with_session(&state, session_id, |s| {
-        s.expand_with(node, projection)
-            .ok_or_else(|| "not expandable".into())
-    })
-}
-
 #[tauri::command]
 fn hierarchy_tree(
     state: State<AppState>,
@@ -298,17 +283,6 @@ fn scope_signals(
         s.scope_signals(&scope)
             .ok_or_else(|| format!("scope not found: {scope}"))
     })
-}
-
-#[tauri::command]
-fn cone(
-    state: State<AppState>,
-    session_id: Option<String>,
-    net: u32,
-    dir: String,
-    depth: usize,
-) -> CmdResult<SchematicGraph> {
-    with_session(&state, session_id, |s| Ok(s.cone(net, &dir, depth)))
 }
 
 /// The schematic trace mode's graph (#244 PR2): the accumulated fan-in/out of an
@@ -384,8 +358,8 @@ fn signal_values(
     state: State<AppState>,
     session_id: Option<String>,
     signal_ref: u32,
-) -> CmdResult<Vec<ValueChange>> {
-    with_session(&state, session_id, |s| Ok(s.signal_values(signal_ref)))
+) -> CmdResult<SignalValues> {
+    with_session(&state, session_id, |s| s.signal_values(signal_ref).map_err(fmt_err))
 }
 
 /// The file's text, with U+FFFD for whatever is not UTF-8. The same text until the next
@@ -503,10 +477,8 @@ pub fn run() {
             load_trace,
             unload_design,
             scope_graph,
-            expand_node,
             hierarchy_tree,
             scope_signals,
-            cone,
             trace_graph,
             probe_signal,
             probe_node,
@@ -763,8 +735,8 @@ mod tests {
         block[8] = 55;
         std::fs::write(&bad, block).unwrap();
         let bad = bad.to_string_lossy().into_owned();
-        let e = block_on(load_trace(app.state(), None, bad)).unwrap_err();
-        assert!(e.contains("panicked"), "{e}");
+        let e = block_on(load_trace(app.state(), None, bad.clone())).unwrap_err();
+        assert!(e.contains(&bad), "{e}");
         assert_eq!(clk(app.handle()), FST_CLK);
         std::fs::remove_dir_all(dir).unwrap();
 

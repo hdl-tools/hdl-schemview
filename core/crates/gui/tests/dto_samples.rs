@@ -20,7 +20,7 @@ use svxprobe_gui::{
 };
 use svxprobe_model::{Dir, EnumMember, NodeKind};
 use svxprobe_schematic::{PinRole, SchEdge, SchNode, SchPort, Side};
-use svxprobe_wave::{TraceTimescale, ValueChange};
+use svxprobe_wave::{SignalValues, TraceTimescale, ValueKind};
 
 /// One line per sample; each entry is the TypeScript type and the samples of it.
 #[derive(Default)]
@@ -90,6 +90,7 @@ fn graph() -> SchematicGraph {
         modport: None,
         parent: None,
         mem_depth: None,
+        mem_width: None,
         init_source: None,
     };
     let full = SchNode {
@@ -99,6 +100,7 @@ fn graph() -> SchematicGraph {
         modport: text("mem"),
         parent: Some(1),
         mem_depth: Some(512),
+        mem_width: Some(32),
         init_source: text("a.hex"),
         ..plain.clone()
     };
@@ -220,12 +222,19 @@ fn samples() -> String {
             signal(NodeKind::Memory, text("[31:0]")),
         ],
     );
+    let values = |kind, value: &str| SignalValues {
+        kind,
+        times: vec![0],
+        values: vec![value.into()],
+    };
     s.answer(
-        "ValueChange",
-        &[ValueChange {
-            time: 0,
-            value: "1".into(),
-        }],
+        "SignalValues",
+        &[
+            values(ValueKind::Bits, "1"),
+            values(ValueKind::Real, "1.5"),
+            values(ValueKind::String, "a"),
+            values(ValueKind::Event, ""),
+        ],
     );
     s.answer(
         "TraceTimescale",

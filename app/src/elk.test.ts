@@ -33,6 +33,7 @@ import {
   CONTAINER_LABEL_H,
   CONTAINER_PAD,
   tieSuffix,
+  memSize,
   pinPoints,
   nearestPin,
   paneAxis,
@@ -706,6 +707,28 @@ describe("memory child (#112)", () => {
     expect(c.width).toBeGreaterThanOrEqual(MEM_W);
     // Two west rows grow the box past the single-row floor.
     expect(c.height).toBeGreaterThan(MEM_H);
+  });
+
+  it("names its size from the width in the model (#346)", () => {
+    const node = (ports: SchPort[], memDepth?: number, memWidth?: number) => ({
+      id: 1,
+      kind: "Memory",
+      label: "ram",
+      path: "s.ram",
+      expandable: false,
+      ports,
+      memDepth,
+      memWidth,
+    });
+    expect(memSize(node([din], 32, 1))).toBe("32×1");
+    expect(memSize(node([addr, din, dout], 32))).toBe("[0:31]");
+    expect(memSize(node([din]))).toBeNull();
+  });
+
+  it("is wide enough for a size longer than the name (#346)", () => {
+    const size = "1048576×1024";
+    const c = memOf([], { memDepth: 1048576, memWidth: 1024 });
+    expect(c.width).toBeGreaterThanOrEqual(size.length * 7.5 + 20);
   });
 
   it("grows height with more pin rows", () => {

@@ -79,28 +79,6 @@ fn scope_graph_projection_threads_through() {
     assert_eq!(shape(&base), shape(&gate), "no gate prims ⇒ identical");
 }
 
-#[test]
-fn expand_projection_threads_through() {
-    let s = session();
-    let g = s.scope_graph("picorv32_soc.g_lane[0]").unwrap();
-    let inst = g
-        .nodes
-        .iter()
-        .find(|n| n.expandable)
-        .expect("an expandable box to drill");
-
-    let base = s.expand(inst.id).expect("base expand");
-    let process = s
-        .expand_with(inst.id, Projection::ProcessLevel)
-        .expect("process-level expand");
-    assert_eq!(shape(&base), shape(&process), "bare call == ProcessLevel");
-
-    let gate = s
-        .expand_with(inst.id, Projection::GateLevel)
-        .expect("gate-level expand");
-    assert_eq!(shape(&base), shape(&gate), "no gate prims ⇒ identical");
-}
-
 const TRACE_NET: &str = "picorv32_soc.g_lane[0].core.mem_valid";
 
 fn req(path: &str, dir: Dir, depth: Option<usize>) -> TraceStepReq {
@@ -251,8 +229,8 @@ fn probe_signal_links_all_views() {
     assert!(src.path.ends_with("mem_if.sv"));
     // Waveform target present and loadable.
     assert!(r.wave.in_trace);
-    let changes = s.signal_values(r.wave.signal_ref);
-    assert!(changes.len() > 2, "bus.valid should toggle");
+    let changes = s.signal_values(r.wave.signal_ref).unwrap();
+    assert!(changes.times.len() > 2, "bus.valid should toggle");
 }
 
 #[test]
@@ -328,7 +306,7 @@ fn load_trace_reuses_the_design_and_queries_the_new_trace() {
         .expect("resolves in the VCD");
     assert!(r.wave.in_trace);
     assert!(
-        s.signal_values(r.wave.signal_ref).len() > 2,
+        s.signal_values(r.wave.signal_ref).unwrap().times.len() > 2,
         "bus.valid toggles"
     );
 }
@@ -350,7 +328,7 @@ fn a_design_opens_without_a_trace_and_links_one_loaded_later() {
     assert!(!probe.wave.in_trace);
     assert!(s.scope_signals(scope).unwrap().iter().all(|e| !e.in_trace));
     assert_eq!(s.trace_timescale(), None);
-    assert!(s.signal_values(1).is_empty());
+    assert!(s.signal_values(1).unwrap().times.is_empty());
     let cached: Vec<_> = std::fs::read_dir(dir.join(".schemview_data"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -360,7 +338,7 @@ fn a_design_opens_without_a_trace_and_links_one_loaded_later() {
     s.load_trace(&fixture("traces/picorv32_soc.fst")).unwrap();
     let wave = s.probe_node("picorv32_soc.clk", None).unwrap().wave;
     assert!(wave.in_trace);
-    assert!(s.signal_values(wave.signal_ref).len() > 2);
+    assert!(s.signal_values(wave.signal_ref).unwrap().times.len() > 2);
     assert!(s.trace_timescale().is_some());
 
     assert!(s.load_trace("").is_err(), "a trace swap needs a trace");
@@ -441,7 +419,7 @@ fn load_trace_failure_leaves_the_session_intact() {
         .expect("still resolves against the original trace");
     assert!(r.wave.in_trace);
     assert!(
-        s.signal_values(r.wave.signal_ref).len() > 2,
+        s.signal_values(r.wave.signal_ref).unwrap().times.len() > 2,
         "the original trace's values are still loadable"
     );
 }
@@ -477,12 +455,7 @@ fn a_session_answers_for_its_old_trace_until_the_new_one_is_swapped_in() {
     let new = link(&mut s);
     assert_eq!(new.full_name, "picorv32_soc.clk");
     assert!(!reset_linked(&mut s), "the new trace has no reset");
-    let times: Vec<u64> = s
-        .signal_values(new.signal_ref)
-        .iter()
-        .map(|v| v.time)
-        .collect();
-    assert_eq!(times, [0, 7]);
+    assert_eq!(s.signal_values(new.signal_ref).unwrap().times, [0, 7]);
 }
 
 /// A copy of the fixture model and VCD whose wave_index cache write lands on the trace
@@ -512,7 +485,7 @@ fn assert_serves_the_overwritten_trace(s: &mut Session, trace: &str) {
         "the match should have overwritten the trace, or this test proves nothing"
     );
     let r = s.probe_signal("tb.dut.g_lane[0].bus.valid", None).unwrap();
-    assert!(s.signal_values(r.wave.signal_ref).len() > 2);
+    assert!(s.signal_values(r.wave.signal_ref).unwrap().times.len() > 2);
 }
 
 #[cfg(unix)]
@@ -608,8 +581,8 @@ fn scope_signals_in_trace_agrees_with_probe_node() {
 }
 
 // Widths come from the schematic's own `pin_width`, so a picker row and a schematic pin
-// annotate one signal identically — including the enum fallback, where the range comes
-// from the model's normalized enum table rather than the declared type.
+// annotate one signal identically — including one whose type writes no range, such as an
+// enum, where the range comes from the model.
 #[test]
 fn scope_signals_reports_widths_like_schematic_pins() {
     let s = session();
@@ -621,7 +594,7 @@ fn scope_signals_reports_widths_like_schematic_pins() {
     assert_eq!(
         entry(&lane, "lane_state").width.as_deref(),
         Some("[1:0]"),
-        "`lane_state_e` has no packed range; its width is an enum-table fact"
+        "`lane_state_e` has no packed range; its width is an elaborated fact"
     );
 
     // A memory's row reports its *element* width, like the MEMORY glyph's pins (#112).
@@ -629,6 +602,10 @@ fn scope_signals_reports_widths_like_schematic_pins() {
     let ram = entry(&mem, "ram");
     assert_eq!(ram.kind, NodeKind::Memory);
     assert_eq!(ram.width.as_deref(), Some("[31:0]"));
+
+    // `integer i` writes no range; the elaborated design knows its size (#346).
+    let core = s.scope_signals("picorv32_soc.g_lane[0].core").unwrap();
+    assert_eq!(entry(&core, "i").width.as_deref(), Some("[31:0]"));
 }
 
 // A bare interface bundle is a tree scope (#97), so the picker must answer for it: its
@@ -994,8 +971,10 @@ fn elaborate_and_load_names_a_negative_enum_value() {
     let members = wave.enum_map.expect("the enum has a table");
     let shown: Vec<&str> = s
         .signal_values(wave.signal_ref)
+        .unwrap()
+        .values
         .iter()
-        .map(|c| u64::from_str_radix(&c.value, 2).unwrap())
+        .map(|v| u64::from_str_radix(v, 2).unwrap())
         .map(|bits| members.iter().find(|m| m.value == bits).unwrap())
         .map(|m| m.name.as_str())
         .collect();

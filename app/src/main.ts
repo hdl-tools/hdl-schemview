@@ -15,6 +15,7 @@ import {
   labelGeometry,
   layout,
   MEM_LABEL_PAD,
+  memSize,
   nearestPin,
   nodeId,
   paneAxis,
@@ -35,12 +36,13 @@ import type {
   SchNode,
   SchPort,
   SignalEntry,
+  SignalValues,
   SourceFile,
   SourceLoc,
   StartupArgs,
   TraceStep,
   TraceTimescale,
-  ValueChange,
+  ValueKind,
   WaveLink,
 } from "./types";
 import { cSourceFiles, isCLanguage } from "./csrc";
@@ -72,6 +74,7 @@ import {
 import { blocksSpaceHotkey, panTarget, shouldStartPan } from "./pan";
 import { highlightLineRange, splitLines } from "./source";
 import { tokenizeLines } from "./syntax";
+import type { Token } from "./syntax";
 import { applyNameRefs } from "./names";
 import { lineColumn } from "./srcoffset";
 import {
@@ -88,7 +91,6 @@ import { decodeWave, encodeWave, type LoadSpec } from "./snapshot";
 import {
   defaultDisplayUnit,
   displayScale,
-  displayValue,
   drawTrack,
   drawRuler,
   flattenLanes,
@@ -100,9 +102,8 @@ import {
   normalizeGroups,
   panWindow,
   reresolveLane,
-  sliceBits,
+  sliceValues,
   TRACK_H,
-  valueAt,
   valueAtMarker,
   visibleLanes,
   workingGroupIndex,
@@ -174,6 +175,8 @@ interface ViewState {
 
 interface CachedSource {
   lines: string[];
+  /** The lines' tokens, made on the first draw. */
+  lexed?: Token[][];
   nameRefs?: NameRefDto[];
 }
 
@@ -396,6 +399,7 @@ function resetDesignState(top: string) {
   state.sourceView = null;
   for (const pane of [RTL_PANE, CSRC_PANE]) {
     $(pane.hostId).innerHTML = "";
+    pane.drawn = undefined;
     pane.setFile(null);
   }
   $("csrc-file").innerHTML = "";
@@ -2744,16 +2748,6 @@ function renderAssign(parent: SVGElement, c: any, node: SchNode, id: number) {
   parent.appendChild(g);
 }
 
-// Element bit-width of a memory from any of its data pins (`[31:0]` -> 32), for
-// the "depth×width" sublabel. `null` if no pin carries a width.
-function memWidth(node: SchNode): number | null {
-  for (const p of node.ports) {
-    const m = p.width?.match(/\[(\d+):(\d+)\]/);
-    if (m) return Math.abs(Number(m[1]) - Number(m[2])) + 1;
-  }
-  return null;
-}
-
 // A memory array (#112): an array-stack box — offset back-cards and word-row
 // dividers so it reads as a RAM, not a plain box or an FF — with addr/din inputs
 // labelled down the west wall, dout output(s) on the east, a depth×width
@@ -2811,15 +2805,15 @@ function renderMemory(parent: SVGElement, c: any, node: SchNode, id: number) {
   t.textContent = node.label;
   g.appendChild(t);
 
-  if (node.memDepth != null) {
-    const bits = memWidth(node);
+  const size = memSize(node);
+  if (size != null) {
     const s = document.createElementNS(SVGNS, "text");
     s.setAttribute("class", "box-sublabel" + selCls);
     s.setAttribute("x", String(W / 2));
     s.setAttribute("y", "24");
     s.setAttribute("text-anchor", "middle");
     s.style.pointerEvents = "none";
-    s.textContent = bits ? `${node.memDepth}×${bits}` : `[0:${node.memDepth - 1}]`;
+    s.textContent = size;
     g.appendChild(s);
   }
 
@@ -3537,6 +3531,8 @@ interface SourcePane {
    *  only — the model never parses C, so it carries no name refs (ADR 0006). */
   semantic: boolean;
   setFile: (file: number | null) => void;
+  /** What its lines were built from, if it has any. */
+  drawn?: { text: CachedSource; names?: NameRefDto[] };
   /** Counts renders: the last one asked for wins, whichever file is read first (#337). */
   gen: number;
 }
@@ -3592,7 +3588,6 @@ function drawSource(
   line: number,
   endLine?: number,
 ) {
-  const { lines } = cached;
   pane.setFile(file);
   // Remember the RTL pane's view so the Settings toggle can re-render in place.
   if (pane.semantic) state.sourceView = { file, line, endLine };
@@ -3604,25 +3599,45 @@ function drawSource(
   // def_range offset basis (set at elaboration) differs from the on-disk source.
   const [hlStart, hlEnd] = highlightLineRange(line, endLine);
 
-  // Lexical syntax highlighting (#223). Tokenized once per render from the same cached
-  // lines, so `lineTokens[i]` lines up with `lines[i]`. Each token renders as a bare text
-  // node (`plain`) or a themed `.tok-*` span; the concatenation is the original line, so
+  const names = pane.semantic && loadSemanticNames() ? cached.nameRefs : undefined;
+  if (pane.drawn?.text !== cached || pane.drawn.names !== names) {
+    drawLines($(pane.hostId), cached, fileLangs.get(file), names);
+    pane.drawn = { text: cached, names };
+  }
+  highlightLines($(pane.hostId), hlStart, hlEnd);
+  $(pane.hostId).querySelector(".hl")?.scrollIntoView({ block: "center" });
+}
+
+/** Move the highlight to the lines `start..=end`, counted from 0. */
+function highlightLines(host: HTMLElement, start: number, end: number) {
+  host.querySelectorAll(".line.hl").forEach((el) => el.classList.remove("hl"));
+  for (let i = start; i <= end; i++) host.children[i]?.classList.add("hl");
+}
+
+// Building a large file's lines takes a second or more, so it is done only when a pane
+// shows another file or other colours (#359).
+function drawLines(
+  host: HTMLElement,
+  cached: CachedSource,
+  lang: string | null | undefined,
+  names: NameRefDto[] | undefined,
+) {
+  const { lines } = cached;
+  // Lexical syntax highlighting (#223). Tokenized from the same cached lines, so
+  // `lineTokens[i]` lines up with `lines[i]`. Each token renders as a bare text node
+  // (`plain`) or a themed `.tok-*` span; the concatenation is the original line, so
   // `sourcePositionAt` still finds the column (via `lineColumn`).
   // Semantic name coloring (#225) then splits `plain` tokens at the model's identifier
   // spans — lexer authoritative for lexical classes, model for names. Skipped when the
   // pane is lexical-only, the toggle is off, or the model carries no refs; the concat
   // invariant `lineColumn` relies on holds either way (applyNameRefs preserves it).
-  const lexed = tokenizeLines(lines.join("\n"), fileLangs.get(file));
-  const lineTokens =
-    pane.semantic && loadSemanticNames() && cached.nameRefs?.length
-      ? applyNameRefs(lexed, cached.nameRefs)
-      : lexed;
+  const lexed = (cached.lexed ??= tokenizeLines(lines.join("\n"), lang));
+  const lineTokens = names?.length ? applyNameRefs(lexed, names) : lexed;
 
-  const host = $(pane.hostId);
   host.innerHTML = "";
   lines.forEach((text, i) => {
     const div = document.createElement("div");
-    div.className = "line" + (i >= hlStart && i <= hlEnd ? " hl" : "");
+    div.className = "line";
     div.dataset.lineIndex = String(i);
     div.innerHTML = `<span class="ln">${i + 1}</span>`;
     const toks = lineTokens[i];
@@ -3642,7 +3657,6 @@ function drawSource(
     }
     host.appendChild(div);
   });
-  host.querySelector(".hl")?.scrollIntoView({ block: "center" });
 }
 
 const RULER_H = 16;
@@ -4016,15 +4030,8 @@ function paintTracks() {
     // Value at the primary marker A (prev -> next when A sits on a transition); the
     // latest value when A is unset. Formatted as the state name or the trace's radix.
     if (vc) {
-      vc.textContent =
-        state.markers.a == null
-          ? displayValue(
-              valueAt(tr.values, Number.POSITIVE_INFINITY),
-              radix,
-              tr.enumMap,
-              tr.showName,
-            )
-          : valueAtMarker(tr.values, state.markers.a, radix, tr.enumMap, tr.showName);
+      const t = state.markers.a ?? Number.POSITIVE_INFINITY;
+      vc.textContent = valueAtMarker(tr.values, t, radix, tr.enumMap, tr.showName);
     }
   });
   updateMarkerReadout();
@@ -4137,10 +4144,10 @@ function workingGroup(): WaveGroup {
   return state.groups[workingGroupIndex(state.groups)];
 }
 
-// Bit width of a trace when it is a sliceable bit-vector (binary value string), else 0.
-function busWidth(tr: WaveTrace): number {
-  const v = tr.values.find((c) => c.value.length > 0);
-  return v && /^[01xz]+$/i.test(v.value) ? v.value.length : 0;
+// Bit width of a trace, 0 when it has no bits or no values. All values of a signal are
+// equally long.
+function busWidth({ values: { kind, values } }: WaveTrace): number {
+  return kind === "bits" && values.length ? values[0].length : 0;
 }
 
 // Move a lane into an existing group (#182): splice from its current group, push onto
@@ -4295,6 +4302,14 @@ function endLaneDrag() {
   clearDropMarks();
 }
 
+// Why a lane has no radix and no sub-buses.
+const NOT_BITS: Record<ValueKind, string> = {
+  bits: "",
+  real: "a real number",
+  string: "a string",
+  event: "an event",
+};
+
 // Per-signal value-format menu (radix / another view / move to group / sub-bus), opened
 // from the name cell (#78). Addressed by the lane's stable key (#179).
 function openSignalMenu(ev: MouseEvent, key: number) {
@@ -4337,8 +4352,12 @@ function openSignalMenu(ev: MouseEvent, key: number) {
       onClick: () => moveLaneToGroup(key, g),
     }));
   const width = busWidth(tr);
+  const notBits = NOT_BITS[tr.values.kind];
+  const noSubBus = notBits || (width > 1 ? "" : "not a bus");
   openContextMenu(ev.clientX, ev.clientY, [
-    { label: "Change radix", enabled: true, submenu: radixSubmenu },
+    notBits
+      ? { label: `Change radix (${notBits})`, enabled: false }
+      : { label: "Change radix", enabled: true, submenu: radixSubmenu },
     {
       // Add the same signal as a second lane so it can be read a different way at once
       // (#179) — a bus as hex *and* state name, hex next to binary. Bypasses the append
@@ -4360,8 +4379,8 @@ function openSignalMenu(ev: MouseEvent, key: number) {
     },
     { label: "Move to group", enabled: true, submenu: groupSubmenu },
     {
-      label: width > 1 ? "Create sub-bus…" : "Create sub-bus… (not a bus)",
-      enabled: width > 1,
+      label: noSubBus ? `Create sub-bus… (${noSubBus})` : "Create sub-bus…",
+      enabled: !noSubBus,
       onClick: () => openSubBusPopover(ev, key, width),
     },
   ]);
@@ -4375,7 +4394,8 @@ function makeSubBus(key: number, hi: number, lo: number) {
   const found = findLane(key);
   if (!found) return;
   const tr = found.group.waves[found.index];
-  const values = tr.values.map((c) => ({ time: c.time, value: sliceBits(c.value, hi, lo) }));
+  const values = sliceValues(tr.values, hi, lo);
+  if (!values) return; // a trace swap has made it a real since the popover opened
   const base = tr.slice?.lo ?? 0;
   found.group.waves.splice(found.index + 1, 0, {
     key: nextLaneKey(),
@@ -5056,9 +5076,9 @@ async function restoreWavePane() {
   if (!snap) return;
   // Without a session there is nothing to fetch from, and the names are worth keeping.
   if (state.top) {
-    // Lanes that brought their values, from the version before #343, are valid as they
-    // are: the session above is on the trace they were read from.
-    const lost = await refetchLanes((t) => !t.values.length);
+    // A lane that brought its values, from the version before #343, is valid as it is: the
+    // session above is on the trace they were read from.
+    const lost = await refetchLanes((t) => !t.values.times.length);
     if (lost.length) {
       log("warn", `could not fetch ${lost.join(", ")}`);
       renderSignalList(pickerSigs); // refresh the "added" marks
@@ -5076,7 +5096,7 @@ async function restoreWavePane() {
 // synthetic ref) rather than reverting it (#179).
 async function refetchLanes(due: (t: WaveTrace) => boolean): Promise<string[]> {
   // By path: views and sub-buses of one signal share a fetch, which can take seconds.
-  const fetched = new Map<string, { ref: number; values: ValueChange[] } | null>();
+  const fetched = new Map<string, { ref: number; values: SignalValues } | null>();
   // The lanes are listed anew each time: the user can add one meanwhile.
   const nextPath = () =>
     laneList().find((t) => t.path !== undefined && !fetched.has(t.path) && due(t))?.path;
@@ -5097,10 +5117,11 @@ async function refetchLanes(due: (t: WaveTrace) => boolean): Promise<string[]> {
     group.waves = group.waves.filter((t) => {
       if (!due(t)) return true;
       const sig = t.path === undefined ? null : fetched.get(t.path);
+      const lane = sig && reresolveLane(t, sig.ref, sig.values);
       // Into the same object: an open menu holds on to it.
-      if (sig) Object.assign(t, reresolveLane(t, sig.ref, sig.values));
+      if (lane) Object.assign(t, lane);
       else lost.push(t.name);
-      return !!sig;
+      return !!lane;
     });
   }
   return lost;

@@ -1,8 +1,8 @@
 name: App
 
 # Cross-platform build of the Tauri desktop app. Path-scoped so it only runs on
-# PRs/pushes that touch the app or the crates it wraps (the repo is private, and
-# the Windows runner bills at 2x minutes). The Windows leg exercises the
+# PRs/pushes that touch the app or the crates it wraps, because it takes far longer
+# than ci.yml. The Windows leg exercises the
 # tauri-build Windows Resource/icon embed — the thing a Linux box can't validate.
 #
 # A `v*` tag additionally drives the `release` job below (#248). The `paths`
@@ -30,8 +30,8 @@ on:
       - ".github/scripts/**"
       - .github/workflows/app.yml
   # `bundle` skips pull_request, so a packaging change can only be proven by
-  # dispatching this workflow on the branch — and a full matrix bills ~49
-  # minutes, nearly all of it the 10x macOS leg, to test something Linux-only.
+  # dispatching this workflow on the branch — and a full matrix is a lot of
+  # runner time to test something Linux-only.
   # This input narrows the matrix for that case. It applies to dispatch ONLY:
   # a push to main and a `v*` tag always build all three, so no release can be
   # cut from a partial matrix.
@@ -76,7 +76,7 @@ jobs:
         # on both OSes (no PowerShell line-continuation differences).
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Linux needs webkit/gtk; Windows ships WebView2 + Rust-MSVC preinstalled.
       - name: Install Tauri Linux deps
@@ -89,13 +89,13 @@ jobs:
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: app/src-tauri
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Frontend (install / test / build)
         working-directory: app
@@ -141,8 +141,8 @@ jobs:
   # NSIS/AppImage/.app packaging could break unnoticed until release. This job
   # actually bundles, on all three targets.
   #
-  # Not on pull_request: macOS runners bill at 10x on a private repo, and a
-  # full `tauri build` per PR is a poor trade for the fast `cargo build` signal
+  # Not on pull_request: a full `tauri build` on three systems per PR takes a lot
+  # of runner time, a poor trade for the fast `cargo build` signal
   # the `build` job already gives.
   bundle:
     name: Bundle (${{ matrix.os }})
@@ -171,7 +171,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Two distinct failures, both silent without this (#248):
       #
@@ -185,8 +185,8 @@ jobs:
       # Both are reported in one run so a maintainer fixes them in one pass.
       # Checked as a step rather than a `needs:`-ed job because a job skipped by
       # its own `if:` skips everything downstream too; as the first step after
-      # checkout it still aborts all three legs — incl. the 10x-billed macOS one
-      # — within seconds. `^version = ` is anchored on purpose: the dependency
+      # checkout it still aborts all three legs
+      # within seconds. `^version = ` is anchored on purpose: the dependency
       # versions in Cargo.toml are inline in braces, so only [package] matches.
       - name: Tag and manifest versions agree
         if: startsWith(github.ref, 'refs/tags/v')
@@ -221,13 +221,15 @@ jobs:
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      # A release is compiled from nothing, so no build output of another run gets into it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
         with:
           workspaces: app/src-tauri
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Install frontend deps
         working-directory: app
@@ -244,7 +246,7 @@ jobs:
       - name: Cache WebView2 fixed runtime
         if: runner.os == 'Windows'
         id: webview2
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: app/src-tauri/webview2-runtime
           key: webview2-fixed-${{ hashFiles('app/src-tauri/tauri.offline.conf.json') }}-${{ vars.WEBVIEW2_CAB_URL }}
@@ -370,7 +372,7 @@ jobs:
         if: runner.os == 'Linux'
         run: .github/scripts/linux-package-smoke.sh rpm
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: hdl-schemview-bundle-${{ matrix.os }}
@@ -399,7 +401,7 @@ jobs:
     steps:
       # No checkout: nothing here needs the repo, and GH_REPO gives `gh` its
       # target without a git remote to infer one from.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
 

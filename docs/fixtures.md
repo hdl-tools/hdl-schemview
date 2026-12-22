@@ -25,6 +25,7 @@ starting in Phase 1; Phase 0 only establishes the fixtures and the round-trip.
 | — | `gen_loops/` | nested generate-loop micro-fixture | **Yes**, via `cargo test` | `ci.yml` (Rust test job) |
 | — | `macro_calls/` | macro call micro-fixture | **Yes**, via `cargo test` and `pytest` | `ci.yml` (Rust and Python test jobs) |
 | — | `neg_enum/` | negative enum value micro-fixture | **Yes**, via `cargo test` | `ci.yml` (Rust test job) |
+| — | `value_kinds/` | real and event signal micro-fixture | **Yes**, via `cargo test` | `ci.yml` (Rust test job) |
 
 Tier 1 is small enough that the golden hierarchy is hand-verifiable and CI is
 fast and Verilator-free. Tier 2 stresses the elaboration/match path on a real
@@ -103,6 +104,19 @@ structural equivalence.
 > manual `tr -d '\r'` step. If you have a pre-`.gitattributes` CRLF checkout, run
 > `git add --renormalize .` once.
 
+### When a golden may change
+
+The goldens record what the harness writes, so a change that is not meant to alter the model
+must leave all of them byte-identical, and a new pass that only some views need goes behind a
+flag. A fact that every model needs is written without a flag, as an optional field, and then
+the same change regenerates every golden: `picorv32_soc`, `hls_min`, `gen_loops` and
+`macro_calls`. The diff must show that field and nothing else, `schema_version` stays `1`, and
+a model without the field must still load. `def_name` and `bit_width` came in this way (#346).
+
+A new field also changes the layout of the load cache, so `ingest`'s `RKYV_FORMAT_VERSION`
+goes up. The wave-index cache holds only links between nodes and trace signals, and stays as
+it is unless node ids or the matcher change.
+
 ## `hls_min` — HLS C↔RTL provenance (#159, #222)
 
 A synthetic two-file stand-in for HLS output, exercising [ADR 0006](decisions/0006-hls-cpp-rtl-source-tracing.md):
@@ -115,7 +129,7 @@ hls_min/
   golden/     hierarchy.json — language + source_map (--hls-map) and gate primitives (--gate-level)
 ```
 
-Gated by `cargo test` (`core/crates/ingest/src/lib.rs:631` ingests the golden and checks the
+Gated by `cargo test` (a test in `core/crates/ingest/src/lib.rs` ingests the golden and checks the
 map), **not** by the golden-diff job — `ci.yml`'s reproducibility step regenerates tier-1 only.
 `fixtures/regen.sh` doesn't handle it either; regenerate by hand from the repo root, with the
 flag set this golden was built from (verified to reproduce it byte-for-byte):
@@ -152,8 +166,9 @@ uv run --project elaborate svxprobe-elaborate --top gen_loops \
 
 One small SystemVerilog file whose registers, next-state logic and a whole module come from
 macros. The cross-probe tests (`core/crates/xprobe/tests/crossprobe.rs`) click on its calls
-and their arguments. It has no traces. `elaborate/tests/test_macro_positions.py` checks that
-the harness still writes the committed golden, which is made from the repo root:
+and their arguments, and a schematic test reads the name of the module a macro makes (#346).
+It has no traces. `elaborate/tests/test_macro_positions.py` checks that the harness still
+writes the committed golden, which is made from the repo root:
 
 ```bash
 uv run --project elaborate svxprobe-elaborate --top macro_calls \
@@ -173,6 +188,22 @@ writes at that moment. The trace comes from the pinned Verilator, run in a scrat
 ```bash
 verilator --binary --trace --timescale 1ns/1ns <repo>/fixtures/neg_enum/neg_enum.sv
 ./obj_dir/Vneg_enum     # writes neg_enum.vcd
+```
+
+## `value_kinds` — trace values that are no bits (#361)
+
+A module that drives itself, with a `real`, a `realtime`, an `event` and two signals of bits,
+and the VCD and FST of its run. A test in `core/crates/wave/tests/traces.rs` checks the kind
+and the values that are read for each. Verilator leaves the `string` out of a trace, so the
+test for that writes its own VCD. The traces come from the pinned Verilator, run in a scratch
+directory:
+
+```bash
+verilator --binary --trace --timescale 1ns/1ns <repo>/fixtures/value_kinds/value_kinds.sv
+./obj_dir/Vvalue_kinds     # writes value_kinds.vcd
+verilator --binary --trace-fst --timescale 1ns/1ns -DFST --Mdir obj_fst \
+  <repo>/fixtures/value_kinds/value_kinds.sv
+./obj_fst/Vvalue_kinds     # writes value_kinds.fst
 ```
 
 ## Tier-2: `ibex_soc`

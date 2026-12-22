@@ -84,8 +84,8 @@ pub struct SchPort {
     /// on a pin cross-probe to source via `probe_node`. Empty for synthetic pins
     /// with no model node (e.g. constant tie-offs).
     pub path: String,
-    /// Bit-range of the pin (`[31:0]`) parsed from its declared type, or `None`
-    /// for a scalar. Shown next to the pin label.
+    /// Bit-range of the pin (`[31:0]`), see [`pin_width`], or `None` for a scalar.
+    /// Shown next to the pin label.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<String>,
     /// Structural role of a synthesized FF/latch pin; `None` for plain data pins
@@ -128,8 +128,8 @@ pub struct SchNode {
     pub path: String,
     pub expandable: bool,
     pub ports: Vec<SchPort>,
-    /// Module/definition type of an instance (e.g. `picorv32`), recovered from
-    /// the basename of its defining source file. `None` for non-instances.
+    /// Name of an instance's module or interface definition (e.g. `picorv32`), see
+    /// [`module_of`]. `None` for non-instances.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub module: Option<String>,
     /// Literal of a constant-source node (`32'd0`); `None` for normal nodes. Such
@@ -162,6 +162,10 @@ pub struct SchNode {
     /// `None` for every non-memory node.
     #[serde(rename = "memDepth", skip_serializing_if = "Option::is_none")]
     pub mem_depth: Option<u32>,
+    /// Bits per word of a `Memory` box (#346). `None` for every other node, and where a
+    /// model made before the harness emitted `bit_width` does not state it.
+    #[serde(rename = "memWidth", skip_serializing_if = "Option::is_none")]
+    pub mem_width: Option<u64>,
     /// `$readmemh` source-file text for a `Memory` box (#112) — presence drives
     /// the INIT marker. `None` for a memory with no initializer and every other
     /// node kind.
@@ -542,17 +546,19 @@ fn with_select(base: String, select: &Option<String>) -> String {
     }
 }
 
-/// The module/definition type of an instance, taken from the basename (no
-/// extension) of the file that defines it (`…/picorv32.v` → `picorv32`). This is
-/// a best-effort recovery until the harness emits the real definition name.
+/// The name of an instance's module or interface definition.
 /// Public so the GUI's hierarchy tree can sublabel its nodes the same way the
 /// schematic sublabels its boxes.
-pub fn module_of(design: &Design, node: &svxprobe_model::Node) -> Option<String> {
-    // Module instances and interface instances both carry a defining-file sublabel
-    // (e.g. `picorv32`, `mem_if`); a consuming interface port has no def_range and
-    // falls through to `None`.
+///
+/// A model made before the harness emitted `def_name` gets the basename of the
+/// defining file instead (`…/picorv32.v` → `picorv32`), which is only right for a file
+/// named after its module.
+pub fn module_of(design: &Design, node: &Node) -> Option<String> {
     if !matches!(node.kind, NodeKind::Instance | NodeKind::Interface) {
         return None;
+    }
+    if node.def_name.is_some() {
+        return node.def_name.clone();
     }
     let file = node.def_range?.file;
     let path = &design.doc.files.iter().find(|f| f.id == file)?.path;
@@ -565,27 +571,59 @@ pub fn module_of(design: &Design, node: &svxprobe_model::Node) -> Option<String>
     )
 }
 
-/// The declared bit-range of a port (`logic[31:0]` → `[31:0]`), or `None` for a
-/// scalar. Used to annotate pins.
-fn width_of(type_: &Option<String>) -> Option<String> {
-    let t = type_.as_ref()?;
+/// The first packed range written in a type string (`logic[31:0]` → `[31:0]`), or `None`
+/// for a scalar. An unpacked dimension (`int$[0:3]`) counts elements, not bits, and in a
+/// struct or union the first range is that of a member.
+fn declared_range(type_: &str) -> Option<&str> {
+    let t = type_.split("$[").next()?;
+    if t.starts_with("struct") || t.starts_with("union") {
+        return None;
+    }
     let lo = t.find('[')?;
     let hi = t[lo..].find(']')? + lo;
-    Some(t[lo..=hi].to_string())
+    Some(&t[lo..=hi])
 }
 
-/// Pin bit-range with an enum fallback (#118): the declared packed range, or —
-/// for an enum-typed signal (`lane_state_e`) — the range implied by the enum's
-/// width in the model's normalized enum table. A model fact, never a guess.
+/// Number of bits in a `[31:0]` range.
+fn range_bits(range: &str) -> Option<u64> {
+    let (l, r) = range.trim_matches(['[', ']']).split_once(':')?;
+    Some(l.parse::<i64>().ok()?.abs_diff(r.parse().ok()?) + 1)
+}
+
+/// Bits per word of a memory. For a model made before `bit_width`, only a plain vector
+/// type (`logic[7:0]$[0:15]`) states them.
+fn word_bits(memory: &Node) -> Option<u64> {
+    let stated = || {
+        let word = memory.type_.as_deref()?.split("$[").next()?;
+        let (base, ranges) = word.split_at(word.find('[').unwrap_or(word.len()));
+        matches!(base.split(' ').next()?, "logic" | "reg" | "bit")
+            .then(|| ranges.split_inclusive(']').map(range_bits).product())?
+    };
+    memory.bit_width.or_else(stated)
+}
+
+/// Bit-range of a signal, or of one element of an unpacked array; `None` for a scalar.
+///
+/// The declared range is kept where it covers all the bits, because `[31:2]` says more
+/// than a count. In a multi-dimensional or struct type it covers only a part, and the
+/// model's `bit_width` gives the whole size as `[N-1:0]` (#346). A model without that
+/// field shows the declared range, or for an enum type the width in the enum table (#118).
 ///
 /// Public so the GUI's waveform signal picker (#171) annotates its rows exactly as
 /// the schematic annotates pins — one width rule, no divergence. Same reason
 /// `is_bare_interface`/`module_of` are public.
-pub fn pin_width(design: &Design, type_: &Option<String>) -> Option<String> {
-    width_of(type_).or_else(|| {
-        let e = design.enum_for_type(type_.as_deref()?)?;
-        Some(format!("[{}:0]", e.width.saturating_sub(1)))
-    })
+pub fn pin_width(design: &Design, node: &Node) -> Option<String> {
+    let type_ = node.type_.as_deref()?;
+    let declared = declared_range(type_);
+    match node.bit_width {
+        Some(bits) if declared.and_then(range_bits) != Some(bits) => {
+            (bits > 1).then(|| format!("[{}:0]", bits - 1))
+        }
+        _ => declared.map(str::to_string).or_else(|| {
+            let e = design.enum_for_type(type_)?;
+            (e.width > 1).then(|| format!("[{}:0]", e.width - 1))
+        }),
+    }
 }
 
 /// Aggregate access ports of a bare interface instance bundle (#96): one port
@@ -726,7 +764,7 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
                 name: node.map(|n| n.name.clone()).unwrap_or_default(),
                 side,
                 path: node.map(|n| n.path.clone()).unwrap_or_default(),
-                width: node.and_then(|n| pin_width(design, &n.type_)),
+                width: node.and_then(|n| pin_width(design, n)),
                 role: None,
                 bundle: false,
                 dangling,
@@ -834,6 +872,7 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
         constant: None,
         modport: n.modport.clone(),
         mem_depth: None,
+        mem_width: None,
         init_source: None,
     })
 }
@@ -867,6 +906,7 @@ fn make_const_node(lit: &str, port: NodeId) -> SchNode {
         constant: Some(lit.to_string()),
         modport: None,
         mem_depth: None,
+        mem_width: None,
         init_source: None,
     }
 }
@@ -899,7 +939,7 @@ fn make_ff_box(design: &Design, ff: NodeId, scope: &str, pins: &mut PinAlloc) ->
                 name: sig.map(|s| s.name.clone()).unwrap_or_default(),
                 side: side_of(e.dir),
                 path: sig.map(|s| s.path.clone()).unwrap_or_default(),
-                width: sig.and_then(|s| pin_width(design, &s.type_)),
+                width: sig.and_then(|s| pin_width(design, s)),
                 role,
                 bundle: false,
                 dangling: false,
@@ -923,6 +963,7 @@ fn make_ff_box(design: &Design, ff: NodeId, scope: &str, pins: &mut PinAlloc) ->
         constant: None,
         modport: None,
         mem_depth: None,
+        mem_width: None,
         init_source: None,
     })
 }
@@ -953,7 +994,7 @@ fn make_logic_box(design: &Design, bx: NodeId, pins: &mut PinAlloc) -> Option<Sc
                 name: sig.map(|s| s.name.clone()).unwrap_or_default(),
                 side: side_of(e.dir),
                 path: sig.map(|s| s.path.clone()).unwrap_or_default(),
-                width: sig.and_then(|s| pin_width(design, &s.type_)),
+                width: sig.and_then(|s| pin_width(design, s)),
                 role,
                 bundle: false,
                 dangling: false,
@@ -978,6 +1019,7 @@ fn make_logic_box(design: &Design, bx: NodeId, pins: &mut PinAlloc) -> Option<Sc
         constant: None,
         modport: None,
         mem_depth: None,
+        mem_width: None,
         init_source: None,
     })
 }
@@ -1017,7 +1059,7 @@ fn make_memory_box(
                 name: sig.map(|s| s.name.clone()).unwrap_or_default(),
                 side: side_of(e.dir),
                 path: sig.map(|s| s.path.clone()).unwrap_or_default(),
-                width: sig.and_then(|s| pin_width(design, &s.type_)),
+                width: sig.and_then(|s| pin_width(design, s)),
                 role,
                 bundle: false,
                 dangling: false,
@@ -1037,6 +1079,7 @@ fn make_memory_box(
         constant: None,
         modport: None,
         mem_depth: n.mem_depth,
+        mem_width: word_bits(n),
         init_source: n.init_source.clone(),
     })
 }
@@ -1078,7 +1121,7 @@ fn make_gate_box(design: &Design, gate: NodeId, pins: &mut PinAlloc) -> Option<S
                 name: sig.map(|s| s.name.clone()).unwrap_or_default(),
                 side: Side::West,
                 path: sig.map(|s| s.path.clone()).unwrap_or_default(),
-                width: sig.and_then(|s| pin_width(design, &s.type_)),
+                width: sig.and_then(|s| pin_width(design, s)),
                 role,
                 bundle: false,
                 dangling: false,
@@ -1119,6 +1162,7 @@ fn make_gate_box(design: &Design, gate: NodeId, pins: &mut PinAlloc) -> Option<S
         constant: None,
         modport: None,
         mem_depth: None,
+        mem_width: None,
         init_source: None,
     })
 }
@@ -1151,7 +1195,7 @@ fn make_boundary_pin(design: &Design, port: NodeId) -> Option<SchNode> {
             name: n.name.clone(),
             side,
             path: n.path.clone(),
-            width: pin_width(design, &n.type_),
+            width: pin_width(design, n),
             role: None,
             bundle: false,
             dangling: false,
@@ -1161,6 +1205,7 @@ fn make_boundary_pin(design: &Design, port: NodeId) -> Option<SchNode> {
         constant: None,
         modport: None,
         mem_depth: None,
+        mem_width: None,
         init_source: None,
     })
 }
@@ -1237,7 +1282,7 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
                 name: m.name.clone(),
                 side: side_of(m.dir),
                 path: signode.map(|s| s.path.clone()).unwrap_or_default(),
-                width: signode.and_then(|s| pin_width(design, &s.type_)),
+                width: signode.and_then(|s| pin_width(design, s)),
                 role: None,
                 bundle: false,
                 dangling: false,
@@ -1266,6 +1311,7 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
             constant: None,
             modport: None,
             mem_depth: None,
+            mem_width: None,
             init_source: None,
         });
     }
@@ -1361,6 +1407,7 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
             constant: None,
             modport: None,
             mem_depth: None,
+            mem_width: None,
             init_source: None,
         });
         for &(pin, sig) in view_pins.get(&mp).map(Vec::as_slice).unwrap_or_default() {
@@ -2650,7 +2697,7 @@ fn make_signal_stub(design: &Design, sig: NodeId, side: Side) -> Option<SchNode>
             name: n.name.clone(),
             side,
             path: n.path.clone(),
-            width: pin_width(design, &n.type_),
+            width: pin_width(design, n),
             role: None,
             bundle: false,
             dangling: false,
@@ -2661,6 +2708,7 @@ fn make_signal_stub(design: &Design, sig: NodeId, side: Side) -> Option<SchNode>
         constant: None,
         modport: None,
         mem_depth: None,
+        mem_width: None,
         init_source: None,
     })
 }

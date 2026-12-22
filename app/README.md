@@ -1,9 +1,9 @@
 # hdl-schemview desktop app
 
 The Tauri GUI (roadmap Phases 3 + 3e): the linked views — **schematic**, **source**,
-**waveform** — over the cross-probe engine. Click a box/wire in the schematic and
-the source scrolls to its declaration while the waveform shows its signal; an
-ambiguous source position offers a picker; double-click a box to expand it, or drill
+**waveform** — over the cross-probe engine. A click highlights a box, wire or
+source line. Its right-click menu shows the object in the other view, adds it to the
+waveform or traces it; an ambiguous source position offers a picker; double-click a box to expand it, or drill
 into a leaf module to see its **internal logic** (process-level by default,
 **gate-level** behind a Settings toggle). The waveform pane is interactive: stack many
 traces in collapsible groups, set A/B markers, zoom/pan the shared time window, switch
@@ -23,9 +23,9 @@ independent: its own scope, its own trace, its own signal picker.
 
 ```
 app/
-  src/                 frontend (TypeScript + Vite) — 16 modules, 13 test files
+  src/                 frontend (TypeScript + Vite)
     main.ts            all panes, app state, and the only DOM outside tree.ts
-    api.ts             typed wrappers over the 18 Tauri commands
+    api.ts             typed wrappers over the Tauri commands
     types.ts           DTO interfaces mirroring the Rust serde types
     bus.ts             cross-pane selections, news of a load       [unit-tested]
     elk.ts             SchematicGraph -> ELK graph (elkjs layout)  [unit-tested]
@@ -45,7 +45,7 @@ core/crates/gui        all session logic (no UI toolkit) — CI-tested
 
 The brain is **`svxprobe-gui`** in the core workspace (load, schematic, probe,
 signal values, source) — fully tested without a window. `src-tauri` only locks the
-session map and forwards calls: **18 commands**, each taking an optional `session_id`
+session map and forwards calls. Nearly every command takes an optional `session_id`,
 so a popped-out waveform window can load and query its own trace of the same design.
 The pure modules above are DOM-free on purpose, which is why most of the frontend is
 unit-testable without a browser environment.
@@ -76,7 +76,7 @@ crates behind it are in [`../docs/architecture.md`](../docs/architecture.md).
 
 ## Develop / run
 
-Prereqs: Rust, Node 20+, and on Linux the Tauri deps
+Prereqs: Rust, Node 22.12+, and on Linux the Tauri deps
 (`libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev librsvg2-dev
 libayatana-appindicator3-dev`).
 
@@ -177,7 +177,7 @@ npm run tauri dev -- -- -- -f ../fixtures/picorv32_soc/picorv32_soc.f -top picor
 
 ## Tests
 
-- Frontend logic: `npm test` (vitest — 14 suites covering the ELK adapter, the
+- Frontend logic: `npm test` (vitest, covering the ELK adapter, the
   selection bus, waveform geometry and grouping, the tokenizer and name overlay, the
   tree factory, source offsets, prefs, log, palette and pan helpers).
 - Frontend build: `npm run build` (tsc + vite). TS is strict, with
@@ -185,8 +185,8 @@ npm run tauri dev -- -- -- -f ../fixtures/picorv32_soc/picorv32_soc.f -top picor
   surrounding style by hand.
 - Backend logic: `cargo test -p svxprobe-gui` (in `core/`).
 
-The default Vitest environment is **`node`** (DOM-free and faster). The three
-suites that need a DOM — `tree.test.ts`, `srcoffset.test.ts` and `main.test.ts` — opt into
+The default Vitest environment is **`node`** (DOM-free and faster). Suites
+that need a DOM opt into
 happy-dom with a per-file `// @vitest-environment` docblock rather than switching it on
 globally.
 
@@ -210,8 +210,9 @@ globally.
   `[http]` in `%USERPROFILE%\.cargo\config.toml`, or
   `setx CARGO_HTTP_CHECK_REVOKE false` then reopen the shell.
 - **Icons:** the app ships a full icon set incl. `icons/icon.ico`, which Windows
-  `tauri-build` embeds as a resource. To regenerate from a source image:
-  `npm run tauri icon path/to/icon.png`.
+  `tauri-build` embeds as a resource. They are made from `src/logo.svg`, and the 16 and 24
+  pixel ones from the simpler `src-tauri/icons/logo-small.svg`. After changing a drawing,
+  run `npm run icons`.
 
 ## Running from Nix (Linux)
 
@@ -257,8 +258,7 @@ runs it. Elaboration is *not* part of that — see "Getting a design in" below.
 Built artifacts come from a **tagged release** (#248): pushing a `v*` tag publishes
 a draft GitHub Release carrying these bundles plus a `SHA256SUMS` file, so a
 hand-carried installer can be integrity-checked on arrival. **`docs/releasing.md`**
-is the runbook — including the caveat that a private repo's release assets reach
-collaborators only.
+is the runbook.
 
 | OS | Artifact | Webview runtime |
 | --- | --- | --- |
@@ -312,13 +312,13 @@ so explicitly and points here. The supported workflow is:
 1. Elaborate on a connected machine: `svxprobe-elaborate --top <top> -f <list.f>
    --gate-level --name-refs -o hierarchy.json`
 2. Copy `hierarchy.json` (and any trace) to the isolated machine.
-3. Open it with **Load model**.
+3. Set the load mode to **model JSON**, choose the file and press **Load**.
 
 This is already how the #22/#155 benchmark's real-design basis was produced.
 
 ## CI
 
-The **App** workflow (`.github/workflows/app.yml`) has three jobs:
+The **App** workflow (`.github/workflows/app.yml`) has these jobs:
 
 - **`build`** — the fast signal on every PR/push touching `app/**` or
   `core/crates/**`: `npm test`, `npm run build`, then `cargo build` on
@@ -328,14 +328,15 @@ The **App** workflow (`.github/workflows/app.yml`) has three jobs:
   dispatch**, across **Ubuntu + Windows + macOS**. It runs a real `tauri build`
   (which `cargo build` never exercises, so NSIS/AppImage/`.app` breakage would
   otherwise surface at release time) and uploads each bundle as an artifact.
-  It skips pull requests because macOS bills at 10× minutes on a private repo.
+  It skips pull requests because it takes a lot of runner time.
+- **`checks`** — on a **`v*` tag only**: all of `ci.yml`.
 - **`release`** — on a **`v*` tag only** (#248): downloads the bundle artifacts,
   stages the installers flat, writes `SHA256SUMS`, and opens a **draft** GitHub
   Release for a human to check and publish. See **`docs/releasing.md`**.
 
-`release` is `needs: [build, bundle]`, so **one failed OS leg publishes nothing**
+`release` is `needs: [checks, build, bundle]`, so **one failed OS leg publishes nothing**
 rather than a partial release. `docs/releasing.md` §Prerequisites lists what to
-confirm before pushing a tag (`WEBVIEW2_CAB_URL`, Actions quota).
+confirm before pushing a tag (`WEBVIEW2_CAB_URL`, the nightly checks).
 
 The fast PR gate (`ci.yml`) does **not** build the app (no webkit); the
 `svxprobe-gui` logic it wraps is what that gate covers.

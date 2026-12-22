@@ -53,7 +53,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "gen_loops"
     },
     {
       "id": 1,
@@ -416,6 +417,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -461,7 +463,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 14,
@@ -520,6 +523,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -667,7 +671,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_core"
     },
     {
       "id": 20,
@@ -827,7 +832,8 @@
       "const": null,
       "modport": "rx",
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 25,
@@ -1158,6 +1164,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -1203,7 +1210,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 37,
@@ -1262,6 +1270,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -1409,7 +1418,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_core"
     },
     {
       "id": 43,
@@ -1569,7 +1579,8 @@
       "const": null,
       "modport": "rx",
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 48,
@@ -1990,6 +2001,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -2035,7 +2047,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 63,
@@ -2094,6 +2107,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -2241,7 +2255,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_core"
     },
     {
       "id": 69,
@@ -2401,7 +2416,8 @@
       "const": null,
       "modport": "rx",
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 74,
@@ -2976,6 +2992,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -3108,7 +3125,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 97,
@@ -3167,6 +3185,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -3251,7 +3270,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 101,
@@ -3310,6 +3330,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -3506,6 +3527,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -3728,7 +3750,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 116,
@@ -3787,6 +3810,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -3871,7 +3895,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 120,
@@ -3930,6 +3955,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -4249,6 +4275,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -4381,7 +4408,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 136,
@@ -4440,6 +4468,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -4524,7 +4553,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 140,
@@ -4583,6 +4613,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -4779,6 +4810,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -5001,7 +5033,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 155,
@@ -5060,6 +5093,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -5144,7 +5178,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 159,
@@ -5203,6 +5238,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -5399,6 +5435,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -5621,7 +5658,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 174,
@@ -5680,6 +5718,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {
@@ -5764,7 +5803,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "lane_if"
     },
     {
       "id": 178,
@@ -5823,6 +5863,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 4,
       "mem_depth": 4
     },
     {

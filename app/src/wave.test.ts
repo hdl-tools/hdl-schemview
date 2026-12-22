@@ -35,14 +35,19 @@ import {
   type WaveTrace,
   type WaveGroup,
 } from "./wave";
+import type { SignalValues, ValueKind } from "./types";
 
 const trace = (name: string, values: [number, string][]): WaveTrace => ({
   key: 0,
   ref: 0,
   name,
-  values: values.map(([time, value]) => ({ time, value })),
+  values: vc(values),
 });
-const vc = (pairs: [number, string][]) => pairs.map(([time, value]) => ({ time, value }));
+const vc = (pairs: [number, string][], kind: ValueKind = "bits"): SignalValues => ({
+  kind,
+  times: pairs.map(([time]) => time),
+  values: pairs.map(([, value]) => value),
+});
 
 describe("maxTime", () => {
   it("returns 1 for no traces / no samples (degenerate-safe)", () => {
@@ -58,6 +63,11 @@ describe("maxTime", () => {
 });
 
 describe("isDigital", () => {
+  it("is false for a real or a string of one character", () => {
+    expect(isDigital(vc([[0, "0"], [1, "1"]], "real"))).toBe(false);
+    expect(isDigital(vc([[0, "0"], [1, "1"]], "string"))).toBe(false);
+  });
+
   it("is true for single-character samples (incl. x/z)", () => {
     expect(isDigital(vc([[0, "0"], [1, "x"]]))).toBe(true);
   });
@@ -107,7 +117,7 @@ describe("buildSegments", () => {
 
   it("is empty before the first change comes into view", () => {
     expect(buildSegments(vc([[500, "1"]]), { t0: 0, t1: 100 }, 100)).toEqual([]);
-    expect(buildSegments([], { t0: 0, t1: 100 }, 100)).toEqual([]);
+    expect(buildSegments(vc([]), { t0: 0, t1: 100 }, 100)).toEqual([]);
   });
 
   it("merges the changes of one pixel column, keeping the value held after them", () => {
@@ -141,9 +151,9 @@ describe("buildSegments", () => {
     ["bus", "0000", "0001", "zzzz"],
   ])("flags one unknown among a %s lane's merged changes", (_, a, b, unknown) => {
     const vals = vc(Array.from({ length: 10000 }, (_, i) => [i, i % 2 ? a : b]));
-    vals[5050].value = unknown;
+    vals.values[5050] = unknown;
     const hit = buildSegments(vals, { t0: 0, t1: 10000 }, 100).filter((s) => s.unknown);
-    expect(brief(hit)).toEqual([[5000, 5100, vals[5099].value]]);
+    expect(brief(hit)).toEqual([[5000, 5100, vals.values[5099]]]);
   });
 
   it("flags an unknown narrower than a pixel, not one wide enough to be drawn", () => {
@@ -156,24 +166,32 @@ describe("buildSegments", () => {
   });
 
   it("does not take a real or a string for an unknown value", () => {
-    const vals = vc([[0, "1.5"], [50, "-1"], [51, "NaN"], [52, "Idle"], [53, "3"]]);
+    const pairs: [number, string][] = [[0, "1"], [50, "x"], [51, "z"], [52, "0"]];
+    const unknown = (kind: ValueKind) =>
+      buildSegments(vc(pairs, kind), { t0: 0, t1: 100 }, 10).some((s) => s.unknown);
+    expect(unknown("bits")).toBe(true);
+    expect(unknown("real")).toBe(false);
+    expect(unknown("string")).toBe(false);
+  });
+
+  it("has a transition at every occurrence of an event", () => {
+    const vals = vc([[0, ""], [50, ""], [70, ""]], "event");
     const segs = buildSegments(vals, { t0: 0, t1: 100 }, 10);
-    expect(segs.some((s) => s.unknown)).toBe(false);
+    expect(segs.map((s) => s.edge)).toEqual([false, true, true]);
   });
 
   it("does work bounded by the pane's width, not by the number of changes", () => {
     const n = 100000;
     let reads = 0;
-    const vals = Array.from({ length: n }, (_, i) => ({
-      get time() {
-        reads++;
-        return i;
-      },
-      get value() {
-        reads++;
-        return i % 2 ? "0101" : "1010";
-      },
-    }));
+    const counted = <T>(array: T[]) =>
+      new Proxy(array, {
+        get(target, key) {
+          reads++;
+          return Reflect.get(target, key);
+        },
+      });
+    const plain = vc(Array.from({ length: n }, (_, i) => [i, i % 2 ? "0101" : "1010"]));
+    const vals = { ...plain, times: counted(plain.times), values: counted(plain.values) };
     buildSegments(vals, { t0: 0, t1: n }, 500); // the first call sums the lane up once
     for (const view of [{ t0: 0, t1: n }, { t0: 50000, t1: 50020 }]) {
       reads = 0;
@@ -186,19 +204,23 @@ describe("buildSegments", () => {
 describe("drawTrack", () => {
   // Records what is painted, in order: [fill colour, x, width] of each fillRect, and the
   // number of strokes.
-  const paint = (values: ReturnType<typeof vc>, t1: number) => {
+  const paint = (values: SignalValues, t1: number, enumMap?: Map<number, string>) => {
     const fills: [string, number, number][] = [];
+    const labels: string[] = [];
     const strokes: number[] = [];
     const ctx: Record<string, unknown> = {
       fillRect: (x: number, _y: number, w: number) =>
         fills.push([ctx.fillStyle as string, x, w]),
       stroke: () => strokes.push(fills.length),
       measureText: () => ({ width: 6 }),
+      fillText: (text: string) => labels.push(text),
     };
-    for (const m of ["clearRect", "beginPath", "moveTo", "lineTo", "fillText"]) ctx[m] = () => {};
+    for (const m of ["clearRect", "beginPath", "moveTo", "lineTo"]) ctx[m] = () => {};
     const canvas = { width: 100, height: 20, getContext: () => ctx };
-    drawTrack(canvas as unknown as HTMLCanvasElement, values, { t0: 0, t1 }, { a: null, b: null });
-    return { fills, strokes };
+    const none = { a: null, b: null };
+    const shown = canvas as unknown as HTMLCanvasElement;
+    drawTrack(shown, values, { t0: 0, t1 }, none, "hex", enumMap, true);
+    return { fills, strokes, labels };
   };
 
   it.each([
@@ -206,7 +228,7 @@ describe("drawTrack", () => {
     ["bus", "00", "01", "0z"],
   ])("paints a merged unknown over its neighbours on a %s lane", (_, a, b, unknown) => {
     const vals = vc(Array.from({ length: 10000 }, (_, i) => [i, i % 2 ? a : b]));
-    vals[5050].value = unknown;
+    vals.values[5050] = unknown;
     const { fills, strokes } = paint(vals, 10000);
     expect(fills[fills.length - 1]).toEqual(["#e57373", 50, 1]);
     expect(strokes[strokes.length - 1]).toBeLessThan(fills.length); // no line is drawn after it
@@ -231,6 +253,26 @@ describe("drawTrack", () => {
   it("draws a repeated single-bit value as a flat line", () => {
     const vals = vc(Array.from({ length: 10000 }, (_, i) => [i, "0"]));
     expect(paint(vals, 10000).fills).toEqual([]);
+  });
+
+  it.each(["real", "string"] as const)("draws a %s as labelled bands", (kind) => {
+    const vals = vc([[0, "0"], [30, "1"], [60, "1.5"], [80, "x"]], kind);
+    const enumMap = new Map([[1, "BUSY"]]);
+    const { fills, labels } = paint(vals, 100, enumMap);
+    expect(labels).toEqual(["0", "1", "1.5", "x"]);
+    expect(fills).toEqual([]); // no x/z column
+  });
+
+  it("cuts a long real off after its point, or rounds it, and cuts a long string off", () => {
+    const reals = (a: string, b: string) => paint(vc([[0, a], [50, b]], "real"), 100).labels;
+    expect(reals("-1.2345678901e-12", "0.30000000000000004")).toEqual(["≈-1.235e-12", "0.3000000…"]);
+    expect(reals("1234567.125", "1234568.125")).toEqual(["1234567.1…", "1234568.1…"]);
+    expect(reals("123456789012", "123456789.5")).toEqual(["≈1.235e+11", "≈1.235e+8"]);
+    expect(paint(vc([[0, "waiting for data"]], "string"), 100).labels).toEqual(["waiting f…"]);
+  });
+
+  it("draws an event without a value", () => {
+    expect(paint(vc([[0, ""], [50, ""]], "event"), 100).labels.join("")).toBe("");
   });
 });
 
@@ -305,7 +347,7 @@ describe("valueAt", () => {
 
   it("returns empty before the first sample", () => {
     expect(valueAt(vals, -1)).toBe("");
-    expect(valueAt([], 5)).toBe("");
+    expect(valueAt(vc([]), 5)).toBe("");
   });
 });
 
@@ -325,6 +367,12 @@ describe("valueAtMarker", () => {
   });
   it("collapses a no-op transition to a single value", () => {
     expect(valueAtMarker(vc([[0, "5"], [10, "5"]]), 10)).toBe("5");
+  });
+  it("shows a value that is no bits as it is, whatever the radix", () => {
+    const real = vc([[0, "0"], [10, "1.5"], [20, "3"], [30, "0001"]], "real");
+    expect(valueAtMarker(real, 10, "hex")).toBe("0 -> 1.5");
+    expect(valueAtMarker(real, 25, "dec")).toBe("3");
+    expect(valueAtMarker(real, Number.POSITIVE_INFINITY, "bin")).toBe("0001");
   });
 });
 
@@ -375,12 +423,12 @@ describe("enumName", () => {
 describe("displayValue", () => {
   const map = new Map([[1, "LANE_RUN"]]);
   it("shows the state name when in name mode and resolvable", () => {
-    expect(displayValue("01", "hex", map, true)).toBe("LANE_RUN");
+    expect(displayValue("bits", "01", "hex", map, true)).toBe("LANE_RUN");
   });
   it("falls back to the radix when not in name mode or unresolvable", () => {
-    expect(displayValue("01", "hex", map, false)).toBe("1");
-    expect(displayValue("11", "hex", map, true)).toBe("3"); // unmapped -> hex
-    expect(displayValue("1x", "hex", map, true)).toBe("x"); // unknown -> radix
+    expect(displayValue("bits", "01", "hex", map, false)).toBe("1");
+    expect(displayValue("bits", "11", "hex", map, true)).toBe("3"); // unmapped -> hex
+    expect(displayValue("bits", "1x", "hex", map, true)).toBe("x"); // unknown -> radix
   });
 });
 
@@ -446,7 +494,7 @@ describe("nearestEdge", () => {
     expect(nearestEdge(vals, -3)).toBe(0);
   });
   it("returns null for an empty trace", () => {
-    expect(nearestEdge([], 5)).toBeNull();
+    expect(nearestEdge(vc([]), 5)).toBeNull();
   });
 });
 
@@ -536,7 +584,7 @@ describe("defaultDisplayUnit", () => {
 
 describe("isShown", () => {
   const lane = (ref: number, path?: string, slice?: { hi: number; lo: number }) =>
-    ({ key: 1, ref, name: "s", path, slice, values: [] }) as WaveTrace;
+    ({ key: 1, ref, name: "s", path, slice, values: vc([]) }) as WaveTrace;
 
   it("goes by path, not by the trace entry several names share", () => {
     const lanes = [lane(5, "top.bus.valid")];
@@ -565,7 +613,7 @@ describe("isShown", () => {
 describe("reresolveLane", () => {
   it("takes the new ref and full values for a plain lane, keeping identity", () => {
     const tr: WaveTrace = { key: 7, ref: 5, name: "a", path: "top.a", values: vc([[0, "1"]]) };
-    const out = reresolveLane(tr, 9, vc([[0, "0"], [10, "1"]]));
+    const out = reresolveLane(tr, 9, vc([[0, "0"], [10, "1"]]))!;
     expect(out.ref).toBe(9);
     expect(out.values).toEqual(vc([[0, "0"], [10, "1"]]));
     expect(out.key).toBe(7);
@@ -580,9 +628,11 @@ describe("reresolveLane", () => {
       slice: { hi: 1, lo: 0 },
       values: vc([]),
     };
-    const out = reresolveLane(tr, 9, vc([[0, "1010"]]));
+    const out = reresolveLane(tr, 9, vc([[0, "1010"]]))!;
     expect(out.ref).toBe(-1); // synthetic ref preserved, NOT the parent's new ref
     expect(out.values).toEqual(vc([[0, "10"]])); // low two bits of 1010
+    // A real has no bits to take, so the sub-bus cannot be kept.
+    expect(reresolveLane(tr, 9, vc([[0, "1010"]], "real"))).toBeNull();
   });
 });
 

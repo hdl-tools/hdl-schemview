@@ -33,7 +33,7 @@ SystemVerilog RTL
             └─ core/crates/model    → indices: path_index, src_index (interval tree), wave_index
                  ├─ schematic       → SchematicGraph (scope_graph / expand / cone / trace)
                  ├─ xprobe          → cross-probe resolution
-                 └─ wave            → trace ValueChanges (wellen)
+                 └─ wave            → trace SignalValues (wellen)
                       └─ gui        → Session + serializable DTOs (UI-toolkit-free, CI-testable)
                            └─ app/src-tauri/src/lib.rs  → #[tauri::command]s over
                                                           one session per id
@@ -86,7 +86,14 @@ remove, separately from the validation it would keep. The `unchecked` one is `un
 
 VCD / FST / GHW trace loading via [wellen](https://github.com/ekiwi/wellen), lazy
 per-signal. Opening a VCD or GHW reads the whole file, so a session opens its trace once and
-keeps it (#336).
+keeps it (#336). wellen panics on some damaged files; `guarded` turns that into an error that
+names the trace (#357).
+
+`signal_values` answers with every change of one signal, as an array of times and one of
+texts: with an object per change, a signal of a million changes took up to three times the
+memory in the frontend (#360). `kind` is what the texts are — `bits`, `real`, `string`, or
+`event`, which has none — and comes from the encoding wellen gives the signal, never from
+how a text looks (#361).
 
 ### `matcher` — `svxprobe-matcher`
 
@@ -235,8 +242,8 @@ only a box that anchors a wire needs the (quadratic) `boundary_of` pass.
   they cannot drift on what counts as a connection.
 - `is_navigable_scope` is the single scope-root predicate, `pub` and reused verbatim by
   `gui::is_tree_scope`, so the tree prunes exactly the blocks the schematic won't open.
-  `is_bare_interface` and `pin_width` are `pub` for the same reason — the signal picker
-  annotates rows with the same width rule the schematic annotates pins with.
+  `is_bare_interface`, `module_of` and `pin_width` are `pub` for the same reason — the tree
+  names modules, and the signal picker annotates rows, by the rules the schematic uses.
 
 ### `gui` — `svxprobe-gui`
 
@@ -337,15 +344,13 @@ to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.
 | `load_trace` | `trace` | `()` — swaps the trace, reusing the ingested design |
 | `unload_design` | — | `()` — drops the session; idempotent |
 | `scope_graph` | `scope, projection?` | `SchematicGraph` |
-| `expand_node` | `node` (id), `projection?` | `SchematicGraph` |
 | `hierarchy_tree` | `scope, depth` | `TreeNode` (lazy; `expandable` beyond `depth`) |
 | `scope_signals` | `scope` | `SignalEntry[]` |
-| `cone` | `net` (id), `dir, depth` | `SchematicGraph` |
 | `trace_graph` | `steps: [{path, dir, depth?, fanout?}], limits?, projection?` | `SchematicGraph` |
 | `probe_node` | `path, context?` | `ProbeResponse \| null` |
 | `probe_signal` | `fullName, context?` | `ProbeResponse \| null` |
 | `probe_source` | `file` (id), `line, col, context?` | `ProbeResponse \| null` |
-| `signal_values` | `signalRef` | `ValueChange[]` |
+| `signal_values` | `signalRef` | `SignalValues` — `{kind, times[], values[]}` |
 | `source_text` | `file` (id) | `String` |
 | `source_files` | — | `SourceFile[]` (each with a `language` tag) |
 | `name_refs` | `file` (id) | `NameRefDto[]` — every identifier occurrence in the file |

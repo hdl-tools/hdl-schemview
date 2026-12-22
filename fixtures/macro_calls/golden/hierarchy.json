@@ -70,7 +70,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "macro_calls"
     },
     {
       "id": 1,
@@ -856,7 +857,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "inv"
     },
     {
       "id": 27,
@@ -1079,7 +1081,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "inv"
     },
     {
       "id": 34,

@@ -7,8 +7,8 @@
 ## What this is
 
 `hdl-schemview` is an **open, focused, RTL-level SystemVerilog cross-probe tool**. It
-links three views and keeps them in sync — click a signal in any one and the others jump
-to the matching object:
+links three views of a design. Click a signal in the source or the schematic to highlight
+it; right-click it to show it in the other view or add it to the waveform:
 
 - **Source** — SystemVerilog text (file:line:col, lexical scopes).
 - **Schematic** — generated, navigable diagram of the elaborated design.
@@ -45,7 +45,7 @@ SystemVerilog RTL
             └─ core/crates/model    → indices: path_index, src_index, wave_index
                  ├─ schematic       → SchematicGraph (scope_graph / expand / cone / trace)
                  ├─ xprobe          → cross-probe resolution
-                 └─ wave            → trace ValueChanges (wellen)
+                 └─ wave            → trace SignalValues (wellen)
                       └─ gui        → Session + serializable DTOs (UI-toolkit-free, CI-testable)
                            └─ app/src-tauri/src/lib.rs  → #[tauri::command]s over sessions
                                 └─ app/src/api.ts         → typed invoke() wrappers

@@ -7,12 +7,12 @@ import type {
   Projection,
   SchematicGraph,
   SignalEntry,
+  SignalValues,
   SourceFile,
   StartupArgs,
   TraceStep,
   TraceTimescale,
   TreeNode,
-  ValueChange,
 } from "./types";
 
 [
@@ -20,7 +20,7 @@ import type {
 ] satisfies Omit<Loaded, "top">[];
 
 [
-  {"root":"top","nodes":[{"id":2,"kind":"Comb","label":"c","path":"top.c","expandable":false,"ports":[]},{"id":2,"kind":"Comb","label":"c","path":"top.c","expandable":false,"ports":[{"id":1,"name":"d","side":"west","path":"top.d","role":"clk"},{"id":1,"name":"d","side":"west","path":"top.d","role":"reset"},{"id":1,"name":"d","side":"west","path":"top.d","role":"enable"},{"id":1,"name":"d","side":"west","path":"top.d","role":"addr"},{"id":1,"name":"d","side":"west","path":"top.d","role":"din"},{"id":1,"name":"d","side":"west","path":"top.d","role":"dout"},{"id":1,"name":"d","side":"west","path":"top.d","role":"write"},{"id":1,"name":"d","side":"west","path":"top.d","role":"read"},{"id":1,"name":"d","side":"west","path":"top.d","role":"sel"},{"id":1,"name":"d","side":"west","path":"top.d","role":"inv"},{"id":1,"name":"d","side":"east","path":"top.d","width":"[31:0]","bundle":true,"dangling":true,"constant":"1'b0","more":3}],"module":"m","constant":"32'd0","modport":"mem","parent":1,"memDepth":512,"initSource":"a.hex"}],"edges":[{"id":0,"source":1,"target":2},{"id":0,"source":1,"target":2,"net":"bus.valid","net_path":"top.bus.valid","constant":"1'b0"}],"truncated":true},
+  {"root":"top","nodes":[{"id":2,"kind":"Comb","label":"c","path":"top.c","expandable":false,"ports":[]},{"id":2,"kind":"Comb","label":"c","path":"top.c","expandable":false,"ports":[{"id":1,"name":"d","side":"west","path":"top.d","role":"clk"},{"id":1,"name":"d","side":"west","path":"top.d","role":"reset"},{"id":1,"name":"d","side":"west","path":"top.d","role":"enable"},{"id":1,"name":"d","side":"west","path":"top.d","role":"addr"},{"id":1,"name":"d","side":"west","path":"top.d","role":"din"},{"id":1,"name":"d","side":"west","path":"top.d","role":"dout"},{"id":1,"name":"d","side":"west","path":"top.d","role":"write"},{"id":1,"name":"d","side":"west","path":"top.d","role":"read"},{"id":1,"name":"d","side":"west","path":"top.d","role":"sel"},{"id":1,"name":"d","side":"west","path":"top.d","role":"inv"},{"id":1,"name":"d","side":"east","path":"top.d","width":"[31:0]","bundle":true,"dangling":true,"constant":"1'b0","more":3}],"module":"m","constant":"32'd0","modport":"mem","parent":1,"memDepth":512,"memWidth":32,"initSource":"a.hex"}],"edges":[{"id":0,"source":1,"target":2},{"id":0,"source":1,"target":2,"net":"bus.valid","net_path":"top.bus.valid","constant":"1'b0"}],"truncated":true},
 ] satisfies SchematicGraph[];
 
 [
@@ -49,8 +49,11 @@ import type {
 ] satisfies SignalEntry[];
 
 [
-  {"time":0,"value":"1"},
-] satisfies ValueChange[];
+  {"kind":"bits","times":[0],"values":["1"]},
+  {"kind":"real","times":[0],"values":["1.5"]},
+  {"kind":"string","times":[0],"values":["a"]},
+  {"kind":"event","times":[0],"values":[""]},
+] satisfies SignalValues[];
 
 [
   {"factor":1,"unit":"ns"},
