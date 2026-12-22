@@ -15,8 +15,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Verilator
-        run: sudo apt-get update && sudo apt-get install -y verilator
+      # The committed traces come from the flake-pinned Verilator, and scope counts
+      # differ between Verilator releases — so regenerate with the pin, not with
+      # whatever the runner's apt carries.
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
         working-directory: core
@@ -26,7 +31,7 @@ jobs:
       # Regenerates traces with Verilator and checks they are structurally
       # equivalent to the committed ones (validated locally; see the script).
       - name: Verify reproducible
-        run: bash fixtures/verify_reproducible.sh picorv32_soc
+        run: nix develop .#verilator --command bash fixtures/verify_reproducible.sh picorv32_soc
 
   stress-tier2:
     name: Tier-2 stress (real core, experimental)
@@ -155,8 +160,12 @@ jobs:
       - name: Wrapper carries the GTK runtime environment
         run: |
           set -euo pipefail
+          # The binary wrapper embeds a --prefix variable as `NAME` but a --set one
+          # as `NAME=value`, so accept both. Dumped to a file first: `grep -q` exits
+          # on the first match, which under pipefail can fail the pipe via SIGPIPE.
+          strings result/bin/hdl-schemview > "$RUNNER_TEMP/wrapper-strings"
           for v in XDG_DATA_DIRS GIO_EXTRA_MODULES GDK_PIXBUF_MODULE_FILE SVXPROBE_ELABORATE; do
-            strings result/bin/hdl-schemview | grep -qx "$v" \
+            grep -qE "^$v(=|\$)" "$RUNNER_TEMP/wrapper-strings" \
               || { echo "::error::wrapper is missing $v"; exit 1; }
           done
 

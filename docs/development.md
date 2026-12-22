@@ -143,7 +143,8 @@ so the PR-running jobs keep the workflow's default read token.
 
 ### `nightly.yml` — scheduled
 
-Five jobs, none of which gate a PR: `repro-tier1` (Verilator trace regeneration),
+Five jobs, none of which gate a PR: `repro-tier1` (trace regeneration
+under the flake-pinned Verilator, #314),
 `stress-tier2` (Ibex, `continue-on-error`), `scale-bench` (the scalability collector,
 `continue-on-error`, uploading a `scale-bench-metrics` artifact), and `nix-harness`
 (`continue-on-error`, #280 — builds `packages.svxprobe-elaborate` and asserts it still

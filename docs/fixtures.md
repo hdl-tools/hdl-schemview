@@ -90,8 +90,8 @@ bash fixtures/verify_reproducible.sh picorv32_soc
 ```
 
 CI guards both: `ci.yml` re-elaborates the golden and diffs it (deterministic),
-and `nightly.yml` regenerates the traces with Verilator and checks structural
-equivalence.
+and `nightly.yml` regenerates the traces with the flake-pinned Verilator and checks
+structural equivalence.
 
 > **Line endings (#203).** The golden's `def_range` byte offsets are computed
 > against LF source. A repo-wide `.gitattributes` pins `*.v`/`*.sv`/`*.svh` and
@@ -141,21 +141,23 @@ vendored; experimental until hardened.
 | Rust deps | `Cargo.lock` | `core/Cargo.lock` |
 | pyslang | `==11.0.0` | `elaborate/pyproject.toml` + `uv.lock` |
 | Python | `>=3.11` | `elaborate/pyproject.toml` |
-| Verilator | 5.x (apt `5.020` verified; `flake.lock` pins **`5.040`**) | nightly / local |
+| Verilator | `flake.lock` pins **`5.040`** (`nix develop .#verilator`) | nightly / local |
 | nixpkgs | `flake.lock` (`nixos-25.11`) | repo root |
 
 Byte-for-byte trace reproducibility requires a pinned Verilator — use
-`nix develop .#verilator`. The apt package is the verified fallback and is
-checked structurally (scope/var counts), not byte-for-byte.
+`nix develop .#verilator`. The structural check needs that pin too: scope counts
+differ between Verilator releases, so Ubuntu's apt package reports 18 scopes against
+the committed 17 and `verify_reproducible.sh` fails (#314). An apt Verilator 5.x still
+builds usable traces for local work — just do not commit them.
 
 > **The FST leg needs zlib (#280).** Verilator compiles its FST writer
 > (`fstapi.c`) in *your* environment rather than inside its own derivation, and
 > nixpkgs carries no zlib in `verilator`'s `buildInputs`. Both dev shells
 > therefore ship `pkgs.zlib`; without it `regen.sh` dies on `fatal error:
 > zlib.h: No such file or directory` and only the VCD leg builds. This went
-> unnoticed because `nightly.yml` uses **apt** Verilator on a runner that already
+> unnoticed because `nightly.yml` then used **apt** Verilator on a runner that already
 > has `zlib1g-dev` — so CI was exercising a different environment than the one
-> this page recommends.
+> this page recommends. It has run inside `.#verilator` since #314.
 
 That pin only holds because **`flake.lock` is committed** (#243). Before it,
 `nixpkgs` floated to whatever the channel currently pointed at, so two machines

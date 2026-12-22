@@ -4,8 +4,8 @@
 # Regenerates the traces with Verilator and checks the result is STRUCTURALLY
 # equivalent to the committed traces (same scope/var counts via `svxprobe wave`).
 # Structural (not byte) equality is used because trace bytes can vary across
-# Verilator patch versions; for byte-reproducibility use the pinned Verilator in
-# flake.nix. The committed traces are restored at the end, so the working tree is
+# Verilator patch versions. Even scope counts can, so run this under the pinned
+# Verilator: `nix develop .#verilator`. The committed traces are restored at the end, so the working tree is
 # left unchanged.
 #
 # Usage:  fixtures/verify_reproducible.sh [fixture_name]   (default: picorv32_soc)
