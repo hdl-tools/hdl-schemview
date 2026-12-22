@@ -26,7 +26,7 @@ use svxprobe_schematic::{
 // Re-exported so the shell and tests name the projection + graph DTOs through the
 // session crate (the Tauri layer's single import surface), not the schematic crate.
 pub use svxprobe_schematic::{ConeLimits, Projection, SchematicGraph};
-use svxprobe_wave::{LoadedWave, TraceTimescale, ValueChange};
+use svxprobe_wave::{LoadedWave, SignalValues, TraceTimescale};
 use svxprobe_xprobe::{CrossProbe, Resolution, Selection, TraceMatch, WaveTarget};
 
 /// The name the elaboration harness is resolved under, on `PATH`.
@@ -888,10 +888,10 @@ impl Session {
         Ok(refs.filter_map(dto).collect())
     }
 
-    pub fn signal_values(&mut self, signal_ref: u32) -> Vec<ValueChange> {
+    pub fn signal_values(&mut self, signal_ref: u32) -> SignalValues {
         match &mut self.wave {
             Some(wave) => wave.signal_values(signal_ref),
-            None => Vec::new(),
+            None => SignalValues::default(),
         }
     }
 

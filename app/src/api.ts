@@ -14,12 +14,12 @@ import type {
   Projection,
   SchematicGraph,
   SignalEntry,
+  SignalValues,
   SourceFile,
   StartupArgs,
   TraceStep,
   TraceTimescale,
   TreeNode,
-  ValueChange,
 } from "./types";
 
 export const api = {
@@ -109,7 +109,7 @@ export const api = {
   ) => invoke<ProbeResponse | null>("probe_source", { sessionId, file, line, col, context }),
 
   signalValues: (signalRef: number, sessionId?: string) =>
-    invoke<ValueChange[]>("signal_values", { sessionId, signalRef }),
+    invoke<SignalValues>("signal_values", { sessionId, signalRef }),
   // A file's text, with U+FFFD for whatever is not UTF-8. Stays the same until the next
   // load, whatever happens to the file.
   sourceText: (file: number, sessionId?: string) =>

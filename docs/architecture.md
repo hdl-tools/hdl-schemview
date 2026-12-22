@@ -33,7 +33,7 @@ SystemVerilog RTL
             └─ core/crates/model    → indices: path_index, src_index (interval tree), wave_index
                  ├─ schematic       → SchematicGraph (scope_graph / expand / cone / trace)
                  ├─ xprobe          → cross-probe resolution
-                 └─ wave            → trace ValueChanges (wellen)
+                 └─ wave            → trace SignalValues (wellen)
                       └─ gui        → Session + serializable DTOs (UI-toolkit-free, CI-testable)
                            └─ app/src-tauri/src/lib.rs  → #[tauri::command]s over
                                                           one session per id
@@ -87,6 +87,12 @@ remove, separately from the validation it would keep. The `unchecked` one is `un
 VCD / FST / GHW trace loading via [wellen](https://github.com/ekiwi/wellen), lazy
 per-signal. Opening a VCD or GHW reads the whole file, so a session opens its trace once and
 keeps it (#336).
+
+`signal_values` answers with every change of one signal, as an array of times and one of
+texts: with an object per change, a signal of a million changes took up to three times the
+memory in the frontend (#360). `kind` is what the texts are — `bits`, `real`, `string`, or
+`event`, which has none — and comes from the encoding wellen gives the signal, never from
+how a text looks (#361).
 
 ### `matcher` — `svxprobe-matcher`
 
@@ -345,7 +351,7 @@ to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.
 | `probe_node` | `path, context?` | `ProbeResponse \| null` |
 | `probe_signal` | `fullName, context?` | `ProbeResponse \| null` |
 | `probe_source` | `file` (id), `line, col, context?` | `ProbeResponse \| null` |
-| `signal_values` | `signalRef` | `ValueChange[]` |
+| `signal_values` | `signalRef` | `SignalValues` — `{kind, times[], values[]}` |
 | `source_text` | `file` (id) | `String` |
 | `source_files` | — | `SourceFile[]` (each with a `language` tag) |
 | `name_refs` | `file` (id) | `NameRefDto[]` — every identifier occurrence in the file |

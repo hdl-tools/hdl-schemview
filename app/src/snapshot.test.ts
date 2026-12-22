@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { decodeWave, encodeWave, type LoadSpec, type WaveSnapshot } from "./snapshot";
+import type { SignalValues } from "./types";
 
 const model: LoadSpec = {
   mode: "model",
@@ -21,6 +22,7 @@ const filelist: LoadSpec = {
 };
 
 // Every field set, and to something other than what a missing one would read back as.
+const none: SignalValues = { kind: "bits", times: [], values: [] };
 const full: WaveSnapshot = {
   load: model,
   groups: [
@@ -33,7 +35,7 @@ const full: WaveSnapshot = {
           ref: 9,
           name: "state",
           path: "top.state",
-          values: [],
+          values: none,
           radix: "bin",
           enumMap: new Map([
             [0, "IDLE"],
@@ -47,7 +49,7 @@ const full: WaveSnapshot = {
           name: "bus[7:4]",
           path: "top.bus",
           slice: { hi: 7, lo: 4 },
-          values: [],
+          values: none,
           radix: "dec",
         },
       ],
@@ -70,8 +72,9 @@ describe("a stored waveform", () => {
 
   it("holds no values", () => {
     const busy = structuredClone(full);
-    busy.groups[0].waves[0].values = [{ time: 1234567, value: "1" }];
-    expect(encodeWave(busy)).toBe(encodeWave(full).replaceAll(',"values":[]', ""));
+    busy.groups[0].waves[0].values = { kind: "real", times: [1234567], values: ["1.5"] };
+    expect(encodeWave(busy)).toBe(encodeWave(full));
+    expect(encodeWave(busy)).not.toContain("real");
     expect(encodeWave(busy)).not.toContain("1234567");
     expect(decodeWave(encodeWave(busy))).toEqual(full);
   });
@@ -79,7 +82,9 @@ describe("a stored waveform", () => {
 
 describe("older formats", () => {
   // Literal text, as those versions wrote it.
-  it("keeps the values the version before #343 stored", () => {
+  // They came without their kind. Only of a sub-bus of a sub-bus, which had no path to fetch
+  // it by, is it known.
+  it("keeps the values stored before #343 where they cannot be fetched", () => {
     const raw =
       '{"load":{"mode":"model","model":"m.json","trace":"t.fst","excluded":[],"srcRoot":"."},' +
       '"groups":[{"name":"Group 1","collapsed":false,"waves":[' +
@@ -99,10 +104,7 @@ describe("older formats", () => {
               ref: 5,
               name: "top.s",
               path: "top.s",
-              values: [
-                { time: 0, value: "01" },
-                { time: 10, value: "10" },
-              ],
+              values: none,
               radix: "hex",
               enumMap: new Map([[1, "BUSY"]]),
               showName: true,
@@ -111,7 +113,7 @@ describe("older formats", () => {
               key: 3,
               ref: -1,
               name: "top.s[1:0][0:0]",
-              values: [{ time: 0, value: "1" }],
+              values: { kind: "bits", times: [0], values: ["1"] },
               radix: "hex",
             },
           ],
@@ -127,7 +129,7 @@ describe("older formats", () => {
   it("puts a flat lane list into one group (before #182)", () => {
     const snap = decodeWave(JSON.stringify({ waves: [lane] }))!;
     expect(snap.groups).toEqual([
-      { name: "Group 1", collapsed: false, waves: [{ ...lane, values: [] }] },
+      { name: "Group 1", collapsed: false, waves: [{ ...lane, values: none }] },
     ]);
   });
 
@@ -194,7 +196,7 @@ describe("malformed input", () => {
       { ...lane, slice: { hi: 3 } },
       { ...lane, slice: { lo: 3 } },
     ];
-    expect(lanes(...bad, lane)).toEqual([{ ...lane, values: [] }]);
+    expect(lanes(...bad, lane)).toEqual([{ ...lane, values: none }]);
   });
 
   it("keeps a lane whose optional fields are unreadable", () => {
@@ -207,7 +209,7 @@ describe("malformed input", () => {
       showName: "yes",
     };
     expect(lanes(odd)).toEqual([
-      { key: 1, ref: 5, name: "s", values: [{ time: 1, value: "1" }] },
+      { key: 1, ref: 5, name: "s", values: { kind: "bits", times: [1], values: ["1"] } },
     ]);
   });
 });

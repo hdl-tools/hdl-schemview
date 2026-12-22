@@ -5,10 +5,10 @@
 // here so they are unit-testable the way elk.ts is; the canvas drawing functions
 // (`drawTrack` and its private helpers) are the only DOM-touching code.
 
-import type { ValueChange } from "./types";
+import type { SignalValues, ValueKind } from "./types";
 
 // A signal pinned to the waveform pane: its trace `ref` (the wellen signal_ref used
-// to fetch values), display `name`, and the fetched value-change samples.
+// to fetch values), display `name`, and the fetched values.
 export interface WaveTrace {
   // Stable per-lane identity (#179). `ref` no longer identifies a lane: a signal can be
   // pinned as several lanes (each with its own radix), so they share a `ref`; a sub-bus
@@ -22,7 +22,7 @@ export interface WaveTrace {
   // trace swap or a pop-out re-derives the slice from the parent's values instead of
   // dropping the lane. Absent on a plain lane.
   slice?: { hi: number; lo: number };
-  values: ValueChange[];
+  values: SignalValues;
   radix?: Radix; // per-signal display radix; defaults to hex for multi-bit buses
   enumMap?: Map<number, string>; // value→name for enum/FSM signals (#81)
   showName?: boolean; // when an enumMap is present, show the state name (default true)
@@ -31,19 +31,23 @@ export interface WaveTrace {
 // Re-resolve a lane against a freshly-loaded trace (#179, the "Load trace…" swap). A
 // plain lane adopts the new `ref` and the trace's values; a sub-bus keeps its synthetic
 // `ref` and re-slices the parent's new `values` so it stays `parent[hi:lo]` rather than
-// silently reverting to the full word (or being dropped). Pure: the caller fetches
-// `fullValues` for `tr.path` from the new trace and hands them in.
+// silently reverting to the full word (or being dropped). Null for a sub-bus of a signal
+// that has no bits in the new trace. Pure: the caller fetches `fullValues` for `tr.path`
+// from the new trace and hands them in.
 export function reresolveLane(
   tr: WaveTrace,
   ref: number,
-  fullValues: ValueChange[],
-): WaveTrace {
-  if (tr.slice) {
-    const { hi, lo } = tr.slice;
-    const values = fullValues.map((c) => ({ time: c.time, value: sliceBits(c.value, hi, lo) }));
-    return { ...tr, values };
-  }
-  return { ...tr, ref, values: fullValues };
+  fullValues: SignalValues,
+): WaveTrace | null {
+  if (!tr.slice) return { ...tr, ref, values: fullValues };
+  const values = sliceValues(fullValues, tr.slice.hi, tr.slice.lo);
+  return values && { ...tr, values };
+}
+
+// The values of a signal's bits [hi:lo]; null when it has no bits, as a real.
+export function sliceValues(signal: SignalValues, hi: number, lo: number): SignalValues | null {
+  if (signal.kind !== "bits") return null;
+  return { ...signal, values: signal.values.map((v) => sliceBits(v, hi, lo)) };
 }
 
 // The next lane-key and synthetic-ref seeds for a pane reseeded from a snapshot (#179).
@@ -176,16 +180,16 @@ export const TRACK_H = 20;
 export function maxTime(traces: WaveTrace[]): number {
   let t = 1;
   for (const tr of traces) {
-    const last = tr.values[tr.values.length - 1];
-    if (last && last.time > t) t = last.time;
+    const { times } = tr.values;
+    if (times.length && times[times.length - 1] > t) t = times[times.length - 1];
   }
   return t;
 }
 
-// A trace is digital when every sample is a single character ("0"/"1"/"x"/"z");
-// multi-character samples are buses, drawn as value-annotated hexagon segments.
-export function isDigital(values: ValueChange[]): boolean {
-  return values.every((v) => v.value.length <= 1);
+// A trace is digital when it has bits and every sample is a single one ("0"/"1"/"x"/"z").
+// The others are buses, reals and strings, drawn as value-annotated hexagon segments.
+export function isDigital({ kind, values }: SignalValues): boolean {
+  return kind === "bits" && values.every((v) => v.length <= 1);
 }
 
 // A single-bit sample that is neither driven-0 nor driven-1 (x/z/u/-): drawn as a
@@ -222,42 +226,38 @@ interface LaneSummary {
   unknowns: Uint32Array;
 }
 
-// Keyed by the samples array: a trace swap or a new sub-bus always builds a fresh one.
-const summaries = new WeakMap<ValueChange[], LaneSummary>();
+// Keyed by the signal's values: a trace swap or a new sub-bus always builds fresh ones.
+const summaries = new WeakMap<SignalValues, LaneSummary>();
 
-function laneSummary(values: ValueChange[]): LaneSummary {
-  const known = summaries.get(values);
+function laneSummary(signal: SignalValues): LaneSummary {
+  const known = summaries.get(signal);
   if (known) return known;
-  const digital = isDigital(values);
+  const { kind, values } = signal;
+  const digital = isDigital(signal);
   const edges = new Uint32Array(values.length + 1);
   const unknowns = new Uint32Array(values.length + 1);
   let prev: string | null = null;
-  values.forEach(({ value }, i) => {
-    const unknown = digital ? isUnknown(value) : hasUnknownBit(value);
+  values.forEach((value, i) => {
+    // An x/z, or VHDL's u/w.
+    const unknown = digital ? isUnknown(value) : kind === "bits" && /[xzuw]/i.test(value);
     const flips = prev !== null && value !== prev && !unknown && !isUnknown(prev);
     edges[i + 1] = edges[i] + (digital ? +flips : +(i > 0));
     unknowns[i + 1] = unknowns[i] + +unknown;
     prev = value;
   });
   const summary = { digital, edges, unknowns };
-  summaries.set(values, summary);
+  summaries.set(signal, summary);
   return summary;
-}
-
-// Whether a bus value has an x/z (or VHDL u/w) bit. Reals and strings are no bit vectors,
-// so they are never unknown.
-function hasUnknownBit(value: string): boolean {
-  return /[xzuw]/i.test(value) && /^[01xzuwlh-]+$/i.test(value);
 }
 
 // The first index at or after `from` whose time satisfies `past`, else the length. Binary
 // search: `past` must stay true once it turns true (samples are time-ordered).
-function firstIndex(values: ValueChange[], past: (t: number) => boolean, from = 0): number {
+function firstIndex(times: number[], past: (t: number) => boolean, from = 0): number {
   let lo = from;
-  let hi = values.length;
+  let hi = times.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    if (past(values[mid].time)) hi = mid;
+    if (past(times[mid])) hi = mid;
     else lo = mid + 1;
   }
   return lo;
@@ -266,23 +266,24 @@ function firstIndex(values: ValueChange[], past: (t: number) => boolean, from = 
 // The segments to draw for `view` on a canvas `w` px wide: from the change that holds at
 // the left edge to the last one that reaches in on the right, at most one per pixel
 // column. Each value persists until the next change, and the final one to the window's end.
-export function buildSegments(values: ValueChange[], view: TimeWindow, w: number): Segment[] {
-  const { edges, unknowns } = laneSummary(values);
+export function buildSegments(signal: SignalValues, view: TimeWindow, w: number): Segment[] {
+  const { times, values } = signal;
+  const { edges, unknowns } = laneSummary(signal);
   const xOf = (t: number) => timeToX(t, view.t0, view.t1, w);
-  const end = firstIndex(values, (t) => xOf(t) > w + REACH);
+  const end = firstIndex(times, (t) => xOf(t) > w + REACH);
   const segs: Segment[] = [];
-  let i = Math.max(0, firstIndex(values, (t) => xOf(t) > -REACH) - 1);
+  let i = Math.max(0, firstIndex(times, (t) => xOf(t) > -REACH) - 1);
   while (i < end) {
-    const t0 = values[i].time;
+    const t0 = times[i];
     const nextCol = Math.floor(xOf(t0)) + 1;
-    const j = firstIndex(values, (t) => xOf(t) >= nextCol, i + 1);
-    const last = j === values.length;
-    const t1 = last ? Math.max(view.t1, t0) : values[j].time;
+    const j = firstIndex(times, (t) => xOf(t) >= nextCol, i + 1);
+    const last = j === times.length;
+    const t1 = last ? Math.max(view.t1, t0) : times[j];
     const merged = j - i > 1;
     segs.push({
       t0,
       t1,
-      value: values[j - 1].value,
+      value: values[j - 1],
       merged,
       last,
       edge: edges[j] > edges[i],
@@ -365,9 +366,9 @@ export function panWindow(view: TimeWindow, dt: number, max: number): TimeWindow
 
 // The value held at time `t` (the last change with time <= t); "" before the first
 // sample. Drives the per-row value-at-marker column. Assumes time-ordered samples.
-export function valueAt(values: ValueChange[], t: number): string {
-  const i = firstIndex(values, (time) => time > t);
-  return i > 0 ? values[i - 1].value : "";
+export function valueAt({ times, values }: SignalValues, t: number): string {
+  const i = firstIndex(times, (time) => time > t);
+  return i > 0 ? values[i - 1] : "";
 }
 
 // Display units offered in the unit picker, smallest → largest.
@@ -421,7 +422,7 @@ export function trimBusValue(value: string): string {
   return trimmed === "" ? "0" : trimmed;
 }
 
-// Per-signal value radix. Native trace values are binary strings (MSB→LSB).
+// Per-signal value radix. The values of a "bits" signal are binary strings (MSB→LSB).
 export type Radix = "bin" | "oct" | "dec" | "hex";
 
 // Group a binary string into `bits`-wide digits from the LSB; a group with any
@@ -461,18 +462,31 @@ export function enumName(binary: string, map: Map<number, string>): string | nul
 }
 
 // The display string for a value: the enum state name when in name mode and it
-// resolves, otherwise the value formatted in `radix`.
+// resolves, otherwise the value formatted in `radix`. A value that is no bits is shown as
+// it is.
 export function displayValue(
-  binary: string,
+  kind: ValueKind,
+  value: string,
   radix: Radix,
   enumMap?: Map<number, string>,
   showName?: boolean,
 ): string {
+  if (kind !== "bits") return value;
   if (showName && enumMap) {
-    const name = enumName(binary, enumMap);
+    const name = enumName(value, enumMap);
     if (name != null) return name;
   }
-  return formatValue(binary, radix);
+  return formatValue(value, radix);
+}
+
+// `text` as a label of about ten characters. A real is cut off after its point. Where that
+// would hide its size, it is rounded.
+function shortLabel(kind: ValueKind, text: string): string {
+  if (text.length <= 10) return text;
+  if (kind === "real" && !/^[^e]{0,8}\.[^e]*$/.test(text)) {
+    return `≈${Number(text).toExponential(3)}`;
+  }
+  return `${text.slice(0, 9)}…`;
 }
 
 // X for a bus segment's value label: centred in the segment's on-screen portion
@@ -497,13 +511,13 @@ export function sliceBits(binary: string, hi: number, lo: number): string {
 
 // The value-change time closest to `t` (markers snap to edges), the earlier of two equally
 // near; null if no samples.
-export function nearestEdge(values: ValueChange[], t: number): number | null {
-  if (!values.length) return null;
-  const i = firstIndex(values, (time) => time >= t);
-  if (i === 0) return values[0].time;
-  const before = values[i - 1].time;
-  if (i === values.length) return before;
-  const after = values[i].time;
+export function nearestEdge({ times }: SignalValues, t: number): number | null {
+  if (!times.length) return null;
+  const i = firstIndex(times, (time) => time >= t);
+  if (i === 0) return times[0];
+  const before = times[i - 1];
+  if (i === times.length) return before;
+  const after = times[i];
   return after - t < t - before ? after : before;
 }
 
@@ -511,22 +525,23 @@ export function nearestEdge(values: ValueChange[], t: number): number | null {
 // on a transition edge, show `prev -> next` (collapsed to one when unchanged); off an
 // edge (or at the first sample) show the single held value.
 export function valueAtMarker(
-  values: ValueChange[],
+  signal: SignalValues,
   t: number,
   radix: Radix = "bin",
   enumMap?: Map<number, string>,
   showName?: boolean,
 ): string {
-  const fmt = (v: string) => displayValue(v, radix, enumMap, showName);
-  const i = firstIndex(values, (time) => time >= t);
-  const onEdge = values[i]?.time === t;
+  const { kind, times, values } = signal;
+  const fmt = (v: string) => displayValue(kind, v, radix, enumMap, showName);
+  const i = firstIndex(times, (time) => time >= t);
+  const onEdge = times[i] === t;
   if (onEdge && i > 0) {
-    const prev = fmt(values[i - 1].value);
-    const cur = fmt(values[i].value);
+    const prev = fmt(values[i - 1]);
+    const cur = fmt(values[i]);
     return prev === cur ? cur : `${prev} -> ${cur}`;
   }
-  if (onEdge) return fmt(values[0].value);
-  return fmt(valueAt(values, t));
+  if (onEdge) return fmt(values[0]);
+  return fmt(valueAt(signal, t));
 }
 
 // "Nice" 1/2/5×10ⁿ tick step (~one tick per 80px). Pure.
@@ -557,7 +572,7 @@ const UNKNOWN = "#e57373"; // x/z
 // A/B marker lines overlaid.
 export function drawTrack(
   canvas: HTMLCanvasElement,
-  values: ValueChange[],
+  signal: SignalValues,
   view: TimeWindow,
   markers: Markers,
   radix: Radix = "hex",
@@ -570,11 +585,11 @@ export function drawTrack(
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
   const xOf = (t: number) => timeToX(t, view.t0, view.t1, w);
-  if (values.length) {
+  if (signal.times.length) {
     const geom = { hi: 3, lo: h - 3, mid: h / 2, w };
-    const segs = buildSegments(values, view, w);
-    if (laneSummary(values).digital) drawDigital(ctx, segs, xOf, geom);
-    else drawBus(ctx, segs, xOf, geom, radix, enumMap, showName);
+    const segs = buildSegments(signal, view, w);
+    if (laneSummary(signal).digital) drawDigital(ctx, segs, xOf, geom);
+    else drawBus(ctx, segs, xOf, geom, signal.kind, radix, enumMap, showName);
     // Last, so that no neighbouring transition covers the one column an x/z has.
     ctx.fillStyle = UNKNOWN;
     for (const seg of segs) {
@@ -701,13 +716,14 @@ function drawDigital(
   }
 }
 
-// Multi-bit bus: parallel top/bottom rails that cross over at each transition
-// (the hexagon look), with the value centred in each segment when it fits.
+// Multi-bit bus, real, string or event: parallel top/bottom rails that cross over at each
+// transition (the hexagon look), with the value centred in each segment when it fits.
 function drawBus(
   ctx: CanvasRenderingContext2D,
   segs: Segment[],
   xOf: (t: number) => number,
   g: Geom,
+  kind: ValueKind,
   radix: Radix,
   enumMap?: Map<number, string>,
   showName?: boolean,
@@ -741,8 +757,7 @@ function drawBus(
     }
     // Too narrow for any label: skip the formatting and measuring.
     if (visibleLabelX(a, b, g.w, 0) == null) continue;
-    const v = displayValue(seg.value, radix, enumMap, showName);
-    const label = v.length <= 10 ? v : `${v.slice(0, 9)}…`;
+    const label = shortLabel(kind, displayValue(kind, seg.value, radix, enumMap, showName));
     ctx.fillStyle = "#cfe0ff";
     const labelX = visibleLabelX(a, b, g.w, ctx.measureText(label).width);
     if (labelX != null) ctx.fillText(label, labelX, g.mid);

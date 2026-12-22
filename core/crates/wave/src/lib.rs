@@ -7,16 +7,44 @@
 
 use anyhow::{Context, Result};
 use wellen::simple::Waveform;
-use wellen::{Hierarchy, LoadOptions, SignalRef, VarType};
+use wellen::{Hierarchy, LoadOptions, SignalEncoding, SignalRef, SignalValueRef, VarType};
 
-/// A single value change: simulation time and the value as a string.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct ValueChange {
-    pub time: u64,
-    pub value: String,
+/// What the values of a signal are. A trace gives a signal one encoding, so it has one kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ValueKind {
+    /// Binary digits, most significant first, or x, z and the other VHDL states.
+    #[default]
+    Bits,
+    Real,
+    String,
+    /// Something that happens and has no value, so each of its values is empty.
+    Event,
 }
 
-/// The trace's timescale: each raw `ValueChange::time` tick equals `factor` of
+/// All value changes of a signal, in time order: `values[i]` holds from `times[i]` on.
+/// Two arrays and not one of pairs: a busy signal has millions of changes, and an object for
+/// each would take the frontend up to three times the memory (#360).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SignalValues {
+    pub kind: ValueKind,
+    pub times: Vec<u64>,
+    pub values: Vec<String>,
+}
+
+fn value_text(value: SignalValueRef) -> String {
+    match value {
+        SignalValueRef::Event => String::new(),
+        // `Display` writes 1e-12 with all its zeros, and `Debug` writes 3 as 3.0.
+        SignalValueRef::Real(r) => {
+            let text = format!("{r:?}");
+            text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
+        }
+        v => v.to_string(),
+    }
+}
+
+/// The trace's timescale: each raw tick of `SignalValues::times` equals `factor` of
 /// `unit`. `unit` is a normalized short string (`"fs"`, `"ps"`, `"ns"`, `"us"`,
 /// `"ms"`, `"s"`, …; `""` when unknown) so the frontend can scale time labels.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -140,26 +168,31 @@ impl LoadedWave {
         })
     }
 
-    /// Load a signal (by its wellen signal-ref index) and return its value
-    /// changes over the whole trace as (time, value-string) pairs. Lazy: only
-    /// the requested signal is materialized.
-    pub fn signal_values(&mut self, signal_ref: u32) -> Vec<ValueChange> {
+    /// Load a signal (by its wellen signal-ref index) and return its value changes over
+    /// the whole trace. Lazy: only the requested signal is materialized.
+    pub fn signal_values(&mut self, signal_ref: u32) -> SignalValues {
         let Some(sr) = SignalRef::from_index(signal_ref as usize) else {
-            return Vec::new();
+            return SignalValues::default();
         };
         self.wave.load_signals(&[sr]);
-        let times = self.wave.time_table().to_vec();
-        match self.wave.get_signal(sr) {
-            Some(sig) => sig
-                .iter_changes()
-                .filter_map(|(idx, val)| {
-                    times.get(idx as usize).map(|&t| ValueChange {
-                        time: t,
-                        value: val.to_string(),
-                    })
-                })
-                .collect(),
-            None => Vec::new(),
+        let Some(signal) = self.wave.get_signal(sr) else {
+            return SignalValues::default();
+        };
+        let kind = match self.wave.hierarchy().get_signal_tpe(sr) {
+            Some(SignalEncoding::BitVector(0)) => ValueKind::Event,
+            Some(SignalEncoding::Real) => ValueKind::Real,
+            Some(SignalEncoding::String) => ValueKind::String,
+            Some(SignalEncoding::BitVector(_)) | None => ValueKind::Bits,
+        };
+        let time_table = self.wave.time_table();
+        let (times, values) = signal
+            .iter_changes()
+            .filter_map(|(idx, val)| Some((*time_table.get(idx as usize)?, value_text(val))))
+            .unzip();
+        SignalValues {
+            kind,
+            times,
+            values,
         }
     }
 

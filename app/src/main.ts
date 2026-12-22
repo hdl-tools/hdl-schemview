@@ -35,12 +35,13 @@ import type {
   SchNode,
   SchPort,
   SignalEntry,
+  SignalValues,
   SourceFile,
   SourceLoc,
   StartupArgs,
   TraceStep,
   TraceTimescale,
-  ValueChange,
+  ValueKind,
   WaveLink,
 } from "./types";
 import { cSourceFiles, isCLanguage } from "./csrc";
@@ -87,7 +88,6 @@ import { decodeWave, encodeWave, type LoadSpec } from "./snapshot";
 import {
   defaultDisplayUnit,
   displayScale,
-  displayValue,
   drawTrack,
   drawRuler,
   flattenLanes,
@@ -99,9 +99,8 @@ import {
   normalizeGroups,
   panWindow,
   reresolveLane,
-  sliceBits,
+  sliceValues,
   TRACK_H,
-  valueAt,
   valueAtMarker,
   visibleLanes,
   workingGroupIndex,
@@ -3961,15 +3960,8 @@ function paintTracks() {
     // Value at the primary marker A (prev -> next when A sits on a transition); the
     // latest value when A is unset. Formatted as the state name or the trace's radix.
     if (vc) {
-      vc.textContent =
-        state.markers.a == null
-          ? displayValue(
-              valueAt(tr.values, Number.POSITIVE_INFINITY),
-              radix,
-              tr.enumMap,
-              tr.showName,
-            )
-          : valueAtMarker(tr.values, state.markers.a, radix, tr.enumMap, tr.showName);
+      const t = state.markers.a ?? Number.POSITIVE_INFINITY;
+      vc.textContent = valueAtMarker(tr.values, t, radix, tr.enumMap, tr.showName);
     }
   });
   updateMarkerReadout();
@@ -4082,10 +4074,10 @@ function workingGroup(): WaveGroup {
   return state.groups[workingGroupIndex(state.groups)];
 }
 
-// Bit width of a trace when it is a sliceable bit-vector (binary value string), else 0.
-function busWidth(tr: WaveTrace): number {
-  const v = tr.values.find((c) => c.value.length > 0);
-  return v && /^[01xz]+$/i.test(v.value) ? v.value.length : 0;
+// Bit width of a trace, 0 when it has no bits or no values. All values of a signal are
+// equally long.
+function busWidth({ values: { kind, values } }: WaveTrace): number {
+  return kind === "bits" && values.length ? values[0].length : 0;
 }
 
 // Move a lane into an existing group (#182): splice from its current group, push onto
@@ -4240,6 +4232,14 @@ function endLaneDrag() {
   clearDropMarks();
 }
 
+// Why a lane has no radix and no sub-buses.
+const NOT_BITS: Record<ValueKind, string> = {
+  bits: "",
+  real: "a real number",
+  string: "a string",
+  event: "an event",
+};
+
 // Per-signal value-format menu (radix / another view / move to group / sub-bus), opened
 // from the name cell (#78). Addressed by the lane's stable key (#179).
 function openSignalMenu(ev: MouseEvent, key: number) {
@@ -4282,8 +4282,12 @@ function openSignalMenu(ev: MouseEvent, key: number) {
       onClick: () => moveLaneToGroup(key, g),
     }));
   const width = busWidth(tr);
+  const notBits = NOT_BITS[tr.values.kind];
+  const noSubBus = notBits || (width > 1 ? "" : "not a bus");
   openContextMenu(ev.clientX, ev.clientY, [
-    { label: "Change radix", enabled: true, submenu: radixSubmenu },
+    notBits
+      ? { label: `Change radix (${notBits})`, enabled: false }
+      : { label: "Change radix", enabled: true, submenu: radixSubmenu },
     {
       // Add the same signal as a second lane so it can be read a different way at once
       // (#179) — a bus as hex *and* state name, hex next to binary. Bypasses the append
@@ -4305,8 +4309,8 @@ function openSignalMenu(ev: MouseEvent, key: number) {
     },
     { label: "Move to group", enabled: true, submenu: groupSubmenu },
     {
-      label: width > 1 ? "Create sub-bus…" : "Create sub-bus… (not a bus)",
-      enabled: width > 1,
+      label: noSubBus ? `Create sub-bus… (${noSubBus})` : "Create sub-bus…",
+      enabled: !noSubBus,
       onClick: () => openSubBusPopover(ev, key, width),
     },
   ]);
@@ -4320,7 +4324,8 @@ function makeSubBus(key: number, hi: number, lo: number) {
   const found = findLane(key);
   if (!found) return;
   const tr = found.group.waves[found.index];
-  const values = tr.values.map((c) => ({ time: c.time, value: sliceBits(c.value, hi, lo) }));
+  const values = sliceValues(tr.values, hi, lo);
+  if (!values) return; // a trace swap has made it a real since the popover opened
   const base = tr.slice?.lo ?? 0;
   found.group.waves.splice(found.index + 1, 0, {
     key: nextLaneKey(),
@@ -5000,9 +5005,9 @@ async function restoreWavePane() {
   if (!snap) return;
   // Without a session there is nothing to fetch from, and the names are worth keeping.
   if (state.top) {
-    // Lanes that brought their values, from the version before #343, are valid as they
-    // are: the session above is on the trace they were read from.
-    const lost = await refetchLanes((t) => !t.values.length);
+    // A lane that brought its values, from the version before #343, is valid as it is: the
+    // session above is on the trace they were read from.
+    const lost = await refetchLanes((t) => !t.values.times.length);
     if (lost.length) {
       log("warn", `could not fetch ${lost.join(", ")}`);
       renderSignalList(pickerSigs); // refresh the "added" marks
@@ -5020,7 +5025,7 @@ async function restoreWavePane() {
 // synthetic ref) rather than reverting it (#179).
 async function refetchLanes(due: (t: WaveTrace) => boolean): Promise<string[]> {
   // By path: views and sub-buses of one signal share a fetch, which can take seconds.
-  const fetched = new Map<string, { ref: number; values: ValueChange[] } | null>();
+  const fetched = new Map<string, { ref: number; values: SignalValues } | null>();
   // The lanes are listed anew each time: the user can add one meanwhile.
   const nextPath = () =>
     laneList().find((t) => t.path !== undefined && !fetched.has(t.path) && due(t))?.path;
@@ -5041,10 +5046,11 @@ async function refetchLanes(due: (t: WaveTrace) => boolean): Promise<string[]> {
     group.waves = group.waves.filter((t) => {
       if (!due(t)) return true;
       const sig = t.path === undefined ? null : fetched.get(t.path);
+      const lane = sig && reresolveLane(t, sig.ref, sig.values);
       // Into the same object: an open menu holds on to it.
-      if (sig) Object.assign(t, reresolveLane(t, sig.ref, sig.values));
+      if (lane) Object.assign(t, lane);
       else lost.push(t.name);
-      return !!sig;
+      return !!lane;
     });
   }
   return lost;

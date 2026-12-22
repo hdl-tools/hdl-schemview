@@ -29,7 +29,7 @@ mod bench;
 mod console;
 pub use console::attach_parent_console;
 use svxprobe_schematic::SchematicGraph;
-use svxprobe_wave::{TraceTimescale, ValueChange};
+use svxprobe_wave::{SignalValues, TraceTimescale};
 use tauri::async_runtime::{spawn_blocking, Mutex as AsyncMutex};
 use tauri::State;
 
@@ -384,7 +384,7 @@ fn signal_values(
     state: State<AppState>,
     session_id: Option<String>,
     signal_ref: u32,
-) -> CmdResult<Vec<ValueChange>> {
+) -> CmdResult<SignalValues> {
     with_session(&state, session_id, |s| Ok(s.signal_values(signal_ref)))
 }
 
