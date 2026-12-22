@@ -1588,6 +1588,202 @@ describe("a signal whose values are no bits (#361)", () => {
   });
 });
 
+describe("where a lane's signal is (#321)", () => {
+  // Two instances of one line of source, as a generate loop makes them.
+  const lane = (i: number) => `top.g_lane[${i}].valid`;
+  const at = (path: string, i: number) =>
+    ({
+      ...signal(path),
+      anchor: { id: 40 + i, path, kind: "Net" },
+      source: { file: 0, line: 2, end_line: 2 },
+    }) as ProbeResponse;
+  const items = () =>
+    [...document.querySelectorAll<HTMLElement>("#ctxmenu .ctx-item")].slice(0, 2);
+  const offered = () =>
+    items().map((i) => [i.textContent, !i.classList.contains("disabled")] as const);
+  const both = (enabled: boolean, why = "") => [
+    [`Show in source${why}`, enabled],
+    [`Show in schematic${why}`, enabled],
+  ];
+  /** What the menus have sent out. */
+  let sent: import("./bus").Selection[];
+  const listen = async () => {
+    sent = [];
+    await bus.subscribe((s) => void sent.push(s));
+  };
+  const openMenu = async (i: number) => {
+    laneMenu(i);
+    await flush();
+  };
+
+  beforeEach(async () => {
+    useSignals();
+    refs = { [lane(0)]: 5, [lane(1)]: 6 };
+    texts = { 0: "module lane;\nwire valid;\nendmodule" };
+    api.probeNode.mockImplementation(async (path: string) => at(path, path === lane(1) ? 1 : 0));
+    await load();
+    await pick(lane(0));
+    await pick(lane(1));
+    await listen();
+    api.probeNode.mockClear();
+  });
+
+  it("shows the source of the lane that was clicked", async () => {
+    await openMenu(1);
+    expect(api.probeNode.mock.calls).toEqual([[lane(1), null]]);
+    expect(offered()).toEqual(both(true));
+    choose("Show in source");
+    await flush();
+    expect(sent).toEqual([
+      { origin: "main", targets: ["source"], resp: at(lane(1), 1), scope: null, dest: null },
+    ]);
+    expect($("source").querySelector(".line.hl")!.textContent).toContain("wire valid;");
+    expect($("ctxmenu").style.display).toBe("none");
+  });
+
+  it("shows the instance of the lane that was clicked in the schematic", async () => {
+    api.scopeGraph.mockClear();
+    await openMenu(1);
+    choose("Show in schematic");
+    await flush();
+    expect(sent.map((s) => [s.targets, s.resp!.anchor])).toEqual([
+      [["schematic"], { id: 41, path: lane(1), kind: "Net" }],
+    ]);
+    expect(api.scopeGraph.mock.calls[0][0]).toBe(lane(1));
+  });
+
+  it("asks for the signal of a sub-bus", async () => {
+    subBus(1, 3, 0);
+    api.probeNode.mockClear();
+    await openMenu(2);
+    expect(laneNames()[2]).toBe(`${lane(1)}[3:0]`);
+    expect(api.probeNode.mock.calls).toEqual([[lane(1), null]]);
+    expect(offered()).toEqual(both(true));
+  });
+
+  it("says why there is nothing to show", async () => {
+    api.probeNode.mockResolvedValueOnce({ ...at(lane(0), 0), source: null });
+    await openMenu(0);
+    expect(offered()).toEqual([
+      ["Show in source (no location)", false],
+      ["Show in schematic", true],
+    ]);
+
+    api.probeNode.mockResolvedValueOnce(null);
+    await openMenu(0);
+    expect(offered()).toEqual(both(false, " (not in the design)"));
+    choose("Show in source");
+    choose("Show in schematic");
+    expect(sent).toEqual([]);
+
+    api.probeNode.mockRejectedValueOnce("no design loaded");
+    await openMenu(0);
+    expect(offered()).toEqual(both(false, " (lookup failed)"));
+    expect($("status-log").textContent).toContain("probe failed: no design loaded");
+  });
+
+  it("has the rest of the menu ready before the answer", async () => {
+    const answer = deferred<ProbeResponse>();
+    api.probeNode.mockReturnValueOnce(answer.promise);
+    await openMenu(0);
+    expect(offered()).toEqual(both(false));
+    const more = [...document.querySelectorAll<HTMLElement>("#ctxmenu .ctx-item")];
+    more.find((i) => i.textContent!.startsWith("Move to group"))!.dispatchEvent(
+      new MouseEvent("mouseenter"),
+    );
+    answer.resolve(at(lane(0), 0));
+    await flush();
+    expect(offered()).toEqual(both(true));
+    expect(document.getElementById("ctxsubmenu")).not.toBeNull(); // still open
+  });
+
+  it("keeps the menu in the window, and its flyout beside it, when a reason widens it", async () => {
+    // 100 wide, or 300 with a reason, in a window of 1024; a flyout is 80 wide.
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect");
+    rect.mockImplementation(function (this: HTMLElement) {
+      const left = parseFloat(this.style.left) || 0;
+      const width = this.id === "ctxsubmenu" ? 80 : this.textContent!.includes("not in") ? 300 : 100;
+      return { left, right: left + width, width, top: 0, bottom: 10, height: 10 } as DOMRect;
+    });
+    try {
+      for (const [x, menu, flyout] of [[200, 200, 500], [window.innerWidth - 150, 724, 944]]) {
+        const answer = deferred<ProbeResponse | null>();
+        api.probeNode.mockReturnValueOnce(answer.promise);
+        $("wave-list").querySelector(".wave-row-name")!.dispatchEvent(
+          new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x }),
+        );
+        const sub = [...document.querySelectorAll<HTMLElement>("#ctxmenu .ctx-item")];
+        sub.find((i) => i.textContent!.startsWith("Move to group"))!.dispatchEvent(
+          new MouseEvent("mouseenter"),
+        );
+        document.getElementById("ctxsubmenu")!.style.left = `${x + 100}px`; // beside it
+        answer.resolve(null);
+        await flush();
+        expect($("ctxmenu").style.left).toBe(`${menu}px`);
+        expect(document.getElementById("ctxsubmenu")!.style.left).toBe(`${flyout}px`);
+      }
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it("leaves a menu alone that is not the one it asked for", async () => {
+    const slow = [deferred<ProbeResponse>(), deferred<ProbeResponse>()];
+    for (const s of slow) api.probeNode.mockReturnValueOnce(s.promise);
+    await openMenu(0);
+    await openMenu(1);
+    slow[0].resolve(at(lane(0), 0));
+    await flush();
+    expect(offered()).toEqual(both(false));
+    document.body.click();
+    slow[1].resolve(at(lane(1), 1));
+    await flush();
+    expect($("ctxmenu").style.display).toBe("none");
+  });
+
+  describe("in a pop-out", () => {
+    beforeEach(async () => {
+      $("pop-waveform").click();
+      await vi.waitFor(() => expect(windows.opened).toHaveBeenCalled());
+      await bootPage(windows.opened.mock.lastCall![1]);
+      await vi.waitFor(() => expect(laneNames()).toHaveLength(2));
+      await vi.waitFor(() => expect(api.signalValues.mock.lastCall![1]).toBe("waveform-1"));
+      await flush();
+      await listen();
+      api.probeNode.mockClear();
+    });
+
+    // Its own design can be another than the one main shows.
+    it("asks main's session, and sends the answer to main", async () => {
+      await openMenu(1);
+      expect(api.probeNode.mock.calls).toEqual([[lane(1), null]]);
+      choose("Show in source");
+      await openMenu(1);
+      choose("Show in schematic");
+      await flush();
+      expect(sent.map((s) => [s.origin, s.targets, s.dest])).toEqual([
+        ["waveform-1", ["source"], null],
+        ["waveform-1", ["schematic"], null],
+      ]);
+      expect($("source").childElementCount).toBe(0); // not in this window
+    });
+
+    it("says whose design a signal is not in", async () => {
+      api.probeNode.mockResolvedValueOnce(null);
+      await openMenu(1);
+      expect(offered()).toEqual(both(false, " (not in the main window's design)"));
+    });
+
+    it("closes the menu when main loads a design", async () => {
+      await openMenu(1);
+      menuOpen();
+      await bus.designLoaded.publish("other");
+      expect($("ctxmenu").style.display).toBe("none");
+      expect(laneNames()).toHaveLength(2);
+    });
+  });
+});
+
 describe("popping out the waveform (#343)", () => {
   const seeded = () => localStorage.getItem("detach:waveform-1:wave")!;
   const popOut = async () => {
@@ -1838,6 +2034,18 @@ describe("popping out the waveform (#343)", () => {
     await vi.waitFor(() =>
       expect(pane().slice(0, 5)).toEqual(["Group", "old", "ab12", "old[3:0][1:0]", "2"]),
     );
+
+    // So there is nothing to look its signal up by (#321).
+    api.probeNode.mockClear();
+    laneMenu(1);
+    await flush();
+    const why = " (its place in the design is not known)";
+    const items = [...document.querySelectorAll("#ctxmenu .ctx-item.disabled")];
+    expect(items.map((i) => i.textContent)).toEqual([
+      `Show in source${why}`,
+      `Show in schematic${why}`,
+    ]);
+    expect(api.probeNode).not.toHaveBeenCalled();
   });
 });
 

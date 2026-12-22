@@ -47,7 +47,7 @@ SystemVerilog RTL
 
 The spine. The elaborated node model plus the indices everything else resolves through:
 `path_index` (canonical path → nodes, a flat table over node ids that stores no strings), `src_index` (an interval tree over declaration
-spans), `wave_index` (node → trace signal), and the three later additions —
+spans), `wave_index` (trace signal → node, and the signal a node shows), and the three later additions —
 `gen_map_index` / `src_map_index` (HLS C↔RTL provenance) and `name_ref_index`
 (identifier occurrences).
 
@@ -332,7 +332,9 @@ session for later ones.
 **Multi-session:** every command except `startup_args` takes an optional `session_id`;
 omitting it targets the `"main"` session, so single-session behavior is unchanged. Each
 independent waveform window passes its own id (its window label, e.g. `waveform-1`) to
-load and query a separate trace of the same design. Main and schematic panes omit it.
+load and query a separate trace of the same design. Main and schematic panes omit it, and
+so does a waveform window when it asks where a lane's signal is in the design that main
+shows (#321).
 Detached pane windows are created from the frontend via `WebviewWindow`, not a Rust
 command; `capabilities/default.json` grants the window/webview permissions and scopes them
 to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.

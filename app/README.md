@@ -3,7 +3,8 @@
 The Tauri GUI (roadmap Phases 3 + 3e): the linked views — **schematic**, **source**,
 **waveform** — over the cross-probe engine. A click highlights a box, wire or
 source line. Its right-click menu shows the object in the other view, adds it to the
-waveform or traces it; an ambiguous source position offers a picker; double-click a box to expand it, or drill
+waveform or traces it, and that of a waveform lane's name leads back to both. An ambiguous
+source position offers a picker. Double-click a box to expand it, or drill
 into a leaf module to see its **internal logic** (process-level by default,
 **gate-level** behind a Settings toggle). The waveform pane is interactive: stack many
 traces in collapsible groups, set A/B markers, zoom/pan the shared time window, switch
@@ -62,7 +63,7 @@ crates behind it are in [`../docs/architecture.md`](../docs/architecture.md).
 | Drive the schematic to a scope | single-click a tree row |
 | Reveal a node in source | double-click a tree row |
 | Move the source highlight | left-click a line in the source pane |
-| Cross-probe menu (source ▸ / waveform ▸) | right-click a source token, schematic box/pin/wire |
+| Cross-probe menu (source ▸ / schematic ▸ / waveform ▸) | right-click a source token, schematic box/pin/wire, or the name of a waveform lane |
 | Expand an instance / drill internal logic | double-click a schematic box |
 | **Search signals in the current scope** | **`a`** over the schematic (`Esc` closes) |
 | **Signal picker for a waveform pane** | **Ctrl/⌘+B**, or ☰ Signals |

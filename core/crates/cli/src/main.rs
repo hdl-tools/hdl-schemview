@@ -250,7 +250,7 @@ fn match_cmd(
         report.excluded_parameter,
     );
     pln!("mystery:     {}", report.mystery);
-    pln!("wave_index:  {} signals linked", design.wave_index.len());
+    pln!("wave_index:  {} nodes linked", design.wave_index.len());
     if !report.rule_counts.is_empty() {
         pln!("rules applied:");
         for (rule, count) in &report.rule_counts {

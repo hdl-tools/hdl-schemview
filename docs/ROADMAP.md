@@ -170,7 +170,7 @@ return to the indicated loop-back point rather than proceeding.
             symbol_key, def_range, inst_range?, type, drivers[], loads[] }
      src_index:  per-file IntervalTree<SourceRange -> [NodeId]>   // reverse map is one-to-many
      path_index: HashMap<CanonicalPath -> NodeId>
-     wave_index: BiMap<NodeId <-> WaveSignalRef>                  // populated at trace load
+     wave_index: NodeId <-> WaveSignalRef (many signals to one node)  // populated at trace load
      ```
      The spine absorbs generate/param expansion via `symbol_key`.
   2. **Canonical-path matcher:** normalize every waveform scope path (testbench
@@ -200,7 +200,8 @@ return to the indicated loop-back point rather than proceeding.
 > **Status: DONE (headless).** `core/crates/xprobe` links source ↔ waveform
 > through one `Selection` channel: bidirectional resolution, generate ambiguity
 > disambiguated by context with a picker, and loud `NotInTrace`. Driven by
-> `svxprobe probe`; tested on both FST and VCD. A GUI is deferred to later phases.
+> `svxprobe probe`; tested on both FST and VCD. A GUI is deferred to later phases. In the
+> app, waveform → source and schematic is in the menu of a lane's name (#321).
 
 - **Goal:** Two of three views, fully linked. No schematic yet.
 - **Tasks:**
@@ -350,7 +351,7 @@ return to the indicated loop-back point rather than proceeding.
 >   `Document` in `.schemview_data/` and mmaps it on repeat launches; measured **3.8×**
 >   faster warm load at 100K (570 ms → 150 ms).
 > - **`wave_index` cache (#153)** ✅ — persists the matcher's resolved `(NodeId,
->   var_ref)` pairs, so a warm launch also skips the matcher pass that dominated
+>   var_ref)` pairs, one for every linked signal (#321), so a warm launch also skips the matcher pass that dominated
 >   per-launch cost once the parse was cached.
 >
 > **Measured against the exit gate** (2026-07-26, 16 GB desktop, full matrix in

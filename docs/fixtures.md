@@ -253,5 +253,5 @@ were regenerated under it. The FST scope count moved **18 -> 17** while `vars`
 stayed at 1682, and the regenerated FST now agrees with its VCD sibling, which has
 always reported 17: 5.040 stopped emitting one variable-less scope that 5.034 wrote
 into the FST only. Both formats were re-checked before the new bytes were
-committed — 477 signals linked with identical rule counts (`AnchorRebase` 1577,
+committed — 477 nodes linked with identical rule counts (`AnchorRebase` 1577,
 `ArrayElement` 1088, `InterfaceAlias` 16) on FST and VCD alike, matcher gate PASS.
