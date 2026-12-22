@@ -1,10 +1,13 @@
 import { describe, it, expect } from "vitest";
 import {
   crossProbeSelection,
+  designLoaded,
   ownsSelection,
   paneModeOf,
+  publish,
   scopeSelection,
   SELF,
+  subscribe,
 } from "./bus";
 import type { ProbeResponse } from "./types";
 
@@ -104,5 +107,21 @@ describe("ownsSelection", () => {
     expect(ownsSelection(schem2, "schematic", "schematic-2", [])).toBe(true);
     expect(ownsSelection(schem1, "schematic", "schematic-2", [])).toBe(false);
     expect(ownsSelection(main, "schematic", "schematic-2", [])).toBe(false);
+  });
+});
+
+describe("designLoaded", () => {
+  it("reaches its own subscribers with the design's top, until they leave", async () => {
+    const heard: unknown[] = [];
+    const leave = await designLoaded.subscribe((top) => heard.push(top));
+    await subscribe((sel) => heard.push(sel));
+    await designLoaded.publish("top");
+    expect(heard).toEqual(["top"]);
+
+    leave();
+    await designLoaded.publish("other");
+    const sel = scopeSelection("top.u");
+    await publish(sel);
+    expect(heard).toEqual(["top", sel]);
   });
 });

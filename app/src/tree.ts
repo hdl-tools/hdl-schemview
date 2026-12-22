@@ -41,7 +41,7 @@ export function scopeFrames(path: string): ScopeFrame[] {
 export interface TreeHandle {
   /** (Re)build from `top`; drops any rows already rendered. */
   init(top: string): Promise<void>;
-  /** Move the `.sel` highlight to `path`; clears it when that row isn't rendered. */
+  /** Move the `.sel` highlight to `path`. A row not rendered yet gets it once it is. */
   highlight(path: string): void;
   /** Drop every row (no design loaded). */
   clear(): void;
@@ -71,11 +71,13 @@ export function createTree(opts: TreeOptions): TreeHandle {
   const { host, fetchChildren, onSelect, onActivate } = opts;
   // Rendered rows keyed by scope path, for selection-highlight sync.
   const treeItems = new Map<string, HTMLElement>();
+  let marked = ""; // the highlighted path, whether or not it has a row yet
 
   function treeItem(node: TreeNode): HTMLLIElement {
     const li = document.createElement("li");
     const row = document.createElement("div");
     row.className = "tnode";
+    row.classList.toggle("sel", node.path === marked);
     const twist = document.createElement("span");
     twist.className = "twist";
     const label = document.createElement("span");
@@ -134,6 +136,7 @@ export function createTree(opts: TreeOptions): TreeHandle {
   }
 
   function highlight(path: string) {
+    marked = path;
     for (const [p, el] of treeItems) el.classList.toggle("sel", p === path);
   }
 
