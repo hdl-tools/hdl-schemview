@@ -148,20 +148,26 @@ beforeEach(async () => {
   expect($("status-log").querySelector(".log-error")).toBeNull();
 });
 
+// What the current window listens to on the document, which all of them share here.
+let listeners: Parameters<Document["addEventListener"]>[] = [];
+const listen = document.addEventListener.bind(document);
+document.addEventListener = (...args: Parameters<Document["addEventListener"]>) => {
+  listeners.push(args);
+  listen(...args);
+};
+
 /** Open index.html as a window of its own; `url` is how a pop-out is told its pane. */
 async function bootPage(url = "index.html") {
   history.replaceState(null, "", url);
   document.body.className = "";
   document.body.innerHTML = html.replace(/^[\s\S]*<body[^>]*>|<script[\s\S]*$/g, "");
-  // Each window gets its own main.ts. Its boot handler is called directly: dispatching
-  // DOMContentLoaded would re-boot every earlier test's copy as well.
+  // Each window gets its own main.ts, and must not be helped by the last one's listeners.
+  for (const args of listeners) document.removeEventListener(...args);
+  listeners = [];
   vi.resetModules();
-  const listen = vi.spyOn(document, "addEventListener");
   await import("./main");
-  const boot = listen.mock.calls.find(([type]) => type === "DOMContentLoaded")![1];
-  listen.mockRestore();
   bus = await import("./bus");
-  (boot as () => void)();
+  document.dispatchEvent(new Event("DOMContentLoaded"));
   await flush();
 }
 
@@ -768,7 +774,6 @@ describe("popping out the waveform (#343)", () => {
     expect(api.loadTrace).toHaveBeenCalledWith("other.fst", "waveform-1");
     await vi.waitFor(() => expect(pane().slice(0, 3)).toEqual(["Group", "top.bus.valid", "0"]));
     expect(logged()).toContain("quota exceeded");
-    // An error would switch to the log, and a pop-out has no tab to come back by.
     expect($("wave-pane").classList.contains("active")).toBe(true);
   });
 
@@ -829,6 +834,149 @@ describe("popping out the schematic (#343)", () => {
     await flush();
     expect($("status-log").querySelector(".log-error")!.textContent).toContain("quota exceeded");
     expect(windows.opened).not.toHaveBeenCalled();
+  });
+});
+
+describe("errors and menus in a pop-out (#342)", () => {
+  const notices = () =>
+    [...$("notice-list").children].map((e) => e.querySelector(".log-msg")!.textContent);
+  const active = (id: string) => $(id).classList.contains("active");
+  /** Boot as a waveform pop-out showing one lane. */
+  const enterWaveform = async () => {
+    useSignals();
+    await load();
+    await pick("top.bus.valid");
+    $("pop-waveform").click();
+    await vi.waitFor(() => expect(windows.opened).toHaveBeenCalled());
+    await bootPage(windows.opened.mock.lastCall![1]);
+    await vi.waitFor(() => expect(pane().slice(1, 3)).toEqual(["top.bus.valid", "1"]));
+  };
+  /** Boot as a schematic pop-out showing one box, `top.u`. */
+  const enterSchematic = async () => {
+    localStorage.setItem("detach:schematic-1:scope", "top");
+    api.scopeGraph.mockImplementation(async (root: string) => ({
+      root,
+      nodes: [{ id: 2, path: "top.u", label: "u", kind: "Instance", ports: [], expandable: true }],
+      edges: [],
+    }));
+    await bootPage("index.html?pane=schematic&win=schematic-1");
+    await vi.waitFor(() => expect($("schematic").querySelector("svg")).not.toBeNull());
+  };
+  const loadTrace = async (reply: () => Promise<void>) => {
+    api.loadTrace.mockImplementationOnce(reply);
+    dialog.open.mockResolvedValue("other.fst");
+    const calls = api.loadTrace.mock.calls.length;
+    $("load-trace").click();
+    await vi.waitFor(() => expect(api.loadTrace.mock.calls.length).toBe(calls + 1));
+    await flush();
+  };
+  const badTrace = () => loadTrace(() => Promise.reject("not a waveform"));
+  const rightClickBox = async () => {
+    const box = $("schematic").querySelector("[data-node-id='2']")!;
+    box.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    await flush();
+  };
+
+  it("shows a bad trace beside the waveform, until dismissed", async () => {
+    await enterWaveform();
+    expect(notices()).toEqual([]);
+    await badTrace();
+    expect(notices()).toEqual(["trace load failed: not a waveform"]);
+    expect($("notice-list").getAttribute("role")).toBe("alert"); // screen readers say it
+    expect(active("wave-pane")).toBe(true);
+    expect(laneNames()).toEqual(["top.bus.valid"]);
+    $("notice-close").click();
+    expect(notices()).toEqual([]);
+  });
+
+  it("lists a repeated message once, the newest first", async () => {
+    await enterWaveform();
+    await badTrace();
+    dialog.open.mockRejectedValueOnce("no portal");
+    $("load-trace").click();
+    await vi.waitFor(() => expect(notices()).toHaveLength(2));
+    expect(notices()[0]).toBe("file dialog failed: no portal");
+    await badTrace();
+    expect(notices()).toEqual([
+      "trace load failed: not a waveform",
+      "file dialog failed: no portal",
+    ]);
+  });
+
+  it("drops the message once a trace loads, but not what that load has to say", async () => {
+    await enterWaveform();
+    await badTrace();
+    failWrites();
+    await loadTrace(async () => {});
+    await vi.waitFor(() => expect($("status-log").textContent).toContain("loaded trace other"));
+    expect(notices()).toEqual(["could not save this window's state: Error: quota exceeded"]);
+  });
+
+  it("shows an error in a schematic pop-out", async () => {
+    await enterSchematic();
+    api.probeNode.mockRejectedValue("no design loaded");
+    await rightClickBox();
+    expect(notices()).toEqual(["probe failed: no design loaded"]);
+    expect(active("schematic-pane")).toBe(true);
+  });
+
+  it("says so when a scope cannot be opened", async () => {
+    await enterSchematic();
+    api.scopeGraph.mockRejectedValueOnce("scope not found: top.u");
+    const box = $("schematic").querySelector("[data-node-id='2']")!;
+    box.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await flush();
+    expect(notices()).toEqual(["could not show u: scope not found: top.u"]);
+    expect($("schematic").querySelector("svg")).not.toBeNull();
+  });
+
+  it("shows a warning in a schematic pop-out", async () => {
+    localStorage.setItem("detach:schematic-1:trace", "{");
+    await enterSchematic();
+    expect(notices()).toEqual(["ignoring an unreadable trace snapshot for schematic-1"]);
+  });
+
+  it("still switches to the Status tab in the main window", async () => {
+    useSignals();
+    await load();
+    $("show-waveform").click();
+    await badTrace();
+    expect(active("status-pane")).toBe(true);
+    expect($("status-log").querySelector(".log-error")!.textContent).toContain("not a waveform");
+    expect(notices()).toEqual([]);
+  });
+
+  const inWaveform = async () => laneMenu(0);
+  it.each([
+    [
+      "the main window",
+      async () => {
+        useSignals();
+        await load();
+        await pick("top.bus.valid");
+      },
+      inWaveform,
+    ],
+    ["a waveform pop-out", enterWaveform, inWaveform],
+    ["a schematic pop-out", enterSchematic, rightClickBox],
+  ])("closes a menu on Escape and on a click elsewhere in %s", async (_, enter, openMenu) => {
+    await enter();
+    await openMenu();
+    menuOpen();
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect($("ctxmenu").style.display).toBe("none");
+    await openMenu();
+    menuOpen();
+    $("panes").click();
+    expect($("ctxmenu").style.display).toBe("none");
+    // A tree arrow and a trace's expand button stop the click from reaching the document.
+    const button = document.createElement("button");
+    button.onclick = (e) => e.stopPropagation();
+    $("panes").append(button);
+    await openMenu();
+    menuOpen();
+    button.click();
+    expect($("ctxmenu").style.display).toBe("none");
   });
 });
 

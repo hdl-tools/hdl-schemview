@@ -80,7 +80,13 @@ full-window.
   (`refetchLanes`). A snapshot from before that change still brings its values, and they
   are used as they are.
 - If storage refuses the snapshot, the log says so and no window opens. In a pop-out that
-  just loaded another trace it is only a warning, and the pane shows the new trace.
+  just loaded another trace it is only a warning: the pane shows the new trace, and only a
+  reload of the window would go back to the old one.
+- A pop-out shows errors and warnings in a strip below its pane (`#notices`), since it has
+  no Status tab. The strip lists the newest first and stays until dismissed; loading
+  another trace also clears it.
+- The listeners that close context menus on Escape or a click elsewhere are registered in
+  `init()` before it branches to `initDetached`, so every window has them.
 - On pop-out, `hideTab` closes the originating in-app tab; the toolbar button re-reveals
   it.
 - **Gotcha:** the blanket `body.detached .pop-btn { display: none }` rule hides controls
@@ -429,8 +435,10 @@ DOM environment:
 
 `log(level, message)` appends a timestamped, level-tagged row (`log-info`/`log-warn`/
 `log-error`) to `#status-log`, auto-scrolls, and on `error` brings the Status tab forward.
-Design-load progress, parse progress and API errors all route here. **The pane is the only
-destination** — the toolbar carries inputs only, so there is one record rather than two.
+Design-load progress, parse progress and API errors all route here. **In the main window the
+pane is the only destination** — the toolbar carries inputs only, so there is one record
+rather than two. A pop-out cannot show that pane, so `log` switches no tab there and copies
+errors and warnings to the window's own strip; progress messages are not shown in it.
 
 ## Settings
 

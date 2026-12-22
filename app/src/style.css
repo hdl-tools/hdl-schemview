@@ -240,6 +240,19 @@ body.detached-waveform #load-trace { display:inline-block; }
    a detached waveform window, like #load-trace (#170). Both carry .pop-btn only for
    its tab-aux button styling, which `body.detached .pop-btn` otherwise hides. */
 body.detached-waveform #wave-pick-btn { display:inline-block; }
+/* A pop-out's errors and warnings (#342), below the pane so that no control moves or is
+   covered. Empty, it takes no space, but stays rendered for screen readers. */
+#notices { display:none; }
+body.detached #notices { flex:0 0 auto; display:flex; align-items:flex-start; background:var(--panel); }
+#notice-list { flex:1; min-width:0; max-height:30vh; overflow:auto; font-family:ui-monospace, monospace; font-size:12px; }
+/* The level is the bar's colour: as text, --warn is too faint on the light theme. */
+#notices .log-row { padding:4px 8px; border-left:4px solid var(--error); }
+#notices .log-row.log-warn { border-left-color:var(--warn); }
+#notices .log-ts { color:var(--sublabel); }
+#notices .log-msg { min-width:0; color:var(--fg); }
+#notice-close { background:transparent; color:var(--fg); border:0; cursor:pointer; font-size:16px; line-height:1; padding:5px 10px; }
+#notice-close:hover { background:var(--border); }
+#notice-list:empty + #notice-close { display:none; }
 /* Marker readout + zoom controls ride in the waveform tab's .tab-aux (#99). */
 #wave-readout { color:var(--muted); font-family:ui-monospace, monospace; font-size:11px; white-space:nowrap; }
 #wave-unit { background:var(--field); color:var(--fg); border:1px solid var(--border); font-size:11px; padding:1px 2px; cursor:pointer; }
