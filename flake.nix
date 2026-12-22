@@ -10,7 +10,7 @@
     # FIND_PACKAGE_ARGS, so find_package runs first and the sandbox-forbidden git
     # clone is only a fallback. 25.05 capped at fmt 11.0.2 / pybind11 2.13.6. See #280.
     #
-    # nixpkgs 25.11 ships rustc 1.97.1; core/rust-toolchain.toml pins 1.94. The drift
+    # nixpkgs 25.11 ships rustc 1.97.1; rust-toolchain.toml pins 1.94. The drift
     # is now upward (25.05 was behind at 1.86), but the hazard is unchanged: without
     # this input the dev shell silently hands out a toolchain that is not the pinned
     # one, and the flake would claim reproducibility while providing the wrong
@@ -94,7 +94,7 @@
       #
       # Parameterized on a pkgs that already carries rust-overlay, so the same
       # definition serves both `packages.*` and `overlays.default`.
-      toolchainFor = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./core/rust-toolchain.toml;
+      toolchainFor = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
       rustPlatformFor = pkgs:
         let toolchain = toolchainFor pkgs;

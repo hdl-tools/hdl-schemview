@@ -35,7 +35,8 @@ npm run tauri dev   # Tauri window + Vite HMR
 
 | Tool | Pin | Where |
 | --- | --- | --- |
-| Rust | 1.94 | `core/rust-toolchain.toml` — the Nix flake reads this file at eval time, so `nix develop`'s rustc cannot drift from the rustup pin |
+| Rust | 1.94 | `rust-toolchain.toml` at the repo root, so `core/` and the app both use it — the Nix flake reads this file at eval time, so `nix develop`'s rustc cannot drift from the rustup pin |
+| Rust and npm packages | `core/Cargo.lock`, `app/src-tauri/Cargo.lock`, `app/package-lock.json` | CI builds with `--locked` and `npm ci`, which fail if a lockfile is out of date. A dependency added in `core/` can need the app's lockfile updated too: run `cargo build` in both |
 | nixpkgs | committed `flake.lock` | Without it the "pinned Verilator" claim would be false |
 | pyslang / Python / Verilator | see [fixtures.md](fixtures.md) | |
 
@@ -183,7 +184,7 @@ deliberately re-running `ci.yml`'s Rust gate *through the flake* — that is the
 rots), then `nix build` + `--help` so the binary is proven to run and not merely to link.
 
 It also asserts the two invariants the flake exists for: `nix develop`'s rustc matches
-`core/rust-toolchain.toml`, and `flake.lock` is committed and current — checked with
+`rust-toolchain.toml`, and `flake.lock` is committed and current — checked with
 `git ls-files --error-unmatch` **and** `git diff --exit-code`, because an *untracked* lock
 never shows in a diff, so the tracked test is the one that catches "no lock at all". The
 job uploads `flake.lock` on `always()`, since the step that most often needs that artifact

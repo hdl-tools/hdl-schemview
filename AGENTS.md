@@ -115,7 +115,7 @@ a bare `cargo run` there cannot pick one.
 
 ## Conventions & gotchas
 
-- **Rust toolchain pinned to 1.94** (`core/rust-toolchain.toml`) — match locally.
+- **Rust toolchain pinned to 1.94** (`rust-toolchain.toml`) — match locally.
 - **No heuristics.** Resolve via model indices; the elaborated hierarchy is the single
   source of truth.
 - **DTO sync.** Rust serde DTOs (`gui`, `schematic`) ↔ [`app/src/types.ts`](app/src/types.ts)
