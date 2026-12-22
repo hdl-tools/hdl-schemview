@@ -65,7 +65,11 @@ And, Or, Xor, Xnor, Nand, Nor, Not, Buf, Add, Sub, Mul, Cmp, Shift, Mux, Const, 
   is a flat child of its process/assign node with a sub-expression `def_range`;
   associative chains collapse to one N-input gate, `~` folds onto the base gate, and a
   `?:` becomes a `Mux` whose three inputs are role-tagged on `Edge.mux_port`
-  (`MuxPort { Sel, D0, D1 }`).
+  (`MuxPort { Sel, D0, D1 }`). `if`/`else` and `case` statements become one priority
+  chain of `Mux`es per signal they write. A branch that does not write the signal keeps
+  its earlier value, and has no `Mux` where that changes nothing. An absent `D0` or `D1`
+  means the signal holds, or that the harness could not draw the value (a loop or a
+  function call); any other gate can be short of an input for the second reason.
 
 ### `Node`
 

@@ -19,12 +19,27 @@ import json
 import os
 import re
 import sys
-from typing import Any, Iterator, Optional
+from functools import partial
+from itertools import combinations
+from typing import Any, Callable, Iterator, NamedTuple, Optional
 
 import pyslang
 from pyslang import Bag, SourceLocation, SourceManager, SourceRange
 from pyslang.analysis import AnalysisManager
-from pyslang.ast import Compilation, CompilationOptions
+from pyslang.ast import (
+    ArgumentDirection,
+    CaseStatementCondition,
+    Compilation,
+    CompilationOptions,
+    EvalContext,
+    ExpressionStatement,
+    Statement,
+    SubroutineSymbol,
+    ValuePath,
+    VariableFlags,
+    VariableLifetime,
+    VisitAction,
+)
 from pyslang.parsing import PreprocessorOptions
 from pyslang.syntax import SyntaxKind, SyntaxTree
 
@@ -153,10 +168,39 @@ def _kind_name(sym: Any) -> str:
     return str(sym.kind).replace("SymbolKind.", "")
 
 
+def _is_assignment(expr: Any) -> bool:
+    """An assignment, not an assignment *pattern* (`'{default: 0}`)."""
+    return _kind_name(expr).split(".")[-1] == "Assignment"
+
+
 def _op_name(expr: Any) -> str:
     """Bare operator name of a Binary/Unary expression (`BinaryAnd`, `BitwiseNot`,
     …). slang prints it as ``BinaryOperator.BinaryAnd``; take the last segment."""
     return str(getattr(expr, "op", "")).split(".")[-1]
+
+
+def _store_target(expr: Any) -> Optional[Any]:
+    """What an assignment, `++` or `--` stores to, None for any other expression."""
+    if _is_assignment(expr):
+        return expr.left
+    if "UnaryOp" in _kind_name(expr) and _op_name(expr).endswith(("increment", "decrement")):
+        return expr.operand
+    return None
+
+
+def _reads_target(store: Any) -> bool:
+    """Whether the stored value is made from the old one (`y += b`, `y++`)."""
+    return not _is_assignment(store) or store.isCompound
+
+
+def _may_not_run(node: Any) -> bool:
+    """Whether `node` can leave out some of what is under it, as a loop, a `?:` or the
+    right side of `&&` does."""
+    if isinstance(node, Statement):
+        return not isinstance(node, ExpressionStatement)
+    return "ConditionalOp" in _kind_name(node) or _op_name(node) in (
+        "LogicalAnd", "LogicalOr", "LogicalImplication",
+    )
 
 
 class _NetInitializer:
@@ -233,6 +277,66 @@ def _enum_members(enum_type: Any) -> Optional[list[dict[str, Any]]]:
             return None
         out.append({"name": mem.name, "value": value})
     return out or None
+
+
+Bits = tuple[tuple[int, int], ...]  # (low, high) ranges, both ends included
+WHOLE: Bits = ((0, sys.maxsize),)
+
+
+def _without(bits: Bits, taken: Bits) -> Bits:
+    """`bits` less the ones in `taken`."""
+    for lo, hi in taken:
+        bits = tuple(
+            r
+            for a, b in bits
+            for r in ((a, min(b, lo - 1)), (max(a, hi + 1), b))
+            if r[0] <= r[1]
+        )
+    return bits
+
+
+def _union(a: Bits, b: Bits) -> Bits:
+    out: list[tuple[int, int]] = []
+    for lo, hi in sorted({*a, *b}):
+        if out and lo <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return tuple(out)
+
+
+class _Part(NamedTuple):
+    """The bits of a signal that an expression reads or writes."""
+
+    may: Bits  # all it can touch: a variable index can reach any element
+    must: Bits  # the ones it touches for certain
+    # Of a variable select whose index the block leaves alone: equal ones pick equal bits.
+    select: Optional[tuple] = None
+
+    def join(self, other: "_Part") -> "_Part":
+        if self == other:
+            return self
+        return _Part(_union(self.may, other.may), _union(self.must, other.must))
+
+
+class _Write(NamedTuple):
+    """What a block has stored to a part of a signal: an assignment not emitted yet as
+    ``("assign", expr, env)``, an endpoint, or None for a value the lowering cannot give."""
+
+    part: _Part
+    value: Optional[tuple]
+
+
+Writes = tuple[_Write, ...]
+
+
+class _Store(NamedTuple):
+    """One place in the source that stores to a signal."""
+
+    at: Any  # the expression that does it: a call, for what a function or task stores
+    target: Any
+    blocking: bool
+    sure: bool  # it always runs, and the new value owes nothing to the old one
 
 
 class Elaborator:
@@ -319,6 +423,17 @@ class Elaborator:
         # (logic node id, symbol, role) for process-level logic-edge extraction —
         # inferred registers (`ff`) and combinational blocks (`comb`).
         self.logic_blocks: list[tuple[int, Any, str]] = []
+        # Statement-lowering state of the block being decomposed (#329): what the
+        # expression being emitted reads instead of a net, and how the block
+        # writes each signal. See `_emit_in` and `_scan_last_writes`.
+        self._env: dict[Optional[tuple], Optional[tuple]] = {}
+        self._last_write: dict[str, Optional[tuple[int, int]]] = {}
+        # By `_assign_key`: the endpoint of each assignment this pass has emitted, and
+        # the ones whose value it found replaced. The flat pass leaves both alone.
+        self._emitted: dict[Optional[tuple], Optional[tuple]] = {}
+        self._replaced: set[Optional[tuple]] = set()
+        # What each function and task stores to, as (target, blocking).
+        self._call_stores: dict[Any, list[tuple[Any, bool]]] = {}
         # `initial` blocks collected for the $readmemh INIT-marker pass (#112).
         # `initial` stays non-logic (ADR 0004); we only scan it to attribute a
         # `$readmem*` initializer to the memory array it targets.
@@ -1059,7 +1174,7 @@ class Elaborator:
         assigns: list[Any] = []
 
         def cb(n: Any) -> None:
-            if "Assignment" in _kind_name(n):
+            if _is_assignment(n):
                 assigns.append(n)
 
         try:
@@ -1107,7 +1222,7 @@ class Elaborator:
         stated: list[Any] = []
 
         def cb(n: Any) -> None:
-            if "Assignment" in _kind_name(n):
+            if _is_assignment(n):
                 left = getattr(n, "left", None)
                 if left is not None:
                     assigned.update(self._lvalue_bases(left))
@@ -1314,12 +1429,20 @@ class Elaborator:
         # Implicit width/sign conversions slang inserts are transparent to the view.
         if "Conversion" in k or "Cast" in k:
             return self._emit_expr(getattr(expr, "operand", None), logic_id, seen)
+        if "LValueReference" in k:  # the target of `y += b`, read back
+            return self._env.get(None)
         sig = self._leaf_signal(expr)
         if sig is not None:
+            read = (sig, self._select_text(expr))
+            if read in self._env:
+                return self._env[read]
             # A named leaf referencing a parameter (#199): keep its node/path for
             # cross-probe but carry the parameter's resolved value too.
             pv = self._param_value(expr)
             if pv is not None:
+                # An enum member has no node of its own to wire to (#329).
+                if "EnumValue" in _kind_name(expr.symbol):
+                    return ("const", pv, expr)
                 return ("param", sig, pv)
             return ("sig", sig)
         if "ConditionalOp" in k:
@@ -1430,11 +1553,13 @@ class Elaborator:
         return s if s and s != "None" else None
 
     def _param_value(self, expr: Any) -> Optional[str]:
-        """The resolved value of a parameter reference (#199), else None. A parameter
-        `NamedValue` carries no `.constant`, but its symbol holds the elaborated
-        `.value` (e.g. `8'd170`)."""
+        """The resolved value of a parameter (#199) or enum member (#329) reference,
+        else None. Such a `NamedValue` carries no `.constant`, but its symbol holds
+        the elaborated `.value` (e.g. `8'd170`)."""
         sym = getattr(expr, "symbol", None)
-        if sym is None or "Parameter" not in _kind_name(sym):
+        if sym is None or not any(
+            k in _kind_name(sym) for k in ("Parameter", "EnumValue")
+        ):
             return None
         val = getattr(sym, "value", None)
         s = str(val) if val is not None else ""
@@ -1517,8 +1642,8 @@ class Elaborator:
     def _block_assignments(self, sym: Any) -> list[tuple[Any, Any, Any]]:
         """Every ``(node, lhs, rhs)`` this block drives, for gate decomposition.
         `node` is the pyslang Assignment expression (``None`` for a net-declaration
-        initializer, #110), used to exclude assignments a `case` pre-pass already
-        lowered (see `_lower_cases`); `lhs` is an l-value expression, or ``("path",
+        initializer, #110), used to exclude assignments the statement pre-pass already
+        lowered (see `_lower_stmts`); `lhs` is an l-value expression, or ``("path",
         str)`` for the net-init target (which is not in the expression tree)."""
         tp = getattr(sym, "target_path", None)
         if tp is not None:
@@ -1527,7 +1652,7 @@ class Elaborator:
         out: list[tuple[Any, Any, Any]] = []
 
         def cb(n: Any) -> None:
-            if "Assignment" in _kind_name(n):
+            if _is_assignment(n):
                 out.append((n, getattr(n, "left", None), getattr(n, "right", None)))
 
         try:
@@ -1543,15 +1668,25 @@ class Elaborator:
 
         A `case`/`casez`/`casex` (#207) or `if`/`else` (#215) statement is first
         lowered structurally into a mux chain (`_lower_stmts`); the branch
-        assignments it consumes are then skipped by the flat pass below so they are
+        assignments it deals with are then skipped by the flat pass below so they are
         not double-wired."""
-        consumed: set = set()
+        self._emitted, self._replaced = {}, set()
         body = getattr(sym, "body", None)
         if body is not None:
-            self._lower_stmts(body, logic_id, seen, consumed)
+            self._eval = EvalContext(sym)
+            first, children = len(self.nodes), len(self.nodes[logic_id]["children"])
+            wires: set = set()
+            self._last_write = self._scan_last_writes(body)
+            try:
+                self._lower_stmts(body, logic_id, wires)
+                seen |= wires
+            except RecursionError:
+                # Nested too deeply: leave the whole block to the flat pass.
+                del self.nodes[first:], self.nodes[logic_id]["children"][children:]
+                self._emitted, self._replaced = {}, set()
         for node, lhs, rhs in self._block_assignments(sym):
             key = self._assign_key(node)
-            if key is not None and key in consumed:
+            if key is not None and (key in self._emitted or key in self._replaced):
                 continue
             out = self._emit_expr(rhs, logic_id, seen)
             if out is None or out[0] != "node":
@@ -1590,12 +1725,9 @@ class Elaborator:
     # right-leaning Mux chain (ADR 0005 §1; reuses the existing `Mux` kind +
     # `mux_port` sel/d0/d1 roles, so no schema change).
     #
-    # An l-value's pending value is one of:
-    #   ("assign", node, rhs)  — a source assignment not yet emitted, so it can be
-    #                            marked `consumed` only if the lowering actually
-    #                            uses it (see `_resolve_pending`);
-    #   an endpoint tuple      — ("node", nid) / ("sig", path) / ("const", ...),
-    #                            already emitted by a nested lowering.
+    # A signal's value is the writes that make it up, oldest first (`_Write`): one for a
+    # whole signal, several when the block stores to it part by part. A signal with no
+    # entry has not been written yet, so it holds its value.
     # The wire-out to the real signal happens once, at the end of `_lower_stmts`,
     # from each l-value's *final* value — so a `case` nested inside an `if` feeds
     # the outer Mux instead of driving the signal a second time.
@@ -1626,75 +1758,369 @@ class Elaborator:
 
     def _assign_key(self, assign: Any) -> Optional[tuple]:
         """A stable identity for an assignment expression — its source-range byte
-        offsets — so a `case` pre-pass can tell the flat pass which branch
-        assignments it already lowered. Keyed on source (not ``id()``): pyslang
-        re-wraps a node on each traversal, so wrapper ``id()`` is unstable across the
-        two passes (its reuse is even hash-seed dependent). ``consumed`` is per-block,
-        so identical offsets across replicated scopes (e.g. `g_lane[0/1]`) never
-        cross-contaminate."""
+        offsets (plus the buffer: a macro expansion has its own) — so the statement
+        pre-pass can tell the flat pass which assignments it already lowered. Keyed
+        on source (not ``id()``): pyslang re-wraps a node on each traversal, so
+        wrapper ``id()`` is unstable across the two passes (its reuse is even hash-seed
+        dependent). The keys are only used within one block, so identical offsets across
+        replicated scopes (e.g. `g_lane[0/1]`) never cross-contaminate."""
         if assign is None:
             return None
         try:
             sr = assign.sourceRange
-            return (sr.start.offset, sr.end.offset)
+            return (sr.start.buffer.id, sr.start.offset, sr.end.offset)
         except Exception:
             return None
 
-    def _mark_consumed(self, assign: Any, consumed: set) -> None:
-        """Record that a `case` branch/default assignment was lowered, so the flat
-        pass skips it (see `_assign_key`)."""
-        key = self._assign_key(assign)
-        if key is not None:
-            consumed.add(key)
+    def _source_pos(self, sl: Any) -> tuple[int, int]:
+        """A location as (buffer, offset), taking a macro's text to be at its use."""
+        sl = self.sm.getFullyExpandedLoc(sl)
+        return (sl.buffer.id, sl.offset)
 
-    def _resolve_pending(
-        self, pending: Optional[tuple], logic_id: int, seen: set, consumed: set
+    @staticmethod
+    def _select_text(expr: Any) -> str:
+        """The source of a select without its spacing."""
+        return "".join(str(getattr(expr, "syntax", None)).split())
+
+    def _part(self, expr: Any) -> _Part:
+        """The part of its signal that a name or a select of one stands for."""
+        k = _kind_name(expr)
+        if "NamedValue" in k or "HierarchicalValue" in k:
+            return _Part(WHOLE, WHOLE)
+        if self._leaf_signal(expr) is None:
+            return _Part(WHOLE, ())
+        path = ValuePath(expr, self._eval)
+        if path.lspBounds is None:
+            return _Part(WHOLE, ())
+        bits = (tuple(path.lspBounds),)
+        if path.isFullyStatic:
+            return _Part(bits, bits)
+        # `y[i]` twice is the same bit if the block does not change `i`.
+        index = self._index_refs(expr)
+        if index & self._last_write.keys():
+            return _Part(bits, ())
+        # The paths tell an inner variable from an outer one of the same name.
+        return _Part(bits, (), (self._select_text(expr), *sorted(index)))
+
+    def _index_refs(self, expr: Any) -> set[str]:
+        """The signals that decide which part a select picks."""
+        out: set[str] = set()
+        while (inner := getattr(expr, "value", None)) is not None:
+            for index in ("selector", "left", "right"):
+                if (e := getattr(expr, index, None)) is not None:
+                    out |= self._value_refs(e)
+            expr = inner
+        return out
+
+    def _lvalue_parts(self, lhs: Any) -> dict[str, _Part]:
+        """Each signal an assignment LHS stores to, with the part it stores."""
+        k = _kind_name(lhs)
+        if "Concatenation" in k and "Streaming" not in k:
+            out: dict[str, _Part] = {}
+            for op in getattr(lhs, "operands", None) or []:
+                for lp, part in self._lvalue_parts(op).items():
+                    out[lp] = out[lp].join(part) if lp in out else part
+            return out
+        return {lp: self._part(lhs) for lp in sorted(self._lvalue_bases(lhs))}
+
+    def _written(self, node: Any, sure: bool = True) -> list[_Store]:
+        """Every store under `node`. `sure` says that `node` itself always runs."""
+        out: list[_Store] = []
+
+        def cb(n: Any) -> Any:
+            if sure and _may_not_run(n):
+                out.extend(self._written(n, False))
+                return VisitAction.Skip
+            if (target := _store_target(n)) is not None:
+                blocking = not getattr(n, "isNonBlocking", False)
+                out.append(_Store(n, target, blocking, sure and not _reads_target(n)))
+            elif "Call" in _kind_name(n) and isinstance(n.subroutine, SubroutineSymbol):
+                out.extend(_Store(n, *store, False) for store in self._stored_by_call(n))
+            return VisitAction.Advance
+
+        if node is not None:
+            node.visit(cb)
+        return out
+
+    def _stored_by_call(self, call: Any) -> list[tuple[Any, bool]]:
+        """What a call stores to other than its output arguments, which slang presents
+        as assignments: its `ref` arguments and the signals its body names, or the body
+        of another function or task it calls."""
+        sub = call.subroutine
+        if sub not in self._call_stores:
+            subs, out = [sub], []
+
+            def cb(n: Any) -> None:
+                if (target := _store_target(n)) is not None:
+                    out.append((target, not getattr(n, "isNonBlocking", False)))
+                elif "Call" in _kind_name(n) and isinstance(n.subroutine, SubroutineSymbol):
+                    if n.subroutine not in subs:
+                        subs.append(n.subroutine)
+
+            for s in subs:  # grows as calls turn up
+                s.body.visit(cb)
+            # Once each, and without the variables of the call itself: every statement
+            # that makes the call goes through them.
+            once = {
+                (*sorted(self._lvalue_bases(t)), self._select_text(t), blocking): (t, blocking)
+                for t, blocking in out
+                if getattr(getattr(t, "symbol", None), "lifetime", None)
+                != VariableLifetime.Automatic
+            }
+            self._call_stores[sub] = list(once.values())
+        refs = [
+            (arg, True)
+            for arg, formal in zip(call.arguments, sub.arguments)
+            if formal.direction == ArgumentDirection.Ref
+            and not formal.flags & VariableFlags.Const
+        ]
+        return refs + self._call_stores[sub]
+
+    def _scan_last_writes(self, body: Any) -> dict[str, tuple[int, int]]:
+        """Where the last blocking write to each signal ends."""
+        out: dict[str, tuple[int, int]] = {}
+        for store in self._written(body):
+            pos = self._source_pos(store.at.sourceRange.end)
+            for lp in self._lvalue_bases(store.target):
+                # A `default:` is visited last, wherever it stands, so compare positions.
+                # Those in two files (an `include`) cannot be: there the later visit wins.
+                old = out.get(lp)
+                if store.blocking and (old is None or old[0] != pos[0] or old < pos):
+                    out[lp] = pos
+        return out
+
+    def _leaf_reads(self, expr: Any) -> list[Any]:
+        """The names and selects `_emit_expr` would wire up as single signals."""
+        out: list[Any] = []
+
+        def cb(n: Any) -> Any:
+            if self._leaf_signal(n) is None:
+                return VisitAction.Advance
+            out.append(n)
+            return VisitAction.Skip
+
+        expr.visit(cb)
+        return out
+
+    def _capture_reads(
+        self, exprs: list, logic_id: int, seen: set, values: dict, branches: bool = False
+    ) -> dict:
+        """The reads in `exprs` that must not come off the net. A net carries the
+        block's last value, so a blocking read followed by another write to the same
+        signal (`y = y ^ b`) takes the value as of this statement instead.
+        Non-blocking writes land later, so reads of them do use the net. `branches`:
+        `exprs` choose between statements, any of which may be the one that writes."""
+        env: dict[Optional[tuple], Optional[tuple]] = {}
+        for expr in exprs:
+            for leaf in self._leaf_reads(expr):
+                sig = self._leaf_signal(leaf)
+                key = (sig, self._select_text(leaf))
+                last = self._last_write.get(sig)
+                if sig not in values or last is None or key in env:
+                    continue
+                pos = self._source_pos(leaf.sourceRange.start)
+                # Across files, take the captured value: it is always right, only drawn
+                # less directly than the net.
+                if branches or pos[0] != last[0] or pos[1] <= last[1]:
+                    ep = self._current(leaf, logic_id, seen, values)
+                    if ep != ("sig", sig):
+                        env[key] = ep
+        return env
+
+    def _current(
+        self, leaf: Any, logic_id: int, seen: set, values: dict
     ) -> Optional[tuple]:
-        """Turn an l-value's pending value into a wireable endpoint. An
-        ``("assign", node, rhs)`` is emitted now and its source assignment marked
-        `consumed` — only here, so an assignment the lowering never actually uses
-        still reaches the flat pass. An already-emitted endpoint passes through."""
-        if pending is None:
-            return None
-        if pending[0] == "assign":
-            _, node, rhs = pending
-            self._mark_consumed(node, consumed)
-            return self._emit_expr(rhs, logic_id, seen) if rhs is not None else None
-        return pending
+        """What `leaf` reads at this point of the block: the writes that reach its bits,
+        and the net for bits the block has not written, which another block may drive."""
+        sig = self._leaf_signal(leaf)
+        read = self._part(leaf)
+        left = read.may
+        found: list[Optional[tuple]] = []
+        for w in reversed(values.get(sig, ())):
+            if _without(left, w.part.may) == left:
+                continue
+            found.append(self._resolve(w.value, logic_id, seen))
+            same = read.select is not None and read.select == w.part.select
+            left = () if same else _without(left, w.part.must)
+            if not left:
+                break
+        if left:
+            found.append(("sig", sig))
+        return self._gather(found[::-1], leaf, logic_id, seen)
 
-    def _lower_stmts(
-        self, body: Any, logic_id: int, seen: set, consumed: set
-    ) -> None:
+    def _gather(
+        self, parts: list[Optional[tuple]], at: Any, logic_id: int, seen: set
+    ) -> Optional[tuple]:
+        """One endpoint for a value made of `parts`, the way a source concatenation is
+        drawn. Which bits each one covers is dropped, like the select on any other gate
+        input. A part that cannot be drawn leaves its input out."""
+        if len(parts) < 2 or not any(parts):
+            return parts[0] if parts else None
+        nid = self._add_gate("Concat", at, logic_id)
+        for ep in parts:
+            self._wire_input(nid, ep, seen)
+        return ("node", nid)
+
+    def _emit_in(
+        self, env: dict, expr: Any, logic_id: int, seen: set
+    ) -> Optional[tuple]:
+        """`_emit_expr` with the reads in `env` taking the values given there."""
+        self._env = env
+        try:
+            return self._emit_expr(expr, logic_id, seen)
+        finally:
+            self._env = {}
+
+    def _resolve(
+        self, value: Optional[tuple], logic_id: int, seen: set
+    ) -> Optional[tuple]:
+        """Turn a written value into a wireable endpoint. An ``("assign", ...)`` is
+        emitted now — only here, so an assignment the lowering never actually uses still
+        reaches the flat pass — and once, however many readers it has. An
+        already-emitted endpoint passes through."""
+        if value is None or value[0] != "assign":
+            return value
+        _, node, env = value
+        key = self._assign_key(node)
+        if key not in self._emitted:
+            if _is_assignment(node):
+                ep = self._emit_in(env, node.right, logic_id, seen)
+            else:  # `y++` is `y + 1`
+                up = _op_name(node).endswith("increment")
+                nid = self._add_gate(
+                    "Add" if up else "Sub", node, logic_id, "Add" if up else "Subtract"
+                )
+                self._wire_input(nid, env[None], seen)
+                self._wire_input(nid, ("const", "1", node), seen)
+                ep = ("node", nid)
+            self._emitted[key] = ep
+        return self._emitted[key]
+
+    def _resolve_writes(
+        self, writes: Writes, logic_id: int, seen: set
+    ) -> Optional[tuple]:
+        """The endpoint of a signal's whole value; None if it is not written yet."""
+        eps = [self._resolve(w.value, logic_id, seen) for w in writes]
+        at = next(
+            (w.value[1] for w in reversed(writes) if w.value and w.value[0] == "assign"), None
+        )
+        return self._gather(eps, at, logic_id, seen)
+
+    def _needs_lowering(self, writes: Writes) -> bool:
+        """Whether the flat pass would lose or misread this final value: it reads
+        every signal off its net, and skips the assignments dealt with here."""
+        for w in writes:
+            if w.value is None:
+                continue
+            if w.value[0] == "node":
+                return True
+            if w.value[0] == "assign":
+                key = self._assign_key(w.value[1])
+                if w.value[2] or key in self._emitted or key in self._replaced:
+                    return True
+        return False
+
+    def _lower_stmts(self, body: Any, logic_id: int, seen: set) -> None:
         """Lower `body`'s `case` (#207) and `if`/`else` (#215) statements into Mux
         trees, then wire each l-value's final lowered root out to its signal."""
-        # lhs path -> pending value of the most-recent write, used as the next
-        # structure's fall-through default (e.g. picorv32's `alu_out = 'bx;`).
-        values: dict[str, tuple] = {}
-        self._lower_seq(body, logic_id, seen, values, consumed)
+        # A signal that only loops, calls and the like write is left to the flat pass.
+        self._lowered = {lp for lp, plain in self._branch_writes([body]) if plain}
+        # The expressions they write with, and the plain assignments, which one of them
+        # can keep out of every Mux.
+        self._unlowered: list[Any] = []
+        # lhs path -> its writes so far, used as the next structure's fall-through
+        # default (e.g. picorv32's `alu_out = 'bx;`).
+        values: dict[str, Writes] = {}
+        self._lower_seq(body, logic_id, seen, values)
         # Wire out once, from the final value — sorted for deterministic output.
         for lp in sorted(values):
-            v = values[lp]
-            if v is not None and v[0] == "node":
-                self._wire_out(v[1], ("path", lp), seen)
+            if self._needs_lowering(values[lp]):
+                v = self._resolve_writes(values[lp], logic_id, seen)
+                if v is not None and v[0] == "node":
+                    self._wire_out(v[1], ("path", lp), seen)
+        # Those have no say in a signal whose final value is known, other than as it.
+        known = {lp for lp, ws in values.items() if all(w.value is not None for w in ws)}
+        final = {
+            self._assign_key(w.value[1])
+            for ws in values.values()
+            for w in ws
+            if w.value and w.value[0] == "assign"
+        }
+        for expr in self._unlowered:
+            if _is_assignment(expr) and self._lvalue_bases(expr.left) <= known:
+                if (key := self._assign_key(expr)) not in final:
+                    self._replaced.add(key)
 
-    def _lower_seq(
-        self, body: Any, logic_id: int, seen: set, values: dict, consumed: set
-    ) -> None:
+    def _lower_seq(self, body: Any, logic_id: int, seen: set, values: dict) -> None:
         """Fold one statement sequence into `values` in source order: a plain
-        assignment becomes that l-value's pending value, a `case`/`if` rewrites its
-        l-values into Mux chains over whatever they held coming in."""
+        assignment becomes that l-value's value, a `case`/`if` rewrites its l-values
+        into Mux chains over whatever they held coming in."""
         for s in self._flatten_stmts(body):
             k = self._stmt_kind(s)
-            if k == "ExpressionStatement":
-                assign = getattr(s, "expr", None)
-                if assign is not None and "Assignment" in _kind_name(assign):
-                    rhs = getattr(assign, "right", None)
-                    for lp in self._lvalue_bases(getattr(assign, "left", None)):
-                        values[lp] = ("assign", assign, rhs)
+            for store in self._unlowered_writes(s):
+                self._unlowered.append(store.at)
+                for lp, part in self._lvalue_parts(store.target).items():
+                    if not store.sure:
+                        part = _Part(part.may, ())
+                    self._store(values, lp, _Write(part, None))
+            assign = self._plain_assign(s)
+            if assign is not None:
+                self._unlowered.append(assign)
+                target = _store_target(assign)
+                rhs = [assign.right] if _is_assignment(assign) else []
+                env = self._capture_reads(rhs, logic_id, seen, values)
+                if _reads_target(assign):
+                    env[None] = self._current(target, logic_id, seen, values)
+                for lp, part in self._lvalue_parts(target).items():
+                    self._store(values, lp, _Write(part, ("assign", assign, env)))
             elif k == "Case":
-                self._emit_case_stmt(s, logic_id, seen, values, consumed)
+                self._emit_case_stmt(s, logic_id, seen, values)
             elif k == "Conditional":
-                self._emit_cond_stmt(s, logic_id, seen, values, consumed)
+                self._emit_cond_stmt(s, logic_id, seen, values)
+
+    def _store(self, values: dict, lp: str, new: _Write) -> None:
+        """Add a write to `lp`'s value, in place of the ones it covers. Those are kept
+        from the flat pass too, which would wire them out as further drivers."""
+        if new.value is None and not new.part.must and new in values.get(lp, ()):
+            return
+        low, high = new.part.may[0][0], new.part.may[-1][1]
+        kept = []
+        for w in values.get(lp, ()):
+            # Cheap test first: a table of part writes compares each with all others.
+            if w.part.may[0][0] > high or w.part.may[-1][1] < low:
+                kept.append(w)
+                continue
+            same = new.part.select is not None and new.part.select == w.part.select
+            if same or not _without(w.part.may, new.part.must):
+                if w.value is not None and w.value[0] == "assign":
+                    self._replaced.add(self._assign_key(w.value[1]))
+            else:
+                kept.append(w)
+        values[lp] = (*kept, new)
+
+    def _plain_assign(self, stmt: Any) -> Optional[Any]:
+        """The assignment, `++` or `--` a statement consists of, else None — also for
+        `{a, b} += c`, whose old value is not a single signal's."""
+        if self._stmt_kind(stmt) != "ExpressionStatement":
+            return None
+        target = _store_target(stmt.expr)
+        if target is None or _reads_target(stmt.expr) and self._leaf_signal(target) is None:
+            return None
+        return stmt.expr
+
+    def _unlowered_writes(self, stmt: Any) -> list[_Store]:
+        """What a statement stores in ways this pass does not follow: in a loop, or on
+        the side of an expression (`ok = parse(a, val)` with an output `val`)."""
+        k = self._stmt_kind(stmt)
+        if k == "Case":
+            exprs = [stmt.expr, *(e for i in stmt.items for e in i.expressions)]
+        elif k == "Conditional":  # an `else if` counts too: its condition may run
+            exprs = [c for c, _ in self._cond_chain(stmt)[0]]
+        elif (assign := self._plain_assign(stmt)) is not None:
+            exprs = [assign.right] if _is_assignment(assign) else []
+        else:
+            exprs = [stmt]
+        return [w for i, e in enumerate(exprs) for w in self._written(e, sure=i == 0)]
 
     # -- if/else -> mux tree (#215) -------------------------------------------
 
@@ -1712,198 +2138,227 @@ class Elaborator:
             cexpr = getattr(conds[0], "expr", None) if conds else None
             branches.append((cexpr, getattr(s, "ifTrue", None)))
             s = getattr(s, "ifFalse", None)
+            # Generated code writes `else begin if … end`, which must not nest here.
+            if len(inner := self._flatten_stmts(s)) == 1:
+                s = inner[0]
         return branches, s
 
-    def _assigned_lvalues(self, bodies: list[Any]) -> list[str]:
-        """Every l-value path assigned anywhere under `bodies`, in first-seen order.
-        Descends through nested `if`/`case` so one pass over the construct knows all
-        the signals it writes — each is then given its own Mux chain."""
-        order: list[str] = []
-        found: set[str] = set()
-
-        def rec(stmt: Any) -> None:
-            for s in self._flatten_stmts(stmt):
+    def _branch_writes(self, bodies: list[Any]) -> Iterator[tuple[str, bool]]:
+        """Every signal written anywhere under `bodies`, in source order, and whether
+        the lowering follows that write. Descends through nested `if`/`case` so one
+        pass over the construct knows all the signals it writes."""
+        for body in bodies:
+            for s in self._flatten_stmts(body):
+                for store in self._unlowered_writes(s):
+                    for lp in sorted(self._lvalue_bases(store.target)):
+                        yield lp, False
                 k = self._stmt_kind(s)
-                if k == "ExpressionStatement":
-                    assign = getattr(s, "expr", None)
-                    if assign is not None and "Assignment" in _kind_name(assign):
-                        for lp in sorted(
-                            self._lvalue_bases(getattr(assign, "left", None))
-                        ):
-                            if lp not in found:
-                                found.add(lp)
-                                order.append(lp)
-                elif k == "Case":
-                    for grp in getattr(s, "items", None) or []:
-                        rec(getattr(grp, "stmt", None))
-                    rec(getattr(s, "defaultCase", None))
+                if k == "Case":
+                    yield from self._branch_writes([*(i.stmt for i in s.items), s.defaultCase])
                 elif k == "Conditional":
-                    rec(getattr(s, "ifTrue", None))
-                    rec(getattr(s, "ifFalse", None))
+                    branches, else_body = self._cond_chain(s)
+                    yield from self._branch_writes([*(b for _, b in branches), else_body])
+                elif (assign := self._plain_assign(s)) is not None:
+                    for lp in sorted(self._lvalue_bases(_store_target(assign))):
+                        yield lp, True
 
-        for b in bodies:
-            rec(b)
-        return order
+    def _assigned_lvalues(self, bodies: list[Any]) -> list[str]:
+        """The signals under `bodies` that each get their own Mux chain, in first-seen
+        order."""
+        found = dict.fromkeys(lp for lp, _ in self._branch_writes(bodies))
+        return [lp for lp in found if lp in self._lowered]
 
     def _lower_branch(
+        self, body: Any, logic_id: int, seen: set, values: dict
+    ) -> dict[str, Writes]:
+        """What one branch body makes of the signals it writes. It starts from the
+        incoming `values`, so a nested `if` with no `else` inherits the enclosing
+        default. A signal it does *not* write is not in the result: its value is the
+        incoming one (rather than the `else`'s). Recurses through nested `if`/`case` via
+        `_lower_seq`, which is how a `case` inside an `if` — never reachable under #207's
+        top-level-only pre-pass — gets lowered at all."""
+        local = dict(values)
+        if body is not None:
+            self._lower_seq(body, logic_id, seen, local)
+        return {lp: ws for lp, ws in local.items() if ws is not values.get(lp)}
+
+    def _collapse(
+        self, writes: Writes, logic_id: int, seen: set
+    ) -> tuple[Optional[_Part], Optional[tuple]]:
+        """A signal's writes as one: the part they cover together, and one endpoint. An
+        unknown write leaves no endpoint, unless a Mux would lose its reader."""
+        part = writes[0].part if writes else None
+        for w in writes[1:]:
+            part = part.join(w.part)
+        if any(w.value is None for w in writes) and not any(
+            w.value is not None and w.value[0] == "node" for w in writes
+        ):
+            return part, None
+        return part, self._resolve_writes(writes, logic_id, seen)
+
+    def _emit_branches(
         self,
-        body: Any,
-        seeds: dict,
+        branches: list[tuple[Callable[[], Optional[tuple]], Any, Any]],
+        else_body: Any,
+        order: list[str],
         logic_id: int,
         seen: set,
-        consumed: set,
-    ) -> dict:
-        """The endpoint each l-value holds after one branch body runs. Seeded with
-        `seeds` so a branch that does *not* write an l-value falls through to the
-        value it had coming in (rather than to the `else`'s), and so a nested `if`
-        with no `else` inherits the enclosing default. Recurses through nested
-        `if`/`case` via `_lower_seq`, which is how a `case` inside an `if` — never
-        reachable under #207's top-level-only pre-pass — gets lowered at all."""
-        local = dict(seeds)
-        if body is not None:
-            self._lower_seq(body, logic_id, seen, local, consumed)
-        return {
-            lp: self._resolve_pending(local.get(lp), logic_id, seen, consumed)
-            for lp in local
-        }
+        values: dict,
+        exclusive: bool = False,
+    ) -> None:
+        """Fold ``(select, source expr, body)`` branches (priority order) into a
+        right-leaning Mux chain per l-value in `order`: the branch's value is D1, the
+        rest of the chain (next branch, then `else_body`'s value) D0. An absent
+        `else_body` leaves every l-value at its incoming value, so a combinational
+        `if` or `case` does not read as a latch in the view. `exclusive`: no two of the
+        selects are ever true together."""
+        # Gathered once and shared by every branch that does not overwrite it.
+        for lp in order:
+            if len(values.get(lp, ())) > 1:
+                values[lp] = (_Write(*self._collapse(values[lp], logic_id, seen)),)
+        else_vals = self._lower_branch(else_body, logic_id, seen, values)
+        branch_vals = [self._lower_branch(b, logic_id, seen, values) for _, _, b in branches]
+        sels: dict[int, Optional[tuple]] = {}
+        for lp in order:
+            prior = values.get(lp)
+            rest = last = else_vals.get(lp, prior)
+            for i in reversed(range(len(branches))):
+                val = branch_vals[i].get(lp, prior)
+                # No Mux where both ways leave the signal alone. In an exclusive chain
+                # the way past this branch ends in the `else`, whatever is in between.
+                # Without this a register decoder grows with the square of its size.
+                if val is prior and (rest is prior or exclusive and last is prior):
+                    continue
+                select, at, _ = branches[i]
+                if i not in sels:
+                    sels[i] = select()
+                nid = self._add_gate("Mux", at, logic_id, "Conditional")
+                part, ep = self._collapse(val or (), logic_id, seen)
+                rest_part, rest_ep = self._collapse(rest or (), logic_id, seen)
+                self._wire_input(nid, sels[i], seen, "sel")
+                self._wire_input(nid, ep, seen, "d1")
+                self._wire_input(nid, rest_ep, seen, "d0")
+                part = part.join(rest_part) if part and rest_part else part or rest_part
+                rest = (_Write(part, ("node", nid)),)
+            values[lp] = rest
 
     def _emit_cond_stmt(
-        self, stmt: Any, logic_id: int, seen: set, values: dict, consumed: set
+        self, stmt: Any, logic_id: int, seen: set, values: dict
     ) -> None:
-        """Lower one `if`/`else if`/`else` into a right-leaning Mux chain per
-        assigned l-value: the branch condition is the select, the branch's value D1,
-        and the rest of the chain (next branch, then the `else` or the fall-through
-        prior write) D0 — the statement form of `_emit_mux`."""
+        """Lower one `if`/`else if`/`else`, the statement form of `_emit_mux`: each
+        condition is the select of its branch's Muxes."""
         branches, else_body = self._cond_chain(stmt)
-        order = self._assigned_lvalues(
-            [b for _, b in branches] + ([else_body] if else_body is not None else [])
-        )
+        order = self._assigned_lvalues([b for _, b in branches] + [else_body])
         if not order:
             return
-        # Each l-value's incoming value, resolved once and shared by every branch
-        # that does not overwrite it (so the default's gates are emitted once).
-        seeds = {
-            lp: self._resolve_pending(values.pop(lp, None), logic_id, seen, consumed)
-            for lp in order
-        }
-        # An absent `else` leaves every l-value at its incoming value — the same
-        # fall-through model a `case` without `default:` uses, so a combinational
-        # `if` does not read as a latch in the view.
-        else_vals = (
-            self._lower_branch(else_body, seeds, logic_id, seen, consumed)
-            if else_body is not None
-            else dict(seeds)
+        conds = [c for c, _ in branches if c is not None]
+        env = self._capture_reads(conds, logic_id, seen, values)
+        self._emit_branches(
+            [(partial(self._emit_in, env, c, logic_id, seen), c, b) for c, b in branches],
+            else_body, order, logic_id, seen, values,
         )
-        branch_vals = [
-            (cond, self._lower_branch(body, seeds, logic_id, seen, consumed))
-            for cond, body in branches
-        ]
-        for lp in order:
-            acc = else_vals.get(lp)
-            for cond, vals in reversed(branch_vals):
-                nid = self._add_gate("Mux", cond, logic_id, "Conditional")
-                self._wire_input(
-                    nid, self._emit_expr(cond, logic_id, seen), seen, "sel"
-                )
-                self._wire_input(nid, vals.get(lp), seen, "d1")
-                self._wire_input(nid, acc, seen, "d0")
-                acc = ("node", nid)
-            if acc is not None and acc[0] == "node":
-                values[lp] = acc
+
+    # -- case -> mux tree (#207) -----------------------------------------------
 
     def _emit_case_stmt(
-        self, case: Any, logic_id: int, seen: set, values: dict, consumed: set
+        self, case: Any, logic_id: int, seen: set, values: dict
     ) -> None:
-        """Lower one `case` statement: build a priority-mux chain per assigned
-        l-value and record its root as that l-value's new value (`_lower_stmts`
-        wires the final one out, so a nested `case` feeds its enclosing Mux
-        instead of driving the signal twice)."""
+        """Lower one `case` as the `if`/`else if` chain it stands for: each item's
+        label match is a condition, `default:` the final `else` (#329)."""
+        items = [
+            (list(getattr(i, "expressions", None) or []), getattr(i, "stmt", None))
+            for i in getattr(case, "items", None) or []
+        ]
+        default = getattr(case, "defaultCase", None)
+        if not items:
+            return self._lower_seq(default, logic_id, seen, values)
+        order = self._assigned_lvalues([b for _, b in items] + [default])
+        if not order:
+            return
         case_expr = getattr(case, "expr", None)
-        const_idiom = self._is_case_true(case_expr)
-        # Per-l-value branches in source (priority) order: [(labels, rhs), ...].
-        per_lhs: dict[str, list[tuple[list, Any]]] = {}
-        order: list[str] = []
-        for grp in getattr(case, "items", None) or []:
-            labels = list(getattr(grp, "expressions", None) or [])
-            st = getattr(grp, "stmt", None)
-            assign = getattr(st, "expr", None) if st is not None else None
-            if assign is None or "Assignment" not in _kind_name(assign):
-                continue
-            self._mark_consumed(assign, consumed)
-            rhs = getattr(assign, "right", None)
-            for lp in self._lvalue_bases(getattr(assign, "left", None)):
-                if lp not in per_lhs:
-                    per_lhs[lp] = []
-                    order.append(lp)
-                per_lhs[lp].append((labels, rhs))
-        # A `default:` branch, if present, overrides the prior-assignment default.
-        default_rhs: dict[str, Any] = {}
-        dstmt = getattr(case, "defaultCase", None)
-        if dstmt is not None:
-            dassign = getattr(dstmt, "expr", None)
-            if dassign is not None and "Assignment" in _kind_name(dassign):
-                self._mark_consumed(dassign, consumed)
-                for lp in self._lvalue_bases(getattr(dassign, "left", None)):
-                    default_rhs[lp] = getattr(dassign, "right", None)
-        for lp in order:
-            drhs = default_rhs.get(lp)
-            if drhs is not None:
-                default_ep = self._emit_expr(drhs, logic_id, seen)
-            else:
-                default_ep = self._resolve_pending(
-                    values.pop(lp, None), logic_id, seen, consumed
+        all_labels = [lbl for labels, _ in items for lbl in labels]
+        env = self._capture_reads(
+            [case_expr, *all_labels], logic_id, seen, values, branches=True
+        )
+        operand = self._emit_in(env, case_expr, logic_id, seen)
+        case_true = self._is_case_true(case_expr)
+        # The other forms take don't-care bits in their labels.
+        plain = str(getattr(case, "condition", "")).endswith("Normal")
+        op = "Equality" if plain else "WildcardEquality"
+        self._emit_branches(
+            [
+                (
+                    partial(
+                        self._case_select, operand, op, case_true, labels, env, logic_id, seen
+                    ),
+                    labels[0],
+                    body,
                 )
-            root = self._emit_case_chain(
-                per_lhs[lp], case_expr, const_idiom, default_ep, logic_id, seen
-            )
-            if root is not None:
-                values[lp] = ("node", root)
+                for labels, body in items
+            ],
+            default, order, logic_id, seen, values,
+            exclusive=(
+                self._all_differ(all_labels)
+                if plain
+                else self._never_overlap(all_labels, case.condition)
+            ),
+        )
 
-    def _emit_case_chain(
-        self,
-        branches: list[tuple[list, Any]],
-        case_expr: Any,
-        const_idiom: bool,
-        default_ep: Optional[tuple],
-        logic_id: int,
-        seen: set,
-    ) -> Optional[int]:
-        """Fold `branches` (priority order) into a right-leaning 2:1 Mux chain over
-        `default_ep`: each `_add_gate("Mux", ...)` gets the item predicate as `sel`,
-        the branch value as `d1`, and the rest-of-chain (next item, then the default)
-        as `d0`. Returns the outermost Mux id, or None if nothing was emitted."""
-        acc = default_ep
-        for labels, rhs in reversed(branches):
-            nid = self._add_gate("Mux", rhs, logic_id, "Conditional")
-            sel = self._case_select(case_expr, const_idiom, labels, logic_id, seen)
-            self._wire_input(nid, sel, seen, "sel")
-            self._wire_input(nid, self._emit_expr(rhs, logic_id, seen), seen, "d1")
-            self._wire_input(nid, acc, seen, "d0")
-            acc = ("node", nid)
-        return acc[1] if acc is not None and acc[0] == "node" else None
+    def _all_differ(self, labels: list) -> bool:
+        """Whether `labels` are constants without two equal ones. slang has brought them
+        to one type, so equal values print alike."""
+        values = [lbl.eval(self._eval) for lbl in labels]
+        return all(isinstance(v.value, pyslang.SVInt) for v in values) and len(
+            {str(v) for v in values}
+        ) == len(values)
+
+    def _never_overlap(self, labels: list, condition: Any) -> bool:
+        """Whether every two of these don't-care labels are constants that differ in a
+        bit neither leaves open."""
+        wild = "zZ?" if condition == CaseStatementCondition.WildcardJustZ else "xXzZ?"
+        fixed: list[tuple[int, int]] = []  # the bits that count, and their values
+        for lbl in labels:
+            value = lbl.eval(self._eval).value
+            if not isinstance(value, pyslang.SVInt):
+                return False
+            bits = [str(value[i]) for i in range(value.bitWidth)]
+            if any(b not in "01" and b not in wild for b in bits):
+                return False
+            fixed.append(
+                (
+                    sum(1 << i for i, b in enumerate(bits) if b in "01"),
+                    sum(1 << i for i, b in enumerate(bits) if b == "1"),
+                )
+            )
+        return all((v ^ w) & m & n for (m, v), (n, w) in combinations(fixed, 2))
 
     def _case_select(
         self,
-        case_expr: Any,
-        const_idiom: bool,
+        operand: Optional[tuple],
+        op: str,
+        case_true: bool,
         labels: list,
+        env: dict,
         logic_id: int,
         seen: set,
     ) -> Optional[tuple]:
-        """The Mux select for one case item. `case (1'b1)` uses each item predicate
-        directly (the label *is* the boolean); a general `case (expr)` compares the
-        controlling expr to each label with an equality `Cmp`. A comma-list item
+        """The Mux select for one case item. `case (1'b1)` uses a one-bit label
+        directly (the label *is* the boolean); otherwise the controlling expression's
+        endpoint `operand` is compared to each label. A comma-list item
         (`2'b00, 2'b01:`) ORs its per-label conditions."""
         conds: list[tuple] = []
         for lbl in labels:
-            if const_idiom:
-                ep = self._emit_expr(lbl, logic_id, seen)
+            if case_true and self._is_one_bit(lbl):
+                ep = self._emit_in(env, lbl, logic_id, seen)
+            elif "ValueRange" in _kind_name(lbl):
+                ep = self._emit_range_match(operand, lbl, env, logic_id, seen)
             else:
-                ep = self._emit_cmp_eq(case_expr, lbl, logic_id, seen)
-            if ep is not None:
-                conds.append(ep)
-        if not conds:
-            return None
+                ep = self._emit_cmp(operand, op, lbl, lbl, env, logic_id, seen)
+            # A match that cannot be drawn leaves the whole select out: an OR of
+            # the others would claim the item needs one of them.
+            if ep is None:
+                return None
+            conds.append(ep)
         if len(conds) == 1:
             return conds[0]
         nid = self._add_gate("Or", labels[0], logic_id, "BinaryOr")
@@ -1911,24 +2366,59 @@ class Elaborator:
             self._wire_input(nid, c, seen)
         return ("node", nid)
 
-    def _emit_cmp_eq(
-        self, case_expr: Any, label: Any, logic_id: int, seen: set
+    def _emit_cmp(
+        self,
+        operand: Optional[tuple],
+        op: str,
+        label: Any,
+        at: Any,
+        env: dict,
+        logic_id: int,
+        seen: set,
     ) -> tuple:
-        """An equality `Cmp` comparing the case controlling expr to a match label."""
-        nid = self._add_gate("Cmp", label, logic_id, "Equality")
-        self._wire_input(nid, self._emit_expr(case_expr, logic_id, seen), seen)
-        self._wire_input(nid, self._emit_expr(label, logic_id, seen), seen)
+        """A `Cmp` of the case operand against a label, spanning `at` in the source."""
+        nid = self._add_gate("Cmp", at, logic_id, op)
+        self._wire_input(nid, operand, seen)
+        self._wire_input(nid, self._emit_in(env, label, logic_id, seen), seen)
         return ("node", nid)
+
+    def _emit_range_match(
+        self, operand: Optional[tuple], rng: Any, env: dict, logic_id: int, seen: set
+    ) -> Optional[tuple]:
+        """A `[lo:hi]` label of `case … inside`: a comparison per bound, ANDed. An
+        open bound (`$`) needs none."""
+        if not str(rng.syntax.op.kind).endswith("Colon"):
+            return None  # `[a +/- b]`
+        cmps = [
+            self._emit_cmp(operand, op, bound, rng, env, logic_id, seen)
+            for op, bound in (
+                ("GreaterThanEqual", rng.left), ("LessThanEqual", rng.right)
+            )
+            if "Unbounded" not in _kind_name(self._peel_casts(bound))
+        ]
+        if len(cmps) < 2:
+            return cmps[0] if cmps else None
+        nid = self._add_gate("And", rng, logic_id, "LogicalAnd")
+        for c in cmps:
+            self._wire_input(nid, c, seen)
+        return ("node", nid)
+
+    @staticmethod
+    def _peel_casts(expr: Any) -> Any:
+        """`expr` without the width/sign conversions slang wraps around it."""
+        while expr is not None and any(
+            c in _kind_name(expr) for c in ("Conversion", "Cast")
+        ):
+            expr = getattr(expr, "operand", None)
+        return expr
+
+    def _is_one_bit(self, expr: Any) -> bool:
+        return getattr(getattr(self._peel_casts(expr), "type", None), "bitWidth", 0) == 1
 
     def _is_case_true(self, expr: Any) -> bool:
         """True for the `case (1'b1)` one-hot idiom — controlling expr is the literal
         `1'b1`, so each item label is itself the branch predicate (no comparator)."""
-        e = expr
-        while e is not None and (
-            "Conversion" in _kind_name(e) or "Cast" in _kind_name(e)
-        ):
-            e = getattr(e, "operand", None)
-        return self._literal_value(e) == "1'b1"
+        return self._literal_value(self._peel_casts(expr)) == "1'b1"
 
     def _members(self, sym: Any):
         body = getattr(sym, "body", None)

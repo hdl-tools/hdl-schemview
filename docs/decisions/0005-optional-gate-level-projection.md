@@ -1,6 +1,6 @@
 # ADR 0005 — Optional gate-level projection over the model spine
 
-- **Status:** Accepted; implemented (#157 PR1–PR5, #199, #206, #207, #215)
+- **Status:** Accepted; implemented (#157 PR1–PR5, #199, #206, #207, #215, #329)
 - **Date:** 2026-07-18
 - **Deciders:** project maintainers
 - **Relates to:** ROADMAP Phase 3d; issue #157 (this change); **amends/extends** [ADR 0004](0004-internal-logic-schematic-granularity.md); builds on #112/#160 (memory glyph, landed)
@@ -145,6 +145,42 @@ extending the existing `_add_logic` `$ff{nid}` scheme.
   moved to the *end* of the block, keyed on each l-value's final value, so a nested construct
   feeds its enclosing `Mux` instead of driving the signal a second time. Still additive —
   `schema_version` stays `1` and the flag-off output is byte-identical.
+- **Follow-up (#329) — LANDED**: #207 only lowered `case` arms that were a single
+  assignment, and gave an arm that did not write a signal the `default:` value. A `case` is
+  now lowered as the `if`/`else if` chain it stands for, through the same code:
+  - An arm that does not write a signal keeps the value from before the `case`. It has a Mux
+    in that signal's chain only where one is needed: when a `default:` writes the signal, or
+    when a later arm that writes it could match as well. No two arms match together when all
+    labels are constants and differ, in `casez`, `casex` and `case … inside` in a bit that is
+    a don't-care in neither. A register or instruction decoder with one arm per signal
+    therefore has one Mux per signal, not one for every pair of signal and arm. Other labels
+    can overlap, so there only the arms after the last one that writes the signal are left
+    out, as in an `if` chain.
+  - A select is emitted once per branch and shared by those chains, for `if` as well.
+  - `casez`, `casex` and `case … inside` labels compare with a `WildcardEquality` `Cmp`; an
+    `inside` range is two comparisons ANDed. An enum label is tied as its value.
+  - A blocking read that a later write in the block overtakes (`y = y ^ b`) is wired to the
+    value at that point, because the net carries the last one. Other reads use the net, and
+    so does a read of bits this block does not write: another block may drive them.
+  - Writes to different parts of a signal gather into a `Concat`, with the earlier value as
+    an input. Which bits each part covers is not shown, so the earlier value stays an input
+    even when the parts replace all of it.
+  - What a loop or a call writes in a branch is a missing Mux input rather than a held
+    value. For a call that is its output and `ref` arguments, and the signals that the
+    function or task names in its body or through others it calls. A signal that nothing
+    else writes gets no Mux.
+  - When a loop or a call may change a signal after an `if` or `case` wrote it, the Muxes
+    feed a `Concat` that is short of the unknown input. The gates inside a loop drive the
+    signal as well.
+  - `y += b` reads `y` as an input of its adder, and `y++` is drawn as `y + 1`.
+  - A block nested too deeply for the harness to follow (about 200 `if`s inside each other)
+    is drawn without its `if` and `case` Muxes, so that the design still opens.
+
+  Known limits, both older than this change. `disable` of the enclosing block is ignored, so
+  the assignments after it look unconditional. The initializer of an `automatic` variable is
+  not drawn, so a block that changes the variable later shows it as held at that point.
+
+  An `always_ff` body is lowered into the model too, but FFs stay opaque on screen.
 - A consequence worth recording: because the tally in `access_ports` counted *any* edge into a
   bare interface's members, the extra gate reads #215 surfaced flipped a bundle's access-port
   side **in the process-level graph**, which draws no gates. The tally now skips gate

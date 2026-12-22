@@ -2533,7 +2533,7 @@ fn cone_with_descends_through_an_instance() {
 // ---------------------------------------------------------------------------
 
 const CORE: &str = "picorv32_soc.g_lane[0].core";
-const AND813: &str = "picorv32_soc.g_lane[0].core.$assign200.$and813";
+const AND828: &str = "picorv32_soc.g_lane[0].core.$assign200.$and828";
 const FF214: &str = "picorv32_soc.g_lane[0].core.$ff214";
 
 #[test]
@@ -2543,7 +2543,7 @@ fn cone_with_from_a_gate_follows_only_the_side_asked_for() {
     // the gate touches, operands included. Fan-out therefore walked the inputs
     // and drew their neighbourhood, which is the opposite of what ▶ means (#286).
     let d = design();
-    let gate = id(&d, AND813);
+    let gate = id(&d, AND828);
     let paths = |g: &SchematicGraph| {
         g.nodes
             .iter()
@@ -2567,7 +2567,7 @@ fn cone_with_from_a_gate_follows_only_the_side_asked_for() {
     // A trace seeded on a box must draw that box — its own pins are what anchor
     // its wires, so without it the join has one side and nothing is drawn at all.
     assert!(
-        fan_out.contains(AND813) && fan_in.contains(AND813),
+        fan_out.contains(AND828) && fan_in.contains(AND828),
         "a trace must draw the box it was seeded on"
     );
     // `$ff214` drives `mem_valid`, one of this gate's *operands*. Reaching it
@@ -2590,7 +2590,7 @@ fn cone_with_from_a_gate_follows_only_the_side_asked_for() {
     );
 }
 
-const OR812: &str = "picorv32_soc.g_lane[0].core.$assign200.$or812";
+const OR827: &str = "picorv32_soc.g_lane[0].core.$assign200.$or827";
 
 #[test]
 fn trace_graph_expands_a_gate_an_earlier_step_reached() {
@@ -2598,17 +2598,17 @@ fn trace_graph_expands_a_gate_an_earlier_step_reached() {
     // gate. Reported: only the first gate expands, later ones do nothing.
     let d = design();
     let (lim, p) = (ConeLimits::default(), Projection::GateLevel);
-    let one = trace_graph(&d, &[step(&d, AND813, Dir::Out, 1)], lim, p);
+    let one = trace_graph(&d, &[step(&d, AND828, Dir::Out, 1)], lim, p);
     let two = trace_graph(
         &d,
-        &[step(&d, AND813, Dir::Out, 1), step(&d, OR812, Dir::Out, 1)],
+        &[step(&d, AND828, Dir::Out, 1), step(&d, OR827, Dir::Out, 1)],
         lim,
         p,
     );
     // Anti-vacuity: step 1 must actually have drawn the gate step 2 expands.
     assert!(
-        box_paths(&one).contains(OR812),
-        "vacuous: step 1 never drew {OR812}"
+        box_paths(&one).contains(OR827),
+        "vacuous: step 1 never drew {OR827}"
     );
     assert!(
         two.nodes.len() > one.nodes.len(),
@@ -2624,10 +2624,10 @@ fn trace_graph_expands_fan_in_of_a_gate_operand() {
     // that is the upstream gate itself. ◀ on it must expand that gate's fan-in.
     let d = design();
     let (lim, p) = (ConeLimits::default(), Projection::GateLevel);
-    let one = trace_graph(&d, &[step(&d, OR812, Dir::Out, 1)], lim, p);
+    let one = trace_graph(&d, &[step(&d, OR827, Dir::Out, 1)], lim, p);
     let two = trace_graph(
         &d,
-        &[step(&d, OR812, Dir::Out, 1), step(&d, AND813, Dir::In, 1)],
+        &[step(&d, OR827, Dir::Out, 1), step(&d, AND828, Dir::In, 1)],
         lim,
         p,
     );
@@ -2764,7 +2764,7 @@ fn cone_with_on_a_gate_wires_the_box_it_was_seeded_on() {
     for dir in [Dir::In, Dir::Out] {
         let g = cone_with(
             &d,
-            id(&d, AND813),
+            id(&d, AND828),
             dir,
             ConeLimits::depth(1),
             Projection::GateLevel,
