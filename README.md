@@ -167,8 +167,9 @@ desktop app, [`elaborate/README.md`](elaborate/README.md) for the harness and it
 flag table, and [`docs/development.md`](docs/development.md) for the command index and
 CI. The complete pre-PR gate block is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Verilator** (for regenerating fixture traces) — via Nix (pinned, above) or apt
-(`sudo apt-get install -y verilator`, 5.x):
+**Verilator** (for regenerating fixture traces) — via Nix (pinned, above). An apt
+Verilator 5.x also builds the traces, but the reproducibility check needs the pin
+([`docs/fixtures.md`](docs/fixtures.md#pinned-tooling)):
 
 ```bash
 bash fixtures/regen.sh picorv32_soc              # regenerate VCD + FST
