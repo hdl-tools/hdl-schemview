@@ -65,7 +65,18 @@ carries the harness's dependencies and `PYTHONPATH` points at `elaborate/`, so
 
 ## CI workflows
 
-Four workflows. Only `ci.yml` and `app.yml` gate a PR.
+Four workflows. The `main` ruleset requires both `ci.yml` jobs, so a PR cannot merge while
+either is red or missing:
+
+- `Rust (fmt / clippy / test)`
+- `Python harness (lint / test / schema)`
+
+A required check is matched by **job name**, so renaming one of these jobs blocks every PR
+until the ruleset is updated too. The other workflows are advisory. `app.yml` and `nix.yml`
+run only for certain paths, and a required check that never starts leaves a PR waiting
+forever, so do not add them to the ruleset; read their result before merging instead.
+The ruleset also requires a pull request with every review thread resolved, and blocks
+force-pushes to `main` and its deletion. Nobody can bypass it, admins included.
 
 ### `ci.yml` — every push and PR (Ubuntu)
 
