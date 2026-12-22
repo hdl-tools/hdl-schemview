@@ -6,7 +6,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import html from "../index.html?raw";
-import type { NodeRef, ProbeResponse, SourceFile } from "./types";
+import type { Loaded, NodeRef, ProbeResponse, SourceFile } from "./types";
 
 const api = vi.hoisted(() => ({
   loadDesign: vi.fn(),
@@ -116,6 +116,8 @@ async function rightClick(pane: string) {
   await flush();
 }
 
+const loaded = (errors = 0, messages = ""): Loaded => ({ top: "top", errors, messages });
+
 const menuOpen = () => expect($("ctxmenu").style.display).toBe("block");
 
 let files: SourceFile[];
@@ -125,7 +127,7 @@ beforeEach(async () => {
   vi.resetAllMocks();
   files = [{ id: 0, path: "top.sv", language: "systemverilog" }];
   texts = { 0: "module old;" };
-  api.loadDesign.mockResolvedValue("top");
+  api.loadDesign.mockResolvedValue(loaded());
   api.hierarchyTree.mockImplementation(async (path: string) => ({
     label: path,
     path,
@@ -254,13 +256,13 @@ describe("loading a design over another (#325)", () => {
     await showInSource(probe(0));
     api.probeSource.mockResolvedValue(probe(0));
     // Opened while the load is running: the click on Load has already dismissed menus.
-    const slow = deferred<string>();
+    const slow = deferred<Loaded>();
     api.loadDesign.mockReturnValueOnce(slow.promise);
     $("load").click();
     await rightClick("source");
     await vi.waitFor(menuOpen);
 
-    slow.resolve("top");
+    slow.resolve(loaded());
     await flush();
     expect($("ctxmenu").style.display).toBe("none");
   });
@@ -417,6 +419,50 @@ function removeLane(i: number) {
   [...buttons].filter((b) => b.textContent === "×")[i].click();
 }
 
+describe("a design loaded with errors (#338)", () => {
+  it("counts them in the log, and unfolds their text", async () => {
+    const text = "soc.sv:2:3: error: unknown module '<gone>'\n  gone u_gone();";
+    api.loadDesign.mockResolvedValue(loaded(2, text));
+    await load();
+    const row = $("status-log").querySelector(".log-warn")!;
+    expect(row.querySelector("details")!.open).toBe(false);
+    expect(row.querySelector("summary")!.textContent).toBe("loaded top with 2 elaboration errors");
+    expect(row.querySelector("pre")!.textContent).toBe(text);
+  });
+
+  it("says nothing of a clean design", () => {
+    expect($("status-log").querySelector(".log-warn, details")).toBeNull();
+    expect($("status-log").textContent).toContain("loaded top");
+  });
+});
+
+describe("a design without a trace (#339)", () => {
+  const schematicMenu = async () => {
+    await bus.publish(bus.crossProbeSelection(probe(0), ["source"]));
+    await flush();
+    await rightClick("source");
+    return $("ctxmenu").textContent;
+  };
+
+  it("disables the waveform actions and says why, until a trace is loaded", async () => {
+    api.probeSource.mockResolvedValue(probe(0));
+    api.scopeSignals.mockResolvedValue([{ path: "top.s", name: "s", kind: "Net", in_trace: false }]);
+    ($("trace") as HTMLInputElement).value = " ";
+    await load();
+    expect(api.loadDesign.mock.lastCall![1]).toBe("");
+    expect($("status-log").querySelector(".log-error")).toBeNull();
+    expect($("status-log").textContent).toContain("no trace loaded");
+    const title = () => $("wave-picker-sigs").querySelector<HTMLElement>(".snode")!.title;
+    expect(title()).toBe("top.s — no trace loaded");
+    expect(await schematicMenu()).toContain("Append to waveform (no trace loaded)");
+
+    dialog.open.mockResolvedValue("new.fst");
+    $("load-trace").click();
+    await vi.waitFor(() => expect($("status-log").textContent).toContain("loaded trace new.fst"));
+    expect(title()).toBe("top.s — not in this trace");
+  });
+});
+
 describe("adding a signal to the waveform (#340)", () => {
   beforeEach(async () => {
     useSignals();
@@ -493,6 +539,7 @@ describe("loading another trace under the lanes (#343)", () => {
     useSignals();
     await load();
     for (const path of ["top.bus.valid", "top.bus", "top.state"]) await pick(path);
+    await frame(); // draws the values
   });
 
   it("keeps a signal added meanwhile", async () => {
@@ -1065,11 +1112,11 @@ describe("acting while a load or a trace swap runs (#337)", () => {
     swap.resolve();
     await vi.waitFor(() => expect(disabled()).toEqual([false, false]));
 
-    const load = deferred<string>();
+    const load = deferred<Loaded>();
     api.loadDesign.mockReturnValueOnce(load.promise);
     $("load").click();
     expect(disabled()).toEqual([true, true]);
-    load.resolve("top");
+    load.resolve(loaded());
     await vi.waitFor(() => expect(disabled()).toEqual([false, false]));
   });
 
@@ -1125,8 +1172,10 @@ describe("acting while a load or a trace swap runs (#337)", () => {
       swap.resolve();
     };
   };
-  const swapped = () =>
-    vi.waitFor(() => expect($("status-log").textContent).toContain("loaded trace"));
+  const swapped = async () => {
+    await vi.waitFor(() => expect($("status-log").textContent).toContain("loaded trace"));
+    await frame(); // draws the values
+  };
 
   describe("with a lane", () => {
     beforeEach(async () => {
@@ -1225,7 +1274,7 @@ describe("acting while a load or a trace swap runs (#337)", () => {
   });
 
   it("keeps what a waveform window is sent while its session loads", async () => {
-    const slow = deferred<string>();
+    const slow = deferred<Loaded>();
     api.loadDesign.mockReturnValueOnce(slow.promise);
     await bootWavePopOut();
     api.probeNode.mockClear();
@@ -1233,7 +1282,7 @@ describe("acting while a load or a trace swap runs (#337)", () => {
     await flush();
     expect(api.probeNode).not.toHaveBeenCalled(); // it has no session to answer yet
 
-    slow.resolve("top");
+    slow.resolve(loaded());
     await vi.waitFor(() => expect(lanes()).toBe(1));
   });
 

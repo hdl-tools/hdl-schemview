@@ -105,7 +105,7 @@ pub fn elaborate_basis(
 }
 
 /// Pull the node count out of the harness's closing line, which reads
-/// `elaborated <design>: <n> nodes, <m> files`.
+/// `elaborated <design>: <n> nodes, <m> files, <k> errors`.
 ///
 /// Best-effort by design — a `None` costs the cross-check, not the run, so a
 /// reworded harness message must never fail an otherwise good elaboration.
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn the_node_count_comes_off_the_harness_closing_line() {
-        let log = "warning: no time scale\nelaborated soc_top: 7231 nodes, 42 files";
+        let log = "warning: no time scale\nelaborated soc_top: 7231 nodes, 42 files, 1 errors";
         assert_eq!(harness_node_count(log), Some(7231));
     }
 

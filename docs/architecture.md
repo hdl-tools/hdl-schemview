@@ -324,8 +324,8 @@ to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.
 
 | Command | Args (all also take optional `session_id`) | Returns |
 | --- | --- | --- |
-| `load_design` | `model, trace, excluded[], srcRoot` | `String` (top scope) |
-| `elaborate_and_load` | `filelist, top, incdirs[], trace, excluded[], srcRoot, hlsSrc[]?` | `String` (top scope) |
+| `load_design` | `model, trace, excluded[], srcRoot` | `Loaded` — `{top, errors, messages}` |
+| `elaborate_and_load` | `filelist, top, incdirs[], trace, excluded[], srcRoot, hlsSrc[]?` | `Loaded` |
 | `load_trace` | `trace` | `()` — swaps the trace, reusing the ingested design |
 | `unload_design` | — | `()` — drops the session; idempotent |
 | `scope_graph` | `scope, projection?` | `SchematicGraph` |
@@ -353,6 +353,11 @@ Notes on the less obvious ones:
   without them a designlist design shows combinational logic as opaque blocks even with
   the toggle on, and its source pane renders lexically only. When `hlsSrc` is non-empty it
   also passes `--hls-map` plus one `--hls-src` per entry.
+- **`Loaded`** carries what the harness reported (#338), because it goes on after compile
+  errors and the design can then have holes. `messages` is its text and `errors` the number
+  of errors, read off its closing line. A model file does not carry either: `0` and `""`.
+- **An empty `trace`** in either load command opens the design without one (#339). No signal
+  is in the trace, there is no timescale and no match cache file, until `load_trace`.
 - **`load_trace`** opens and matches the trace before it changes the session, which
   answers for the old trace until then and keeps it if the new one cannot be loaded.
 - **`scope_signals`** errors for a non-scope path. It pairs with `hierarchy_tree`: that

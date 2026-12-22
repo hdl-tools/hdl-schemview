@@ -330,6 +330,39 @@ fn load_trace_reuses_the_design_and_queries_the_new_trace() {
     );
 }
 
+// A design can be opened before there is a simulation (#339).
+#[test]
+fn a_design_opens_without_a_trace_and_links_one_loaded_later() {
+    let dir = std::env::temp_dir().join(format!("svxprobe-gui-no-trace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("hierarchy.json");
+    std::fs::copy(fixture("golden/hierarchy.json"), &model).unwrap();
+    let mut s = Session::load(model.to_str().unwrap(), "", vec![], repo_root()).unwrap();
+
+    let scope = "picorv32_soc.g_lane[0]";
+    assert!(s.scope_graph(scope).is_some());
+    let probe = s.probe_node("picorv32_soc.clk", None).unwrap();
+    assert!(probe.source.is_some());
+    assert!(!probe.wave.in_trace);
+    assert!(s.scope_signals(scope).unwrap().iter().all(|e| !e.in_trace));
+    assert_eq!(s.trace_timescale(), None);
+    assert!(s.signal_values(1).is_empty());
+    let cached: Vec<_> = std::fs::read_dir(dir.join(".schemview_data"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(cached.len(), 1, "only the model is cached: {cached:?}");
+
+    s.load_trace(&fixture("traces/picorv32_soc.fst")).unwrap();
+    let wave = s.probe_node("picorv32_soc.clk", None).unwrap().wave;
+    assert!(wave.in_trace);
+    assert!(s.signal_values(wave.signal_ref).len() > 2);
+    assert!(s.trace_timescale().is_some());
+
+    assert!(s.load_trace("").is_err(), "a trace swap needs a trace");
+}
+
 // Re-matching is the dominant cost of a trace change, so a swap must keep the #153
 // wave_index cache alive: the new trace's index is persisted for the next load of
 // that (model, trace) pair, exactly as a fresh `Session::load` would.
@@ -837,7 +870,7 @@ fn elaborate_and_load_runs_the_harness() {
     if !harness_available("elaborate_and_load_runs_the_harness") {
         return;
     }
-    let s = Session::elaborate_and_load(
+    let (s, report) = Session::elaborate_and_load(
         &fixture("picorv32_soc.f"),
         "picorv32_soc",
         &[],
@@ -849,6 +882,8 @@ fn elaborate_and_load_runs_the_harness() {
     .unwrap();
     assert_eq!(s.design_top(), "picorv32_soc");
     assert!(s.scope_graph("picorv32_soc.g_lane[0]").is_some());
+    // Only the core has a time scale. That leaves no hole, so it is not an error.
+    assert_eq!(report.errors, 0, "{}", report.messages);
 
     // A bad top must surface the harness error, not a silent empty design.
     let err = Session::elaborate_and_load(
@@ -863,13 +898,40 @@ fn elaborate_and_load_runs_the_harness() {
     assert!(err.is_err(), "unknown top should fail loudly");
 }
 
+// The design loads all the same, so this report is the only sign of the hole (#338).
+#[test]
+fn elaborate_and_load_reports_a_missing_module() {
+    if !harness_available("elaborate_and_load_reports_a_missing_module") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("svxprobe-gui-hole-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = dir.join("soc.f");
+    std::fs::write(&list, "soc.sv\n+libext+.v\n").unwrap();
+    std::fs::write(
+        dir.join("soc.sv"),
+        "module soc(input clk);\n  gone u_gone(.clk);\nendmodule\n",
+    )
+    .unwrap();
+    let list = list.to_str().unwrap();
+    let (s, report) = Session::elaborate_and_load(list, "soc", &[], "", vec![], &dir, &[]).unwrap();
+    assert_eq!(s.design_top(), "soc");
+    assert_eq!(report.errors, 1);
+    let messages = report.messages;
+    assert!(messages.contains("unknown module 'gone'"), "{messages}");
+    assert!(
+        messages.contains("'+libext+.v' is not supported"),
+        "{messages}"
+    );
+}
+
 // The two sides once disagreed here: the harness wrote -1 and the loader refused it (#331).
 #[test]
 fn elaborate_and_load_names_a_negative_enum_value() {
     if !harness_available("elaborate_and_load_names_a_negative_enum_value") {
         return;
     }
-    let mut s = Session::elaborate_and_load(
+    let (mut s, _) = Session::elaborate_and_load(
         &fixture("../neg_enum/neg_enum.f"),
         "neg_enum",
         &[],
