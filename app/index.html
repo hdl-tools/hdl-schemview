@@ -182,6 +182,13 @@
         </section>
       </section>
     </main>
+    <!-- A pop-out's errors and warnings (#342): it has no Status tab to show them in. The
+         list is there from the start, as screen readers announce only what is added to a
+         region they already know. -->
+    <div id="notices">
+      <div id="notice-list" role="alert" aria-atomic="false"></div>
+      <button id="notice-close" title="Dismiss" aria-label="Dismiss messages">×</button>
+    </div>
     <div id="picker"></div>
     <div id="ctxmenu"></div>
     <script type="module" src="/src/main.ts"></script>

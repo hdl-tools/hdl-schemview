@@ -117,7 +117,8 @@ const SVGNS = "http://www.w3.org/2000/svg";
 // Append a timestamped, level-tagged row to the #status-log pane (#100, epic #94
 // 4c) — the single place status/progress/error messages are reported (#228), so
 // the toolbar stays inputs-only. Errors also bring the Status tab forward, so a
-// failure is never hidden behind the Waveform tab.
+// failure is never hidden behind the Waveform tab. A pop-out has no way to that pane
+// or back, so it shows errors and warnings in a strip of its own (#342).
 function log(level: LogLevel, message: string) {
   const entry = formatLogEntry(level, message, new Date());
   const pane = $("status-log");
@@ -132,7 +133,23 @@ function log(level: LogLevel, message: string) {
   row.append(ts, msg);
   pane.appendChild(row);
   pane.scrollTop = pane.scrollHeight; // keep the newest entry in view
-  if (level === "error") activateTab("status-pane");
+  if (windowMode !== "main") {
+    if (level !== "info") showNotice(row, message);
+  } else if (level === "error") activateTab("status-pane");
+}
+
+// Add a log row to a pop-out's strip, newest first. A repeated message replaces its older
+// row: it is announced again, but does not pile up.
+function showNotice(row: HTMLElement, message: string) {
+  const list = $("notice-list");
+  for (const old of [...list.children])
+    if (old.querySelector(".log-msg")!.textContent === message) old.remove();
+  list.prepend(row.cloneNode(true));
+  list.scrollTop = 0;
+}
+
+function clearNotices() {
+  $("notice-list").replaceChildren();
 }
 
 // A saved viewport: zoom factor + scroll offsets, remembered per scope so
@@ -463,7 +480,13 @@ async function setScope(path: string, label: string, push = true) {
     applyModeButtons();
     showTruncation(false);
   }
-  const graph = await api.scopeGraph(path, undefined, currentProjection());
+  let graph: SchematicGraph;
+  try {
+    graph = await api.scopeGraph(path, undefined, currentProjection());
+  } catch (e) {
+    log("error", `could not show ${label}: ${e}`);
+    return;
+  }
   state.graph = graph;
   if (push) state.stack.push({ path, label });
   renderBreadcrumb();
@@ -4761,6 +4784,7 @@ function setupWaveInteraction() {
 async function initDetached(pane: DetachablePane) {
   applyStoredTheme();
   document.body.classList.add("detached", `detached-${pane}`);
+  $("notice-close").addEventListener("click", clearNotices);
   await subscribe(handleSelection);
   if (pane === "schematic") {
     setupZoom();
@@ -4920,6 +4944,7 @@ async function loadTraceOnly() {
     log("error", `trace load failed: ${e}`);
     return;
   }
+  clearNotices(); // what they say is about the trace just replaced
   state.loaded = { ...spec, trace: picked }; // what a pop-out starts on from here
   try {
     state.timescale = await api.traceTimescale(sid);
@@ -4941,8 +4966,8 @@ async function loadTraceOnly() {
     try {
       saveWaveSnapshot(selfLabel);
     } catch (e) {
-      // Not an error: that would switch to the Status tab, and a pop-out has no tabs to
-      // come back by.
+      // Only a warning: the new trace is shown, and just a reload of this window would
+      // go back to the old one.
       log("warn", `could not save this window's state: ${e}`);
     }
   }
@@ -4957,6 +4982,12 @@ async function loadTraceOnly() {
 }
 
 async function init() {
+  // Every window has context menus, so these come before the pop-outs branch off. In the
+  // capture phase, because some controls keep a click to themselves.
+  document.addEventListener("click", closeContextMenu, true);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeContextMenu();
+  });
   // A detached pane window reuses this page in a single-pane mode (#18 PR2).
   if (windowMode !== "main") {
     await initDetached(windowMode);
@@ -5006,7 +5037,7 @@ async function init() {
   // same button in a pop-out swaps only that pane's trace.
   $("load-trace").addEventListener("click", () => void loadTraceOnly());
   renderWaves(); // show the empty-state "(no signals)" list until a trace is added
-  // Source left-click re-highlight (#163) + right-click menu (#19), and dismissals.
+  // Source left-click re-highlight (#163) + right-click menu (#19).
   $("source").addEventListener("click", onSourceClick);
   $("source").addEventListener("contextmenu", onSourceContextMenu);
   // C/C++ source pane (#159): left-click traces a C line to RTL; right-click cross-probes.
@@ -5017,10 +5048,6 @@ async function init() {
     void renderSourceInto(CSRC_PANE, file, 1).catch((err) =>
       log("warn", `C source unavailable: ${err}`),
     );
-  });
-  document.addEventListener("click", closeContextMenu);
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeContextMenu();
   });
   // Track canvases are sized from their laid-out cell width and the schematic re-fits
   // to its pane (while still in fitted view, #114); a ResizeObserver rescales both on a
