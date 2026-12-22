@@ -302,6 +302,9 @@ return to the indicated loop-back point rather than proceeding.
   which also makes a `case` nested inside an `if` reachable. `case` arms go through the
   same branch handling, so `begin`/`end` bodies and nested `if`s are shown, and an arm
   that leaves a signal alone keeps its earlier value (#329).
+- **Expressions on instance ports** (#330) — `.a({p, q})` or `.rst_n(~rst)` is an
+  `Assign` box (gates at gate level) between its signals and the port, where the pin used
+  to look open and a trace stopped.
 - **Memory glyph** (#112; **ADR 0004 amendment**) — an unpacked-array `Var` re-kinds
   to `Memory` and renders as a MEMORY glyph with `Addr`/`Din`/`Dout` pins from typed
   `mem_port` edges, plus depth and an INIT marker from `$readmemh`/`$readmemb`.

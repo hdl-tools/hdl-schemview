@@ -214,6 +214,17 @@ class _NetInitializer:
         self.target_path = target_path
 
 
+class _PortExpression:
+    """Presents an expression on an instance port (`.rst_n(~rst)`, `.y({r, s})`) to
+    ``_logic_edges`` as the continuous assign it stands for (IEEE 1800 §23.3.3, #330).
+    ``port`` is the port's node id and its direction. slang gives an output or inout as
+    an assignment whose RHS is empty, so neither side of it names the port."""
+
+    def __init__(self, expr: Any, port: tuple[int, str]) -> None:
+        self.assignment = expr
+        self.port = port
+
+
 class _UnnamedBlocks:
     """Canonical paths inside unnamed procedural blocks (#322).
 
@@ -1165,12 +1176,15 @@ class Elaborator:
             pass
         return out
 
-    def _memory_edges(self, root: Any, seen: set) -> None:
+    def _memory_edges(
+        self, root: Any, seen: set, port: Optional[tuple[int, str]] = None
+    ) -> None:
         """Wire each memory accessed in ``root`` to its real addr/din/dout signals
         with typed pins (``mem_port``), so the MEMORY glyph connects to the actual
         scope signals (e.g. ``word_idx`` / ``wdata`` / ``rdata``) rather than the
         process. ``addr``/``din`` are memory inputs (``in``), ``dout`` a memory
-        output (``out``). Write/read *enable* pins are deferred (#157) (#112)."""
+        output (``out``). Write/read *enable* pins are deferred (#157) (#112).
+        ``port`` is the instance port on the other side of a `_PortExpression`."""
         assigns: list[Any] = []
 
         def cb(n: Any) -> None:
@@ -1204,6 +1218,13 @@ class Elaborator:
             for mem_id, addr in self._mem_accesses(right):
                 emit(mem_id, addr, "in", "addr")
                 emit(mem_id, self._lvalue_bases(left), "out", "dout")
+        if port is not None and port[1] == "in":
+            for mem_id, addr in self._mem_accesses(root):
+                emit(mem_id, addr, "in", "addr")
+                seen.add((mem_id, port[0], "out", None, "dout", None))
+        elif port is not None:
+            for mem_id, _ in self._mem_accesses(getattr(root, "left", None)):
+                seen.add((mem_id, port[0], "in", None, "din", None))
 
     def _logic_edges(self, logic_id: int, sym: Any, role: str, seen: set) -> None:
         """Wire a logic block: data (and, for an FF, clock) signals in, assigned
@@ -1260,9 +1281,13 @@ class Elaborator:
                     ids.append(nid)
             return ids
 
+        port = getattr(sym, "port", None)
         clk_ids = wire(clock, "in")
         wire(data, "in")
-        wire(assigned, "out")
+        wire(assigned, "inout" if port is not None and port[1] == "inout" else "out")
+        if port is not None:
+            far = {"in": "out", "out": "in"}.get(port[1], "inout")
+            seen.add((logic_id, port[0], far, None, None, None))
         # A block that states a literal rather than computing one records that
         # literal, so the schematic can label the net it drives `pcpi_mul_wr =
         # 1'b0` (#298) instead of leaving a tied net indistinguishable from a
@@ -1279,7 +1304,7 @@ class Elaborator:
         # Wire any memory this block accesses to its real addr/din/dout signals
         # (word_idx / wdata / rdata), with typed pins — replaces the plain
         # process↔memory edge (#112). Read/write *enable* pins stay deferred (#157).
-        self._memory_edges(root, seen)
+        self._memory_edges(root, seen, port)
         # Tell the renderer which pin is the clock (draws the FF clock notch).
         # With several timing signals (async reset) the reset is the event whose
         # signal the body *also reads* (#59) — a structural fact, never a name
@@ -1644,10 +1669,14 @@ class Elaborator:
         `node` is the pyslang Assignment expression (``None`` for a net-declaration
         initializer, #110), used to exclude assignments the statement pre-pass already
         lowered (see `_lower_stmts`); `lhs` is an l-value expression, or ``("path",
-        str)`` for the net-init target (which is not in the expression tree)."""
+        str)`` for the net-init target and ``("node", id)`` for an instance port (which
+        are not in the expression tree)."""
         tp = getattr(sym, "target_path", None)
         if tp is not None:
             return [(None, ("path", tp), getattr(sym, "assignment", None))]
+        port = getattr(sym, "port", None)
+        if port is not None and port[1] == "in":
+            return [(None, ("node", port[0]), sym.assignment)]
         root = getattr(sym, "assignment", None) or sym
         out: list[tuple[Any, Any, Any]] = []
 
@@ -1697,7 +1726,11 @@ class Elaborator:
 
     def _wire_out(self, root_id: int, lhs: Any, seen: set) -> None:
         """Wire a root primitive `root_id` out to the l-value `lhs` (an expression,
-        or ``("path", str)`` for a net-init target)."""
+        ``("path", str)`` for a net-init target, or ``("node", id)`` for an instance
+        port, whose path would lead to the net inside the instance)."""
+        if isinstance(lhs, tuple) and lhs and lhs[0] == "node":
+            seen.add((root_id, lhs[1], "out", None, None, None))
+            return
         if isinstance(lhs, tuple) and lhs and lhs[0] == "path":
             targets = {lhs[1]}
         elif lhs is not None:
@@ -2553,8 +2586,8 @@ class Elaborator:
         Uses slang's blessed resolution — the expression's `symbol` and
         `getSymbolReference()` — which covers named/hierarchical values, member
         access (interface signals), and simple assignment/select connections.
-        Compound expressions (concat/slice mixes) are not decomposed; such a
-        connection yields no edge rather than a non-deterministic guess.
+        A compound expression (`{p, q}`, `~rst`) refers to no single symbol and yields
+        nothing: `_add_port_expr` gives it a node of its own.
         """
         out: list[str] = []
         if expr is None:
@@ -2572,6 +2605,15 @@ class Elaborator:
                 out.append(path)
         return out
 
+    def _add_port_expr(
+        self, inst_id: int, inst: Any, port_id: int, direction: str, expr: Any
+    ) -> None:
+        """Emit the Assign node of an expression on an instance port (#330), beside the
+        instance. `_edges` wires it like any other logic block."""
+        nid = self._add_logic(inst, self.nodes[inst_id]["parent"], "assign")
+        self.nodes[nid]["def_range"] = self._range_from_expr(expr)
+        self.logic_blocks.append((nid, _PortExpression(expr, (port_id, direction)), "assign"))
+
     def _const_str(self, expr: Any) -> Optional[str]:
         """The literal value of a constant-tied connection (`.irq(32'd0)`), else
         None. Used to annotate inputs driven by a constant rather than a net."""
@@ -2583,6 +2625,26 @@ class Elaborator:
             return None
         s = str(c)
         return s if s and s != "None" else None
+
+    def _port_tie(self, expr: Any, scope: Any) -> Optional[str]:
+        """The value of a constant expression on an instance port, else None. None too
+        for an unpacked array or struct, whose value lists every element, and for a call
+        to a user function, which may keep state between calls (#330)."""
+        calls: list[Any] = []
+
+        def cb(n: Any) -> None:
+            if "Call" in _kind_name(n) and not n.isSystemCall:
+                calls.append(n)
+
+        expr.visit(cb)
+        if calls or expr.type.isAggregate:
+            return None
+        lit = self._const_str(expr)
+        if lit is None:
+            # slang only folds literals by itself, not `P == 3` or an enum member.
+            val = expr.eval(EvalContext(scope))
+            lit = None if val.value is None else str(val)
+        return lit
 
     def _pick_node(self, path: str, prefer: tuple[str, ...]) -> Optional[int]:
         """Resolve a path to a node id, preferring the given kinds in order.
@@ -2635,20 +2697,24 @@ class Elaborator:
                 direction = dir_map.get(
                     str(getattr(port, "direction", "")).split(".")[-1], "inout"
                 )
-                refs = self._expr_refs(expr)
                 selects = self._selects_in(expr)
-                for rp in refs:
+                wired = False
+                for rp in self._expr_refs(expr):
                     end_id = self._pick_node(rp, ("Net", "Var", "Port", "Instance"))
                     if end_id is not None and end_id != port_id:
+                        wired = True
                         seen_edges.add(
                             (port_id, end_id, direction, selects.get(rp), None, None)
                         )
-                # Input tied to a literal (no net): record the constant on the
-                # port so the schematic can show its driver (e.g. 32'd0).
-                if not refs and port_id != inst_id:
-                    lit = self._const_str(expr)
-                    if lit is not None and self.nodes[port_id]["kind"] == "Port":
-                        self.nodes[port_id]["const"] = lit
+                if wired or expr.bad or self.nodes[port_id]["kind"] != "Port":
+                    continue
+                # Input tied to a constant (no net): record it on the port so the
+                # schematic can show its driver (e.g. 32'd0).
+                lit = self._port_tie(expr, sym)
+                if lit is not None:
+                    self.nodes[port_id]["const"] = lit
+                else:
+                    self._add_port_expr(inst_id, sym, port_id, direction, expr)
 
         # A modport member pin connects to its underlying bundle member — the
         # same shape as a module port connection, so the schematic can wire and

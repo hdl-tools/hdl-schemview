@@ -644,6 +644,10 @@ fn access_ports(design: &Design, iface: NodeId) -> (Vec<(NodeId, String, Side)>,
         if is_gate(design, e.port) {
             continue;
         }
+        // The bundle's own port, wired by an expression on it (#330), is a pin already.
+        if is_kind(design, e.endpoint, NodeKind::Port) {
+            continue;
+        }
         match view_of(e.port) {
             Some(v) => {
                 used.insert(v);
@@ -696,8 +700,12 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
         .map(|pid| {
             let node = design.node(pid);
             // A pin with no model edge and no constant tie-off is floating in
-            // the design (#118): shown, but marked so the frontend dims it.
-            let dangling = !design.edges_of(pid).iter().any(|e| e.port == pid)
+            // the design (#118): shown, but marked so the frontend dims it. An
+            // expression on the port is a box outside that wires to it (#330).
+            let dangling = !design
+                .edges_of(pid)
+                .iter()
+                .any(|e| e.port == pid || !within_box(design, e.port, bx))
                 && node.is_some_and(|n| n.const_value.is_none());
             // Prefer the port's declared direction so even unconnected pins land
             // on the correct side; fall back to an incident edge, then West.
@@ -1740,11 +1748,29 @@ pub fn scope_graph_with(
             // Join a boundary signal under its boundary pin so a port and its
             // backing net share a bucket; other signals key on the signal node.
             let key = anchors.boundary_pin(e.endpoint).unwrap_or(e.endpoint);
+            // An expression on an instance port is wired to the port itself, with no
+            // net between the two (#330), so the port is the other end of the join.
+            if anchors.box_set.contains(&e.port)
+                && (is_logic_box(design, e.port) || is_gate(design, e.port))
+                && is_kind(design, e.endpoint, NodeKind::Port)
+                && design
+                    .node(e.endpoint)
+                    .and_then(|n| n.parent)
+                    .is_some_and(|b| anchors.box_set.contains(&b))
+            {
+                if e.dir != Dir::Out {
+                    drivers.entry(key).or_default().push((e.endpoint, None));
+                }
+                if e.dir != Dir::In {
+                    loads.entry(key).or_default().push((e.endpoint, None));
+                }
+            }
             if is_logic_box(design, e.port) && anchors.box_set.contains(&e.port) {
                 let anchor = (pins.pin(e.port, e.endpoint), e.select.clone());
-                if e.dir == Dir::Out {
-                    drivers.entry(key).or_default().push(anchor);
-                } else {
+                if e.dir != Dir::In {
+                    drivers.entry(key).or_default().push(anchor.clone());
+                }
+                if e.dir != Dir::Out {
                     loads.entry(key).or_default().push(anchor);
                 }
                 continue;
@@ -2500,6 +2526,33 @@ fn cone_box_node(
     }
 }
 
+/// The signals on the far side of a dissolved `block` that a trace arriving over `e`
+/// has to be wired to directly, because the block's gates do not connect them (#330).
+///
+/// The gates leave out the variable index of a select, a branch that is a bare signal
+/// and the arguments of a call. A signal pair is left to them only when they carry both
+/// ends: that they do not carry one is all the model says, so the wire is drawn then.
+fn left_out_by_gates(design: &Design, block: NodeId, e: &Edge) -> Vec<NodeId> {
+    let end = |x: &Edge| (x.endpoint, x.dir == Dir::Out);
+    let carried: std::collections::HashSet<(NodeId, bool)> = design
+        .node(block)
+        .into_iter()
+        .flat_map(|n| &n.children)
+        .filter(|&&c| is_gate(design, c))
+        .flat_map(|&g| design.edges_of(g).into_iter().filter(move |x| x.port == g))
+        .map(end)
+        .collect();
+    let near = end(e);
+    design
+        .edges_of(block)
+        .into_iter()
+        .filter(|x| x.port == block)
+        .map(end)
+        .filter(|far| far.1 != near.1 && !(carried.contains(&near) && carried.contains(far)))
+        .map(|far| far.0)
+        .collect()
+}
+
 /// Whether `id` is `bx` or lives somewhere under it.
 fn within_box(design: &Design, id: NodeId, bx: NodeId) -> bool {
     let mut cur = id;
@@ -2892,15 +2945,24 @@ pub fn trace_graph(
                 // very pin that was clicked — the answer detached from the
                 // question (#286). Such an edge is wired only to something already
                 // on canvas, so it adds no boxes and grows nothing.
-                let cands: Vec<(NodeId, &Edge, bool)> = idx
-                    .iter()
-                    .map(|&i| &design.edges()[i as usize])
-                    .map(|e| {
-                        let near = if in_group(e.port) { e.port } else { e.endpoint };
-                        (near, e, follows(e, near, step.dir))
-                    })
-                    .collect();
-                let total = cands.iter().filter(|(_, _, f)| *f).count();
+                let mut cands: Vec<(NodeId, NodeId, &Edge, bool)> = Vec::new();
+                for &i in &idx {
+                    let e = &design.edges()[i as usize];
+                    let near = if in_group(e.port) { e.port } else { e.endpoint };
+                    let other = if e.port == near { e.endpoint } else { e.port };
+                    let followed = follows(e, near, step.dir);
+                    // A block the scope graph dissolves is no place to stop: its gates
+                    // go on from here, and what they leave out is wired across it.
+                    let dissolved = is_logic_box(design, other)
+                        && cone_box_of(design, other, projection, &mut scopes).is_none();
+                    if !dissolved {
+                        cands.push((near, other, e, followed));
+                    } else if followed {
+                        let ends = left_out_by_gates(design, other, e);
+                        cands.extend(ends.into_iter().map(|far| (near, far, e, true)));
+                    }
+                }
+                let total = cands.iter().filter(|(.., f)| *f).count();
                 let mut kept = 0usize;
                 let mut dropped = 0u32;
 
@@ -2909,12 +2971,11 @@ pub fn trace_graph(
                 // empty with `truncated` set but no pin anywhere to hang a `more`
                 // count on — indistinguishable from "nothing found" in the UI, which
                 // is precisely the silent discard this cap exists to prevent.
-                for (near, e, followed) in cands {
+                for (near, other, e, followed) in cands {
                     if followed && kept >= step.fanout.unwrap_or(limits.fanout).max(1) {
                         dropped += 1;
                         continue;
                     }
-                    let other = if e.port == near { e.endpoint } else { e.port };
                     // A connection the direction rejected: wire it only if the far
                     // side is already drawn. Never let it stand anything up, and
                     // never charge it against the fan-out budget — it is not a
@@ -3016,9 +3077,9 @@ pub fn trace_graph(
                         );
                     }
                     let Some(pin) = far_pin else {
-                        // Nothing may stand here — an inline tie, a gate primitive,
-                        // or a block the scope graph dissolves. Keep walking through
-                        // it only when *no* box owned it: that is the wall crossing.
+                        // Nothing may stand here — an inline tie or a gate primitive.
+                        // Keep walking through it only when *no* box owned it: that is
+                        // the wall crossing.
                         // A signal a box owns but does not expose stays dropped, as
                         // it always has — the trace is outside that box and may not
                         // draw its interior, and enqueuing it walked the trace into
@@ -3278,7 +3339,14 @@ pub fn trace_graph(
     if !nodes.is_empty() {
         let mut want: Vec<NodeId> = Vec::new();
         for n in &nodes {
-            let mut cur = containing_instance(design, n.id);
+            // An expression on the port of an interface instance ends on that port, and
+            // the interface has no logic inside that would bring its box in (#330).
+            let interface = design
+                .node(n.id)
+                .filter(|x| x.kind == NodeKind::Port)
+                .and_then(|x| x.parent)
+                .filter(|&p| is_kind(design, p, NodeKind::Interface));
+            let mut cur = interface.or_else(|| containing_instance(design, n.id));
             while let Some(c) = cur {
                 if !nodes.iter().any(|x| x.id == c) && !want.contains(&c) {
                     want.push(c);
@@ -3366,7 +3434,8 @@ pub fn trace_graph(
     // A container earns its place from what it holds, not from its own pins —
     // an instance the walk descended through is often wired entirely by the
     // boxes inside it. So it is exempt above and then dropped here if the pass
-    // left it empty, which also unhooks anything that named it (#293). Repeated
+    // left it empty, which also unhooks anything that named it (#293). One with the
+    // step's own seed among its pins stays, as the seed's stub gave way to it. Repeated
     // until stable, because dropping an inner container can empty an outer one.
     loop {
         let holds: std::collections::HashSet<NodeId> =
@@ -3375,7 +3444,9 @@ pub fn trace_graph(
         nodes.retain(|n| {
             !containers.contains(&n.id)
                 || holds.contains(&n.id)
-                || n.ports.iter().any(|p| wired.contains(&p.id))
+                || n.ports
+                    .iter()
+                    .any(|p| wired.contains(&p.id) || seed_anchors.contains(&p.id))
         });
         // Anything whose container just went is no longer nested, or `parent`
         // would name a node the renderer cannot find.

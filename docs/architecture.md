@@ -182,6 +182,9 @@ steps; `cone_with` is one step of it. Key properties:
   `seen_pairs` dedupes wires on the `(min,max)` pin pair, `visited` gates only the next
   hop, and — the load-bearing one — `stubs` is shared, so expanding a net's fan-in and
   then its fan-out re-uses one stub as a junction instead of drawing the net twice.
+- Under `GateLevel` a dissolved block directly below the design top is crossed, not drawn:
+  its gates carry the trace, and what they leave out (the variable index of a select, a
+  branch that is a bare signal, a call argument) is wired across the block (#330).
 - `ConeLimits { depth, fanout, boxes }` caps the walk **visibly**, via `SchPort.more` and
   `SchematicGraph.truncated` — never silently. `TraceStep.fanout` overrides the shared
   `fanout` for one step (backing the "N more…" badge) and is deliberately **not** clamped
