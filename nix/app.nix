@@ -88,7 +88,7 @@ rustPlatform.buildRustPackage {
   buildFeatures = [ "tauri/custom-protocol" ];
 
   # The app crate is a thin shell over svxprobe-gui, which core's `checks.test`
-  # already covers; there are no tests here to run.
+  # already covers; app.yml runs the shell's own command tests.
   doCheck = false;
 
   # The crate declares no [[bin]], so cargo emits `hdl-schemview-app`.

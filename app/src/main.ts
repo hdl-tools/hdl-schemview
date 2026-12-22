@@ -160,14 +160,17 @@ interface ViewState {
   scrollTop: number;
 }
 
+interface CachedSource {
+  lines: string[];
+  lineStarts: number[];
+  nameRefs?: NameRefDto[];
+}
+
 const state = {
   graph: null as SchematicGraph | null,
   stack: [] as ScopeFrame[],
   selected: null as number | null,
-  source: new Map<
-    number,
-    { lines: string[]; lineStarts: number[]; nameRefs?: NameRefDto[] }
-  >(),
+  source: new Map<number, CachedSource>(),
   // The RTL pane's last render args (#225), so toggling semantic coloring in Settings
   // can re-render the source in place. Null until a source is shown.
   sourceView: null as { file: number; line: number; endLine?: number } | null,
@@ -363,6 +366,20 @@ function syncLoadMode() {
 // traceGen / schemGen.
 let designGen = 0;
 
+// Run `work` unless a load or trace swap of this window is already running: each of them
+// ends by rebuilding the panes, which only fits what it loaded itself (#337). The two
+// buttons are disabled meanwhile, which also stops the auto-load (#136) racing a click.
+async function loadExclusively(work: () => Promise<void>) {
+  const buttons = ["load", "load-trace"].map((id) => $(id) as HTMLButtonElement);
+  if (buttons.some((b) => b.disabled)) return;
+  for (const b of buttons) b.disabled = true;
+  try {
+    await work();
+  } finally {
+    for (const b of buttons) b.disabled = false;
+  }
+}
+
 // Drop what describes the design just replaced (#325). File numbers and node ids are
 // reused between designs, so anything kept here would silently pair old text with the new
 // model. Called only once the backend has swapped designs: a failed load leaves the old
@@ -388,11 +405,6 @@ async function load() {
   const trace = (($("trace") as HTMLInputElement).value || "").trim();
   const srcRoot = (($("srcroot") as HTMLInputElement).value || ".").trim();
   const excluded = loadExcluded();
-  // Elaboration can take seconds; block re-entry until this load settles — the
-  // disabled flag also guards against the auto-load (#136) racing a manual click.
-  const button = $("load") as HTMLButtonElement;
-  if (button.disabled) return;
-  button.disabled = true;
   try {
     let top: string;
     if (loadMode() === "filelist") {
@@ -456,8 +468,6 @@ async function load() {
     await setScope(top, top);
   } catch (e) {
     log("error", `load failed: ${e}`);
-  } finally {
-    button.disabled = false;
   }
 }
 
@@ -480,13 +490,15 @@ async function setScope(path: string, label: string, push = true) {
     applyModeButtons();
     showTruncation(false);
   }
+  const gen = designGen;
   let graph: SchematicGraph;
   try {
     graph = await api.scopeGraph(path, undefined, currentProjection());
   } catch (e) {
-    log("error", `could not show ${label}: ${e}`);
+    if (gen === designGen) log("error", `could not show ${label}: ${e}`);
     return;
   }
+  if (gen !== designGen) return; // a load overtook this jump
   state.graph = graph;
   if (push) state.stack.push({ path, label });
   renderBreadcrumb();
@@ -703,19 +715,9 @@ function renderSignalList(sigs: SignalEntry[]) {
   }
 }
 
-// A picker click is the existing append path: resolve the model path against this
-// window's session, then hand the WaveLink to addToWaveform — same dedupe, enum map,
-// lane order and tab reveal as the right-click menu. Null context, like
-// appendResolved/loadTraceOnly: the path is absolute and canonical.
+// A picker click is the same append as the right-click menu's.
 async function pickSignal(path: string) {
-  try {
-    const r = await api.probeNode(path, null, sid);
-    if (r) await addToWaveform(r.wave, path);
-  } catch (e) {
-    log("error", `probe failed: ${e}`);
-    return;
-  }
-  renderSignalList(pickerSigs); // refresh the "added" marks
+  if (await addToWaveform(path)) renderSignalList(pickerSigs); // refresh the "added" marks
 }
 
 // -- schematic signal-tracing palette (#219) --------------------------------
@@ -3308,33 +3310,20 @@ async function handleSelection(sel: Selection) {
       if (schemMode === "trace") await startTrace(sel.resp.anchor.path, "inout");
       else await showInSchematic(sel.resp.anchor);
     }
-    if (owns("waveform")) await appendResolved(sel.resp);
+    if (owns("waveform")) await addToWaveform(sel.resp.anchor.path);
   }
 }
 
-// Append a cross-probed signal to *this* window's waveform, resolved against its own
-// trace (#170). A waveform pop-out may hold a different trace than the origin window,
-// so the origin's `signal_ref` isn't portable — re-resolve by the model node path
-// (the single source of truth); a signal absent from this trace simply adds no lane.
-async function appendResolved(resp: ProbeResponse) {
-  if (sid === undefined) {
-    // main / default session already resolved this response against its own trace.
-    await addToWaveform(resp.wave, resp.anchor.path);
-    return;
-  }
-  try {
-    const local = await api.probeNode(resp.anchor.path, null, sid);
-    if (local?.wave) await addToWaveform(local.wave, resp.anchor.path);
-  } catch (e) {
-    log("error", `probe failed: ${e}`);
-  }
-}
+// Counts source jumps, so that one whose file was slow to read can't finish over a newer.
+let sourceJump = 0;
 
 // Show a cross-probe result in the source pane (jump to its location, if any) and
 // list any ambiguous alternatives. Waveform display is now an explicit, additive
 // action (the menu's "Append to waveform"), so it is no longer touched here.
 async function showInSource(resp: ProbeResponse) {
   const gen = designGen;
+  const jump = ++sourceJump;
+  const overtaken = () => gen !== designGen || jump !== sourceJump; // by a load or a newer jump
   // Route each location to the pane matching its file language (#159): the RTL node's
   // location → the Source pane, its mapped C/C++ counterpart → the C source pane. The
   // backend puts the RTL loc in `source` and its C counterpart in `mapped_source`, but
@@ -3350,17 +3339,16 @@ async function showInSource(resp: ProbeResponse) {
     } catch (e) {
       log("warn", `source unavailable: ${e}`);
     }
-    if (gen !== designGen) return; // a load overtook this jump
+    if (overtaken()) return;
   }
   if (c) {
     revealCTab();
     try {
-      await renderSourceInto(CSRC_PANE, c.file, c.line, c.end_line);
-      syncCFileSelect(c.file);
+      if (await renderSourceInto(CSRC_PANE, c.file, c.line, c.end_line)) syncCFileSelect(c.file);
     } catch (e) {
       log("warn", `C source unavailable: ${e}`);
     }
-    if (gen !== designGen) return;
+    if (overtaken()) return;
     if (!rtl) activateTab("csrc-pane"); // a C-only probe → show the C pane
   }
   renderPicker(resp);
@@ -3374,28 +3362,39 @@ interface SourcePane {
    *  only — the model never parses C, so it carries no name refs (ADR 0006). */
   semantic: boolean;
   setCtx: (ctx: { file: number; lineStarts: number[] } | null) => void;
+  /** Counts renders: the last one asked for wins, whichever file is read first (#337). */
+  gen: number;
 }
 const RTL_PANE: SourcePane = {
   hostId: "source",
   semantic: true,
   setCtx: (c) => (sourceCtx = c),
+  gen: 0,
 };
 const CSRC_PANE: SourcePane = {
   hostId: "csrc",
   semantic: false,
   setCtx: (c) => (csrcCtx = c),
+  gen: 0,
 };
 
 // Render a source file's lines into `pane`, highlighting `line..=endLine`. File ids are
 // unique design-wide, so the `state.source` cache holds both RTL and C files with no
 // collision; only the host + click-context differ between the two panes. They are *not*
 // unique across designs, so a render whose fetch a load overtook is dropped (#325).
-async function renderSourceInto(pane: SourcePane, file: number, line: number, endLine?: number) {
+// Returns whether it drew.
+async function renderSourceInto(
+  pane: SourcePane,
+  file: number,
+  line: number,
+  endLine?: number,
+): Promise<boolean> {
   const gen = designGen;
+  const paneGen = ++pane.gen;
   let cached = state.source.get(file);
   if (!cached) {
     const text = await api.sourceText(file);
-    if (gen !== designGen) return;
+    if (gen !== designGen) return false;
     const lines = text.split(/\r\n|\r|\n/);
     // Byte offset of each line start, read from the RAW text (a CRLF terminator counts
     // as its true two bytes). Only the source-click path (`offsetAt`) uses these now —
@@ -3413,8 +3412,20 @@ async function renderSourceInto(pane: SourcePane, file: number, line: number, en
   // --name-refs. A failure degrades to lexical rendering — never blocks the source.
   if (pane.semantic && cached.nameRefs === undefined) {
     cached.nameRefs = await api.nameRefs(file).catch(() => []);
-    if (gen !== designGen) return;
+    if (gen !== designGen) return false;
   }
+  if (paneGen !== pane.gen) return false; // overtaken by a newer render
+  drawSource(pane, cached, file, line, endLine);
+  return true;
+}
+
+function drawSource(
+  pane: SourcePane,
+  cached: CachedSource,
+  file: number,
+  line: number,
+  endLine?: number,
+) {
   const { lines, lineStarts } = cached;
   pane.setCtx({ file, lineStarts });
   // Remember the RTL pane's view so the Settings toggle can re-render in place.
@@ -4520,6 +4531,7 @@ async function showInSchematic(anchor: NodeRef) {
   // Reveal + focus the schematic tab first, so it renders into a sized pane (a
   // hidden 0-width host would fit wrong) and scrollIntoView lands correctly (#99).
   activateTab("schematic-pane");
+  const gen = designGen;
   const segs = anchor.path.split(".");
   for (let n = segs.length; n >= 1; n--) {
     const scopePath = segs.slice(0, n).join(".");
@@ -4529,6 +4541,7 @@ async function showInSchematic(anchor: NodeRef) {
     } catch {
       continue; // not a navigable scope — walk up
     }
+    if (gen !== designGen) return; // a load overtook this jump
     rememberCurrentView();
     state.stack = scopeFrames(scopePath);
     state.graph = graph;
@@ -4556,16 +4569,43 @@ async function showInSchematic(anchor: NodeRef) {
   }
 }
 
+// This pane's appends and trace swaps run one at a time (#337). A `signal_ref` only
+// means something in the trace it was probed in, so a swap may not fall between an
+// append's probe and its values, nor an append into a swap that is re-resolving lanes.
+let waveTurn: Promise<unknown> = Promise.resolve();
+function inWaveTurn(work: () => Promise<void>): Promise<void> {
+  const turn = waveTurn.then(work);
+  waveTurn = turn.catch(() => {});
+  return turn;
+}
+
+// Append the signal at `path` to *this* window's waveform. Always resolved here, against
+// this window's own trace: a pop-out may hold a different one than the window the signal
+// was picked in (#170), and a swap may have changed it since. Returns false if that failed.
+async function addToWaveform(path: string): Promise<boolean> {
+  const gen = designGen;
+  try {
+    await inWaveTurn(async () => {
+      // Null context: the path is absolute and canonical.
+      const r = await api.probeNode(path, null, sid);
+      if (r) await addLane(r.wave, path, gen);
+    });
+    return true;
+  } catch (e) {
+    log("error", `probe failed: ${e}`);
+    return false;
+  }
+}
+
 // Append the signal as a new waveform lane; a no-op when the object has no trace
 // signal. Lanes stack in append order (#15). Deduped by default (`isShown`) — a
 // picker/schematic re-click of an already-pinned signal is a no-op — while the name
 // cell's "Add another view" (#179) deliberately bypasses this to stack a second lane.
-async function addToWaveform(wave: WaveLink, path?: string) {
+async function addLane(wave: WaveLink, path: string, gen: number) {
   if (!wave.in_trace) return;
-  const shown = () => isShown(laneList(), path, wave.signal_ref);
-  if (shown()) return;
+  if (isShown(laneList(), path, wave.signal_ref)) return;
   const values = await api.signalValues(wave.signal_ref, sid);
-  if (shown()) return; // a second click while the values were on their way (#340)
+  if (gen !== designGen) return; // asked for in the design a load replaced
   // Enum-typed signals carry a value→name map; show the state name by default.
   const enumMap = wave.enum_map
     ? new Map(wave.enum_map.map((m) => [m.value, m.name]))
@@ -4650,8 +4690,10 @@ function initSettings() {
   names.checked = loadSemanticNames();
   names.addEventListener("change", () => {
     saveSemanticNames(names.checked);
+    // Drawn directly: a render would supersede a jump whose file is still being read.
     const v = state.sourceView;
-    if (v) void renderSourceInto(RTL_PANE, v.file, v.line, v.endLine);
+    const cached = v && state.source.get(v.file);
+    if (cached) drawSource(RTL_PANE, cached, v.file, v.line, v.endLine);
   });
 }
 
@@ -4809,6 +4851,13 @@ async function initDetached(pane: DetachablePane) {
   setupWaveInteraction();
   setupResizeRedraw();
   activateTab("wave-pane");
+  // In turn: a signal sent to this pane, or a trace swap, waits until the pane has its
+  // session and its lanes.
+  await inWaveTurn(restoreWavePane);
+}
+
+// Load a waveform pop-out's own session and restore the lanes it was seeded with.
+async function restoreWavePane() {
   const snap = decodeWave(localStorage.getItem(detachWaveKey(selfLabel)));
   state.loaded = snap?.load ?? null;
   // Boot this pane's own backend session on the same design main loaded (#170), so
@@ -4834,7 +4883,7 @@ async function initDetached(pane: DetachablePane) {
     if (snap.waveUnit) state.waveUnit = snap.waveUnit;
   }
   // This pane's own trace picker (#170) — swaps only this pane's trace.
-  $("load-trace").addEventListener("click", () => void loadTraceOnly());
+  $("load-trace").addEventListener("click", () => void loadExclusively(loadTraceOnly));
   syncUnitSelect();
   loadColWidths();
   renderWaves(); // the lanes' names; their values can take seconds
@@ -4936,6 +4985,13 @@ async function loadTraceOnly() {
     return;
   }
   if (!picked) return; // cancelled
+  const next: LoadSpec = { ...spec, trace: picked };
+  await inWaveTurn(() => swapTrace(next));
+}
+
+// Swap this window's session to `next.trace`, then bring the pane in line with it.
+async function swapTrace(next: LoadSpec) {
+  const picked = next.trace;
   log("info", `loading trace ${picked}…`);
   try {
     // Swap only the trace (#176): the design is unchanged, so this skips the model
@@ -4946,14 +5002,12 @@ async function loadTraceOnly() {
     return;
   }
   clearNotices(); // what they say is about the trace just replaced
-  state.loaded = { ...spec, trace: picked }; // what a pop-out starts on from here
-  try {
-    state.timescale = await api.traceTimescale(sid);
-  } catch {
-    state.timescale = null;
-  }
-  state.waveUnit = defaultDisplayUnit(state.timescale);
+  state.loaded = next; // what a pop-out starts on from here
+  const timescale = await api.traceTimescale(sid).catch(() => null);
   await refetchLanes(() => true); // grouping survives the swap (#182)
+  closeContextMenu(); // its lane may be gone
+  state.timescale = timescale;
+  state.waveUnit = defaultDisplayUnit(timescale);
   normalizeWaveGroups(); // prune groups the swap emptied; keep the trailing empty
   state.waveView = null;
   state.markers = { a: null, b: null };
@@ -5001,7 +5055,7 @@ async function init() {
   ($("trace") as HTMLInputElement).value =
     "../../fixtures/picorv32_soc/traces/picorv32_soc.fst";
   ($("srcroot") as HTMLInputElement).value = "../..";
-  $("load").addEventListener("click", load);
+  $("load").addEventListener("click", () => void loadExclusively(load));
   $("load-mode").addEventListener("change", syncLoadMode);
   syncLoadMode();
   // The single cross-pane coordination path (#18): right-click/tree handlers
@@ -5036,7 +5090,7 @@ async function init() {
   $("pop-waveform").addEventListener("click", () => void popOut("waveform"));
   // Swap main's own trace without re-entering the toolbar's design load (#170); the
   // same button in a pop-out swaps only that pane's trace.
-  $("load-trace").addEventListener("click", () => void loadTraceOnly());
+  $("load-trace").addEventListener("click", () => void loadExclusively(loadTraceOnly));
   renderWaves(); // show the empty-state "(no signals)" list until a trace is added
   // Source left-click re-highlight (#163) + right-click menu (#19).
   $("source").addEventListener("click", onSourceClick);
@@ -5077,7 +5131,7 @@ async function init() {
     ($("trace") as HTMLInputElement).value = startup.trace;
     ($("srcroot") as HTMLInputElement).value = startup.src_root;
     syncLoadMode();
-    await load();
+    await loadExclusively(load);
   }
 }
 

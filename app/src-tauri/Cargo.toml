@@ -43,3 +43,10 @@ scale-bench = { path = "../../core/crates/scale-bench", optional = true, default
     "synth",
     "golden",
 ] }
+
+[dev-dependencies]
+# `test` has the mock runtime: the command tests need an app, but no window.
+tauri = { version = "2", features = ["test"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2" # file leases, which make a test's file slow to open

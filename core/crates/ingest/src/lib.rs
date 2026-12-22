@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
@@ -218,16 +220,27 @@ fn serialize_and_write(cache: &Path, archive: &CacheArchive) -> Result<()> {
 /// Write `bytes` to `cache` via a temp file + rename, so a crash mid-write can't
 /// leave a truncated archive resident (a later run would reject it, but this
 /// avoids the churn). Shared by the model cache and the wave_index cache (#153).
+///
+/// Every write has a temp file of its own: two windows or two running apps can write the
+/// same cache at once, and none of them should wait for another's slow disk (#337).
 fn write_bytes_atomic(cache: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic(cache, |tmp| fs::write(tmp, bytes))
+}
+
+fn write_atomic(cache: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> Result<()> {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = cache.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating cache dir {}", dir.display()))?;
     }
     let mut tmp = cache.as_os_str().to_owned();
-    tmp.push(".tmp");
+    let n = WRITES.fetch_add(1, Ordering::Relaxed);
+    tmp.push(format!(".{}-{n}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, bytes).with_context(|| format!("writing cache {}", tmp.display()))?;
-    fs::rename(&tmp, cache).with_context(|| format!("finalizing cache {}", cache.display()))?;
-    Ok(())
+    let done = write(&tmp).and_then(|()| fs::rename(&tmp, cache));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp); // no later write would reuse the name
+    }
+    done.with_context(|| format!("writing cache {}", cache.display()))
 }
 
 /// Self-describing cache: a version + staleness header, checked on the archived
@@ -967,6 +980,41 @@ mod tests {
         let d2 = from_path(&model).unwrap();
         assert_eq!(d2.nodes().len(), 3, "stale cache rebuilt from new JSON");
         assert_eq!(d2.nodes_at_path("t.b"), &[2]);
+    }
+
+    // Two windows can load the same model, or traces of the same name, at once (#337).
+    #[test]
+    fn a_cache_write_is_independent_of_one_still_running() {
+        let dir = scratch("overlapping-writes");
+        let cache = dir.join("shared.rkyv");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slow = cache.clone();
+        std::thread::spawn(move || {
+            write_atomic(&slow, |tmp| {
+                fs::write(tmp, b"slow, first half")?;
+                write_bytes_atomic(&slow, b"quick").unwrap();
+                assert_eq!(fs::read(&slow)?, b"quick");
+                let mut file = File::options().append(true).open(tmp)?;
+                io::Write::write_all(&mut file, b", second half")
+            })
+            .unwrap();
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("neither write should fail or wait for the other");
+        assert_eq!(fs::read(&cache).unwrap(), b"slow, first half, second half");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp file left");
+    }
+
+    #[test]
+    fn a_failed_cache_write_leaves_no_temp_file() {
+        let dir = scratch("failed-write");
+        let full = write_atomic(&dir.join("c.rkyv"), |tmp| {
+            fs::write(tmp, b"half")?;
+            Err(io::Error::other("disk full"))
+        });
+        assert!(full.is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     // --- wave_index cache (#153) ---

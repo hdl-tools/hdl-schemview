@@ -65,6 +65,8 @@ cargo run --bin svxprobe -- match \
 # Frontend (from app/) — if you touched app/. Both are enforced by app.yml.
 npm run build
 npm test
+# …and the shell's command tests, if you touched app/src-tauri (needs app/dist from the build)
+(cd src-tauri && cargo test --lib)
 
 # Python harness (from elaborate/) — if you touched elaborate/
 uv run ruff check .

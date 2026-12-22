@@ -329,9 +329,8 @@ Two CSS constraints that were bugs:
 tree column precisely so every pop-out inherits it with no `body.detached` grid surgery.
 
 `initPicker` builds the pane's tree via `createTree` on `state.top`; `pickSignal` is
-`probeNode(path, null, sid)` → the **existing** `addToWaveform`, so dedupe, enum maps, lane
-order and tab reveal are unchanged. A signal absent from the pane's trace is **dimmed and
-inert, not pruned**.
+the **existing** `addToWaveform(path)`, so dedupe, enum maps, lane order and tab reveal are
+unchanged. A signal absent from the pane's trace is **dimmed and inert, not pruned**.
 
 The picker's tree deliberately does *not* `jumpToScope` — that broadcasts, and would drive
 main's schematic from a pop-out. After a trace swap the design is unchanged, so the tree is
@@ -381,6 +380,21 @@ bumps `designGen`, which a source fetch or source right-click checks after each 
 an answer that belongs to the replaced design is dropped. A **failed** load resets nothing:
 the backend replaces its session only on success, so the old design is still the one being
 queried.
+
+**The window stays live during a load.** A model, a trace or a source file is read in the
+background, so the user can act in between and answers can arrive out of order:
+
+- `loadExclusively` allows a window one load or trace swap at a time, and disables both
+  buttons meanwhile.
+- `inWaveTurn` runs a pane's appends and trace swaps one after the other, because a
+  `signal_ref` is only valid in the trace it was probed in. For the same reason
+  `addToWaveform` always looks the signal up by its path. What a waveform pop-out is sent
+  waits here too until its session is loaded and its lanes have their values.
+- `refetchLanes` first fetches all new values, by path, and then changes the lanes in one
+  step. Lanes the user moved, removed or cloned meanwhile stay that way. A swap then closes
+  any open menu, because its lane may be gone.
+- `SourcePane.gen` and `sourceJump` drop a source render or jump when a newer one was asked
+  for while its file was being read.
 
 **Highlighting is by line number, not byte offset.** `SourceLoc` carries `line` and
 `end_line`, and `highlightLineRange` lights `line..=end_line`, so Show-in-source lands on

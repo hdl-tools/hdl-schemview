@@ -12,9 +12,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::Arc;
 
-use svxprobe_matcher::{run_match, MatchOptions, MatchReport};
-use svxprobe_model::{Design, Node, NodeId, NodeKind, Range, WaveSignalRef};
+use svxprobe_matcher::{match_signals, MatchOptions, MatchReport};
+use svxprobe_model::{Design, Node, NodeId, NodeKind, Range, WaveIndex, WaveSignalRef};
 use svxprobe_wave::{LoadedWave, WaveVar};
 
 /// An equivalence set of nodes for one logical object, with the primary `anchor`.
@@ -64,33 +65,34 @@ pub fn match_opts_hash(opts: &MatchOptions) -> u64 {
     h.finish()
 }
 
-/// The cross-probe engine over a matched design + loaded trace.
-pub struct CrossProbe {
-    design: Design,
+/// A trace matched against a design: everything in a [`CrossProbe`] that depends on the
+/// trace. Made from a shared design, so it can be built while a `CrossProbe` keeps
+/// answering for the previous trace, and then swapped in (#337).
+pub struct TraceMatch {
+    wave_index: WaveIndex,
     var_by_ref: HashMap<u32, WaveVar>,
     ref_by_name: HashMap<String, u32>,
-    context: Option<NodeId>,
     /// The match run's diagnostics — `None` when the `wave_index` was restored
     /// from the persisted cache instead of matched (#153), which carries no report.
     report: Option<MatchReport>,
 }
 
-impl CrossProbe {
-    /// Build the engine: run the matcher to populate `wave_index`, then capture
-    /// the trace's var table for name/ref lookups.
-    pub fn build(mut design: Design, wave: &LoadedWave, opts: &MatchOptions) -> Self {
+impl TraceMatch {
+    /// Match `wave` against `design`.
+    pub fn new(design: &Design, wave: &LoadedWave, opts: &MatchOptions) -> Self {
         let signals = wave.signals();
-        let report = run_match(&mut design, &signals, opts);
-        Self::assemble(design, wave, Some(report))
+        let (wave_index, report) = match_signals(design, &signals, opts);
+        Self::assemble(wave_index, signals, Some(report))
     }
 
-    /// Like [`build`](Self::build), but reuses a persisted `wave_index` when a
-    /// fresh cache exists for `(model, trace, opts)` — skipping the ~O(signals ×
-    /// path_len) matcher pass, the dominant per-launch cost once the model parse
-    /// is cached (#21). On a miss it matches as normal and best-effort persists
-    /// the result. `model`/`trace` are the on-disk paths that key the cache.
-    pub fn build_cached(
-        mut design: Design,
+    /// Like [`new`](Self::new), but reuses a persisted `wave_index` when a fresh cache
+    /// exists for `(model, trace, opts)` — skipping the ~O(signals × path_len) matcher
+    /// pass, the dominant per-launch cost once the model parse is cached (#21). On a miss
+    /// it matches as normal and best-effort persists the result, so swapping back and
+    /// forth between traces pays the matcher only once per trace. `model`/`trace` are the
+    /// on-disk paths that key the cache.
+    pub fn new_cached(
+        design: &Design,
         wave: &LoadedWave,
         opts: &MatchOptions,
         model: &Path,
@@ -98,112 +100,98 @@ impl CrossProbe {
     ) -> Self {
         let opts_hash = match_opts_hash(opts);
         if let Some(pairs) = svxprobe_ingest::try_load_wave_index(model, trace, opts_hash) {
-            design.wave_index = svxprobe_model::WaveIndex::from_pairs(
-                pairs.into_iter().map(|(n, s)| (n, WaveSignalRef(s))),
-            );
-            return Self::assemble(design, wave, None);
+            let wave_index =
+                WaveIndex::from_pairs(pairs.into_iter().map(|(n, s)| (n, WaveSignalRef(s))));
+            return Self::assemble(wave_index, wave.signals(), None);
         }
         // Miss: run the matcher, then persist the resolved pairs (best-effort — a
         // cache-write failure must not fail the load).
-        let signals = wave.signals();
-        let report = run_match(&mut design, &signals, opts);
-        let pairs: Vec<(u32, u64)> = design.wave_index.pairs().map(|(n, s)| (n, s.0)).collect();
+        let matched = Self::new(design, wave, opts);
+        let pairs: Vec<(u32, u64)> = matched.wave_index.pairs().map(|(n, s)| (n, s.0)).collect();
         let _ = svxprobe_ingest::write_wave_index(model, trace, opts_hash, &pairs);
-        Self::assemble(design, wave, Some(report))
+        matched
     }
 
-    /// Re-match the (unchanged) design against a different trace, in place (#176).
-    /// The design is the invariant — only the trace and its matching change — so a
-    /// waveform pane's "Load trace…" (#170) can swap traces without re-ingesting the
-    /// model or re-running the elaboration harness.
-    ///
-    /// The previous trace's `wave_index` is dropped first: [`run_match`] only ever
-    /// *inserts*, so a leftover mapping would keep resolving nodes to signal refs of
-    /// the old trace — refs the new one may not have, or may have given to a
-    /// different signal.
-    pub fn rematch(&mut self, wave: &LoadedWave, opts: &MatchOptions) {
-        self.design.wave_index = svxprobe_model::WaveIndex::default();
-        let signals = wave.signals();
-        let report = run_match(&mut self.design, &signals, opts);
-        self.reindex(wave);
-        self.report = Some(report);
-        // `context` is a NodeId into the (unchanged) design, so it stays valid.
-    }
-
-    /// Like [`rematch`](Self::rematch), but reuses a persisted `wave_index` when a
-    /// fresh cache exists for `(model, trace, opts)`, and persists the result on a
-    /// miss (#153) — so swapping back and forth between traces pays the matcher only
-    /// once per trace. `model`/`trace` are the on-disk paths that key the cache.
-    pub fn rematch_cached(
-        &mut self,
-        wave: &LoadedWave,
-        opts: &MatchOptions,
-        model: &Path,
-        trace: &Path,
-    ) {
-        let opts_hash = match_opts_hash(opts);
-        if let Some(pairs) = svxprobe_ingest::try_load_wave_index(model, trace, opts_hash) {
-            self.design.wave_index = svxprobe_model::WaveIndex::from_pairs(
-                pairs.into_iter().map(|(n, s)| (n, WaveSignalRef(s))),
-            );
-            self.reindex(wave);
-            self.report = None; // restored from cache — no match report
-            return;
-        }
-        // Miss: match, then persist the resolved pairs (best-effort — a cache-write
-        // failure must not fail the swap).
-        self.rematch(wave, opts);
-        let pairs: Vec<(u32, u64)> = self
-            .design
-            .wave_index
-            .pairs()
-            .map(|(n, s)| (n, s.0))
-            .collect();
-        let _ = svxprobe_ingest::write_wave_index(model, trace, opts_hash, &pairs);
-    }
-
-    /// Point the trace-side lookups at `wave`'s var table, dropping the previous
-    /// trace's.
-    fn reindex(&mut self, wave: &LoadedWave) {
-        let (var_by_ref, ref_by_name) = Self::var_tables(wave);
-        self.var_by_ref = var_by_ref;
-        self.ref_by_name = ref_by_name;
-    }
-
-    /// Capture the trace's var table (name/ref lookups) around an already-populated
-    /// `wave_index`. Shared by [`build`](Self::build) and
-    /// [`build_cached`](Self::build_cached).
-    fn assemble(design: Design, wave: &LoadedWave, report: Option<MatchReport>) -> Self {
-        let (var_by_ref, ref_by_name) = Self::var_tables(wave);
-        Self {
-            design,
-            var_by_ref,
-            ref_by_name,
-            context: None,
-            report,
-        }
-    }
-
-    /// The trace's var lookup tables: var-ref → var, and full name → var-ref.
-    fn var_tables(wave: &LoadedWave) -> (HashMap<u32, WaveVar>, HashMap<String, u32>) {
-        let signals = wave.signals();
+    /// Add the trace's var lookup tables: var-ref → var, and full name → var-ref.
+    fn assemble(wave_index: WaveIndex, signals: Vec<WaveVar>, report: Option<MatchReport>) -> Self {
         let mut var_by_ref = HashMap::with_capacity(signals.len());
         let mut ref_by_name = HashMap::with_capacity(signals.len());
         for s in signals {
             ref_by_name.insert(s.full_name.clone(), s.var_ref);
             var_by_ref.insert(s.var_ref, s);
         }
-        (var_by_ref, ref_by_name)
+        Self {
+            wave_index,
+            var_by_ref,
+            ref_by_name,
+            report,
+        }
+    }
+}
+
+/// The cross-probe engine over a matched design + loaded trace.
+pub struct CrossProbe {
+    /// Shared, so a new trace can be matched without holding on to the engine. Its own
+    /// `wave_index` is not used: `trace` holds the links.
+    design: Arc<Design>,
+    trace: TraceMatch,
+    context: Option<NodeId>,
+}
+
+impl CrossProbe {
+    /// Build the engine: match the trace, and capture its var table for name/ref lookups.
+    pub fn build(design: Design, wave: &LoadedWave, opts: &MatchOptions) -> Self {
+        let trace = TraceMatch::new(&design, wave, opts);
+        Self::assemble(design, trace)
+    }
+
+    /// Like [`build`](Self::build), but through the `wave_index` cache of
+    /// [`TraceMatch::new_cached`].
+    pub fn build_cached(
+        design: Design,
+        wave: &LoadedWave,
+        opts: &MatchOptions,
+        model: &Path,
+        trace: &Path,
+    ) -> Self {
+        let trace = TraceMatch::new_cached(&design, wave, opts, model, trace);
+        Self::assemble(design, trace)
+    }
+
+    fn assemble(design: Design, trace: TraceMatch) -> Self {
+        Self {
+            design: Arc::new(design),
+            trace,
+            context: None,
+        }
+    }
+
+    /// Switch to another trace of the same design (#176), and return the previous one.
+    /// `trace` must have been matched against [`shared_design`](Self::shared_design).
+    pub fn swap_trace(&mut self, trace: TraceMatch) -> TraceMatch {
+        // `context` is a NodeId into the (unchanged) design, so it stays valid.
+        std::mem::replace(&mut self.trace, trace)
     }
 
     pub fn design(&self) -> &Design {
         &self.design
     }
 
+    /// The design as a handle to match another trace against, while this engine stays in
+    /// use.
+    pub fn shared_design(&self) -> Arc<Design> {
+        Arc::clone(&self.design)
+    }
+
+    /// The node ↔ trace signal links of the current trace.
+    pub fn wave_index(&self) -> &WaveIndex {
+        &self.trace.wave_index
+    }
+
     /// The match run's diagnostics, or `None` if the `wave_index` was restored
     /// from cache (#153).
     pub fn report(&self) -> Option<&MatchReport> {
-        self.report.as_ref()
+        self.trace.report.as_ref()
     }
 
     pub fn set_context(&mut self, ctx: NodeId) {
@@ -220,7 +208,7 @@ impl CrossProbe {
 
     /// The trace variable for a wellen var-ref (name + signal-ref for loading).
     pub fn wave_var(&self, var_ref: u32) -> Option<&WaveVar> {
-        self.var_by_ref.get(&var_ref)
+        self.trace.var_by_ref.get(&var_ref)
     }
 
     fn path_of(&self, id: NodeId) -> &str {
@@ -464,7 +452,7 @@ impl CrossProbe {
     /// Resolve a waveform variable (by wellen var-ref) to a selection.
     pub fn from_wave(&self, var_ref: u32) -> Option<Resolution> {
         let nid = self
-            .design
+            .trace
             .wave_index
             .node_of(WaveSignalRef(var_ref as u64))?;
         Some(Resolution {
@@ -475,7 +463,7 @@ impl CrossProbe {
 
     /// Resolve a waveform signal by its full (trace) name.
     pub fn from_signal(&self, full_name: &str) -> Option<Resolution> {
-        let vr = *self.ref_by_name.get(full_name)?;
+        let vr = *self.trace.ref_by_name.get(full_name)?;
         self.from_wave(vr)
     }
 
@@ -498,9 +486,10 @@ impl CrossProbe {
         let order = std::iter::once(sel.anchor)
             .chain(sel.nodes.iter().copied().filter(|&n| n != sel.anchor));
         for nid in order {
-            if let Some(sig) = self.design.wave_index.signal_of(nid) {
+            if let Some(sig) = self.trace.wave_index.signal_of(nid) {
                 let var_ref = sig.0 as u32;
                 let full_name = self
+                    .trace
                     .var_by_ref
                     .get(&var_ref)
                     .map(|v| v.full_name.clone())
