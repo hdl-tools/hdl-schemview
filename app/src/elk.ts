@@ -17,6 +17,12 @@ export interface ElkPort {
   layoutOptions: Record<string, string>;
   x?: number;
   y?: number;
+  /**
+   * FF/latch pins only: the role this pin was placed as. ELK hands unknown keys
+   * back untouched, so the renderer draws the role the layout used instead of
+   * working it out a second time (#324).
+   */
+  ffRole?: FfRole;
 }
 export interface ElkChild {
   id: string;
@@ -100,21 +106,37 @@ export const isLogicKind = (k: string): boolean =>
 
 // --- inferred FF symbol ----------------------------------------------------
 export type FfRole = "clk" | "reset" | "enable" | "q" | "data";
-// Classify an FF/latch pin: Q on the east, then the model role fact (#59 — the
-// harness tags the clock, async-reset and latch-enable structurally), then
-// conventional names as a fallback for facts the model cannot state (a sync
-// reset or an FF clock-enable is indistinguishable from data structurally).
+// Classify an FF/latch's pins, one role per port in `ports` order: Q on the
+// east, then the model role fact (#59 — the harness tags the clock, async-reset
+// and latch-enable structurally), then conventional names as a fallback for facts
+// the model cannot state (a sync reset or an FF clock-enable is indistinguishable
+// from data structurally).
+//
+// Decided per box, not per pin, because the glyph has one wedge and one bubble
+// (#324): a tagged pin claims it, else the first scalar name match does (a bus is
+// never a clock or a reset), and every
+// further look-alike (`clk_div_sel`, `reset_val`, a second sync reset) is an
+// ordinary labelled input row.
 // The clock/reset conventions are FF-only: a level latch has neither concept
 // in the model, so a latch input merely *named* `clk_div`/`rst_n` stays data.
-export function ffRole(p: SchPort, kind: string = "FF"): FfRole {
-  if (p.side === "east") return "q";
-  if (p.role === "clk" || p.role === "reset" || p.role === "enable") return p.role;
-  if (kind === "FF") {
-    if (/(^|_)(clk|clock)/i.test(p.name)) return "clk";
-    if (/(^|_)(rst|reset)/i.test(p.name)) return "reset";
-  }
-  if (/(^|_)(en|ce|enable)($|_)/i.test(p.name)) return "enable";
-  return "data";
+export function ffRoles(ports: SchPort[], kind: string = "FF"): FfRole[] {
+  const claim = (role: "clk" | "reset", name: RegExp, taken = -1): number => {
+    const tagged = ports.findIndex((p) => p.side !== "east" && p.role === role);
+    if (tagged >= 0 || kind !== "FF") return tagged;
+    return ports.findIndex(
+      (p, i) =>
+        i !== taken && p.side !== "east" && !p.role && !p.width && name.test(p.name),
+    );
+  };
+  const clk = claim("clk", /(^|_)(clk|clock)/i);
+  const reset = claim("reset", /(^|_)(rst|reset)/i, clk);
+  return ports.map((p, i) => {
+    if (p.side === "east") return "q";
+    if (i === clk) return "clk";
+    if (i === reset) return "reset";
+    if (p.role === "enable" || /(^|_)(en|ce|enable)($|_)/i.test(p.name)) return "enable";
+    return "data";
+  });
 }
 export const FF_H = 46;
 export const FF_W = 56; // default FF box width
@@ -138,10 +160,12 @@ const FF_Q_BOT = 12; // bottom inset of the east output column
 // input label; height fits the input rows plus wedge, or the output column.
 // FIXED_POS so the renderer can match glyphs to ports.
 function storageChild(n: SchNode): ElkChild {
-  const by = (r: FfRole) => n.ports.filter((p) => ffRole(p, n.kind) === r);
-  const westPins = [...by("data"), ...by("enable")];
-  const reset = by("reset");
-  const clks = by("clk");
+  const roles = ffRoles(n.ports, n.kind);
+  const by = (r: FfRole) => n.ports.filter((_, i) => roles[i] === r);
+  const data = by("data");
+  const westPins = [...data, ...by("enable")];
+  const [reset] = by("reset");
+  const [clk] = by("clk");
   const qs = by("q");
   const rows = westPins.length;
 
@@ -155,20 +179,21 @@ function storageChild(n: SchNode): ElkChild {
     FF_LABEL_PAD + (wMax + eMax) * PIN_CH + (eMax ? FF_LABEL_PAD : 0) + FF_EAST_GAP,
   );
   // A latch has no wedge, so its last row only needs the plain top inset below it.
-  const bot = clks.length ? FF_CLK_ZONE : FF_TOP;
+  const bot = clk ? FF_CLK_ZONE : FF_TOP;
   const H = Math.max(
     FF_H,
     rows ? FF_TOP + (rows - 1) * FF_PITCH + bot : 0,
     // Tall enough to spread every output down the east wall at >= FF_Q_PITCH.
     qs.length > 1 ? FF_Q_TOP + (qs.length - 1) * FF_Q_PITCH + FF_Q_BOT : 0,
   );
-  const west = (id: number, y: number): ElkPort => ({
+  const west = (id: number, y: number, ffRole: FfRole): ElkPort => ({
     id: portId(id),
     width: 0,
     height: 0,
     x: 0,
     y,
     layoutOptions: { "elk.port.side": "WEST" },
+    ffRole,
   });
   const ports: ElkPort[] = [];
   // Outputs: one east pin each, spread down the right wall (a single output stays
@@ -182,19 +207,23 @@ function storageChild(n: SchNode): ElkChild {
       x: W,
       y: qs.length > 1 ? FF_Q_TOP + (span * i) / (qs.length - 1) : H / 2,
       layoutOptions: { "elk.port.side": "EAST" },
+      ffRole: "q",
     }),
   );
-  westPins.forEach((p, i) => ports.push(west(p.id, FF_TOP + i * FF_PITCH)));
-  for (const p of clks) ports.push(west(p.id, H - 11));
+  westPins.forEach((p, i) =>
+    ports.push(west(p.id, FF_TOP + i * FF_PITCH, i < data.length ? "data" : "enable")),
+  );
+  if (clk) ports.push(west(clk.id, H - 11, "clk"));
   // The async reset draws as a bubble under the box, dead-centre.
-  if (reset.length)
+  if (reset)
     ports.push({
-      id: portId(reset[0].id),
+      id: portId(reset.id),
       width: 0,
       height: 0,
       x: W / 2,
       y: H,
       layoutOptions: { "elk.port.side": "SOUTH" },
+      ffRole: "reset",
     });
 
   return {

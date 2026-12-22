@@ -7,7 +7,6 @@ import {
   CONTAINER_LABEL_H,
   CONTAINER_PAD,
   FF_LABEL_PAD,
-  ffRole,
   fitZoom,
   gatherBar,
   IFACE_CAP,
@@ -22,7 +21,7 @@ import {
   tieSuffix,
   trunkGroups,
 } from "./elk";
-import type { LabelGeom, LabelPlacement, Pt, TrunkGroup } from "./elk";
+import type { FfRole, LabelGeom, LabelPlacement, Pt, TrunkGroup } from "./elk";
 import type {
   Dir,
   NameRefDto,
@@ -2102,7 +2101,7 @@ function renderStorage(parent: SVGElement, c: any, node: SchNode, id: number) {
       stampProbe(el, sp, id);
       g.appendChild(el);
     };
-    const role = ffRole(sp, node.kind);
+    const role: FfRole = p.ffRole;
     if (role === "clk") {
       // Clock-edge wedge on the left wall: base flush to the wall, apex pointing
       // right into the box.
