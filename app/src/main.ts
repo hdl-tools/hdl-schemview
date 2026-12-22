@@ -15,6 +15,7 @@ import {
   labelGeometry,
   layout,
   MEM_LABEL_PAD,
+  memSize,
   nearestPin,
   nodeId,
   paneAxis,
@@ -2703,16 +2704,6 @@ function renderAssign(parent: SVGElement, c: any, node: SchNode, id: number) {
   parent.appendChild(g);
 }
 
-// Element bit-width of a memory from any of its data pins (`[31:0]` -> 32), for
-// the "depth×width" sublabel. `null` if no pin carries a width.
-function memWidth(node: SchNode): number | null {
-  for (const p of node.ports) {
-    const m = p.width?.match(/\[(\d+):(\d+)\]/);
-    if (m) return Math.abs(Number(m[1]) - Number(m[2])) + 1;
-  }
-  return null;
-}
-
 // A memory array (#112): an array-stack box — offset back-cards and word-row
 // dividers so it reads as a RAM, not a plain box or an FF — with addr/din inputs
 // labelled down the west wall, dout output(s) on the east, a depth×width
@@ -2770,15 +2761,15 @@ function renderMemory(parent: SVGElement, c: any, node: SchNode, id: number) {
   t.textContent = node.label;
   g.appendChild(t);
 
-  if (node.memDepth != null) {
-    const bits = memWidth(node);
+  const size = memSize(node);
+  if (size != null) {
     const s = document.createElementNS(SVGNS, "text");
     s.setAttribute("class", "box-sublabel" + selCls);
     s.setAttribute("x", String(W / 2));
     s.setAttribute("y", "24");
     s.setAttribute("text-anchor", "middle");
     s.style.pointerEvents = "none";
-    s.textContent = bits ? `${node.memDepth}×${bits}` : `[0:${node.memDepth - 1}]`;
+    s.textContent = size;
     g.appendChild(s);
   }
 

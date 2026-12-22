@@ -317,6 +317,19 @@ describe("loading a design over another (#325)", () => {
     expect($("schematic").querySelector(".sel")).toBeNull();
   });
 
+  it("labels a memory with its depth and word width (#346)", async () => {
+    const ports = [
+      { id: 71, name: "rs1", side: "west", role: "addr", width: "[4:0]" },
+      { id: 72, name: "rd", side: "west", role: "din", width: "[7:0]" },
+    ];
+    const ram = { id: 7, kind: "Memory", label: "regs", path: "top.regs", expandable: false, ports };
+    const nodes = [{ ...ram, memDepth: 32, memWidth: 64 }];
+    api.scopeGraph.mockImplementation(async (root: string) => ({ root, nodes, edges: [] }));
+    await load();
+    const size = () => $("schematic").querySelector(".box-sublabel")?.textContent;
+    await vi.waitFor(() => expect(size()).toBe("32×64"));
+  });
+
   it("does not replay the previous design's trace steps", async () => {
     $("mode-trace").click();
     await showInSchematic(probe(0, "top.s"));

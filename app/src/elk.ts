@@ -430,6 +430,13 @@ const MEM_TOP = 16; // top band reserved for the name + depth sublabel
 const MEM_ROW = 18; // vertical pitch between pin rows
 const MEM_BOT = 10; // bottom inset below the last pin row
 
+// The size drawn under a memory's name: `32×32`, or `[0:31]` when the model does not say
+// how wide a word is. A pin can't tell: it is a whole signal, which may be wider (#346).
+export function memSize(n: SchNode): string | null {
+  if (n.memDepth == null) return null;
+  return n.memWidth != null ? `${n.memDepth}×${n.memWidth}` : `[0:${n.memDepth - 1}]`;
+}
+
 // A memory array: addr/din inputs down the west wall, dout output(s) on the east
 // wall, sized to fit the pin (role) labels and the title/depth band. The array
 // motif (stacked back-cards, word-row dividers, INIT badge) is decoration drawn
@@ -444,7 +451,7 @@ function memoryChild(n: SchNode): ElkChild {
   const wMax = west.reduce((m, p) => Math.max(m, roleLen(p)), 0);
   const eMax = east.reduce((m, p) => Math.max(m, roleLen(p)), 0);
   const rows = Math.max(west.length, east.length, 1);
-  const titleLen = Math.max(n.label.length, n.memDepth ? String(n.memDepth).length + 4 : 0);
+  const titleLen = Math.max(n.label.length, memSize(n)?.length ?? 0);
   const W = Math.max(
     MEM_W,
     titleLen * TITLE_CH + 20,

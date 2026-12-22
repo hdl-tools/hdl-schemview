@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use svxprobe_model::{Design, Dir, NodeId, NodeKind};
 use svxprobe_schematic::{
-    cone, cone_with, scope_graph, scope_graph_with, trace_graph, ConeLimits, PinRole, Projection,
-    SchNode, SchematicGraph, Side, TraceStep,
+    cone, cone_with, module_of, pin_width, scope_graph, scope_graph_with, trace_graph, ConeLimits,
+    PinRole, Projection, SchNode, SchematicGraph, Side, TraceStep,
 };
 
 fn design() -> Design {
@@ -35,7 +35,6 @@ fn scope_graph_has_boxes_and_wires() {
         "core pins"
     );
 
-    // Module type is recovered from the defining file's basename (picorv32.v).
     assert_eq!(core.module.as_deref(), Some("picorv32"), "core module type");
 
     // A bus pin carries its declared bit-range; a scalar pin has none.
@@ -681,6 +680,11 @@ fn memory_array_is_a_box_with_addr_din_dout_pins() {
         ram.mem_depth,
         Some(512),
         "array depth from the unpacked dim"
+    );
+    assert_eq!(
+        ram.mem_width,
+        Some(32),
+        "bits per word from the element type"
     );
     assert_eq!(
         ram.init_source.as_deref(),
@@ -3781,5 +3785,123 @@ fn a_trace_from_an_open_port_draws_its_box() {
         let g = cone_with(&d, id(&d, "m.u.z"), dir, limits, Projection::ProcessLevel);
         let pins: Vec<&str> = g.nodes[0].ports.iter().map(|p| p.path.as_str()).collect();
         assert_eq!((g.nodes[0].path.as_str(), pins), ("m.u", vec!["m.u.z"]));
+    }
+}
+
+#[test]
+fn a_register_file_has_the_size_of_its_words_not_of_its_address() {
+    // `cpuregs` lists a 5-bit address pin before any data pin (#346).
+    let d = design();
+    let g = scope_graph(&d, "picorv32_soc.g_lane[0].core").expect("scope graph");
+    let regs = g.nodes.iter().find(|n| n.label == "cpuregs").unwrap();
+    assert_eq!(regs.ports[0].width.as_deref(), Some("[4:0]"));
+    assert_eq!((regs.mem_depth, regs.mem_width), (Some(32), Some(32)));
+}
+
+#[test]
+fn an_instance_shows_its_definition_not_the_file_that_holds_it() {
+    // Two modules in one file, `inv` written by a macro (#345, #346).
+    let golden = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/macro_calls/golden/hierarchy.json");
+    let d = svxprobe_ingest::from_path(golden).unwrap();
+    let g = scope_graph(&d, "macro_calls").expect("scope graph");
+    let modules: Vec<Option<&str>> = g
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Instance)
+        .map(|n| n.module.as_deref())
+        .collect();
+    assert_eq!(modules, [Some("inv"), Some("inv")]);
+}
+
+/// A design with one instance `u` that has `def_name`, and one signal `u.x`, whose fields
+/// are given as JSON. Its file is `many.sv`.
+fn one_signal(def_name: &str, signal: &str) -> Design {
+    let doc = one_signal_doc(def_name, signal);
+    svxprobe_ingest::from_slice(doc.as_bytes()).expect("the model ingests")
+}
+
+fn one_signal_doc(def_name: &str, signal: &str) -> String {
+    format!(
+        r#"{{"schema_version":1,"design":"u","files":[{{"id":0,"path":"rtl/many.sv"}}],
+            "nodes":[
+              {{"id":0,"kind":"Instance","name":"u","path":"u","parent":null,"children":[1],
+                "symbol_key":"u",{def_name}
+                "def_range":{{"file":0,"start":{{"line":1,"col":1,"offset":0}},
+                                       "end":{{"line":2,"col":1,"offset":9}}}}}},
+              {{"id":1,"kind":"Var","name":"x","path":"u.x","parent":0,"children":[],
+                "symbol_key":"u.x",{signal}}}],
+            "enums":{{"st_e":{{"width":2,"members":[]}},"one_e":{{"width":1,"members":[]}}}}}}"#
+    )
+}
+
+#[test]
+fn module_of_prefers_the_definition_name() {
+    let module = |def_name| {
+        let d = one_signal(def_name, r#""type":"logic""#);
+        module_of(&d, d.node(0).unwrap())
+    };
+    assert_eq!(module(r#""def_name":"dma","#).as_deref(), Some("dma"));
+    // A model from before the field still has a label, from the file name.
+    assert_eq!(module("").as_deref(), Some("many"));
+}
+
+#[test]
+fn pin_width_is_the_declared_range_or_the_whole_width() {
+    let width = |signal: &str| {
+        let d = one_signal("", signal);
+        pin_width(&d, d.node(1).unwrap())
+    };
+    #[rustfmt::skip]
+    let cases = [
+        // The declared range says all there is.
+        (r#""type":"logic""#, None),
+        (r#""type":"logic[31:2]""#, Some("[31:2]")),
+        (r#""type":"logic[0:7]""#, Some("[0:7]")),
+        (r#""type":"logic[31:2]$[0:3]","bit_width":30"#, Some("[31:2]")),
+        (r#""type":"logic[0:7]$[0:3]","bit_width":8"#, Some("[0:7]")),
+        // It says a part, or nothing.
+        (r#""type":"logic[1:0][7:0]","bit_width":16"#, Some("[15:0]")),
+        (r#""type":"struct packed{logic[6:0] a;logic b;}m.s$1","bit_width":8"#, Some("[7:0]")),
+        (r#""type":"p::pair_t[1:0]","bit_width":16"#, Some("[15:0]")),
+        (r#""type":"p::pair_t","bit_width":8"#, Some("[7:0]")),
+        (r#""type":"int","bit_width":32"#, Some("[31:0]")),
+        // The number of elements is not a bit range, even when it has the same size.
+        (r#""type":"p::pair_t$[0:7]","bit_width":8"#, Some("[7:0]")),
+        (r#""type":"logic$[0:3]","bit_width":1"#, None),
+        (r#""type":"union packed{logic[8:1] x;logic[7:0] y;}m.u$1","bit_width":8"#, Some("[7:0]")),
+        (r#""type":"union{logic[6:0] a;logic[31:0] b;}m.u$1""#, None),
+        // Models from before `bit_width`.
+        (r#""type":"logic[1:0][7:0]""#, Some("[1:0]")),
+        (r#""type":"reg[31:0]$[0:31]""#, Some("[31:0]")),
+        (r#""type":"st_e""#, Some("[1:0]")),
+        (r#""type":"one_e""#, None),
+        (r#""type":"p::pair_t""#, None),
+    ];
+    for (signal, expected) in cases {
+        assert_eq!(width(signal).as_deref(), expected, "{signal}");
+    }
+}
+
+#[test]
+fn an_older_model_states_the_word_width_in_the_type_or_not_at_all() {
+    let mem_width = |type_: &str| {
+        let fields = format!(r#""type":"{type_}$[0:3]","mem_depth":4"#);
+        let doc = one_signal_doc("", &fields).replace(r#""Var""#, r#""Memory""#);
+        let d = svxprobe_ingest::from_slice(doc.as_bytes()).unwrap();
+        let g = scope_graph(&d, "u").unwrap();
+        let memory = g.nodes.iter().find(|n| n.kind == NodeKind::Memory);
+        memory.expect("a memory box").mem_width
+    };
+    for (type_, expected) in [
+        ("logic[7:0]", Some(8)),
+        ("reg signed[0:8]", Some(9)),
+        ("bit[1:0][7:0]", Some(16)),
+        ("logic", Some(1)),
+        // The range counts bytes, and the member is not the whole struct.
+        ("p::byte_t[1:0]", None),
+        ("struct packed{logic[6:0] a;logic b;}m.s$1", None),
+    ] {
+        assert_eq!(mem_width(type_), expected, "{type_}");
     }
 }

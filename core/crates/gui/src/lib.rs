@@ -382,8 +382,8 @@ pub struct SignalEntry {
     /// backing `Var` above its `Port`, so a module port reports `Var` — that names
     /// the node a click actually selects, which is the point.
     pub kind: NodeKind,
-    /// Declared bit-range (`[31:0]`), enum width fallback included; `None` for a
-    /// scalar. Annotated by the schematic's own `pin_width`.
+    /// Bit-range (`[31:0]`), or `None` for a scalar. Annotated by the schematic's own
+    /// `pin_width`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<String>,
     /// Whether this session's trace carries the signal. False → the frontend dims the
@@ -752,7 +752,7 @@ impl Session {
             path: n.path.clone(),
             name: n.name.clone(),
             kind: n.kind,
-            width: pin_width(design, &n.type_),
+            width: pin_width(design, n),
             in_trace: matches!(self.cross.to_wave(&r.selection), WaveTarget::Linked { .. }),
         })
     }
