@@ -525,6 +525,22 @@ mod tests {
     use tauri::test::{mock_app, MockRuntime};
     use tauri::{App, AppHandle, Manager};
 
+    /// `app/src/types.ts` `Loaded`; `dto_samples.rs` in core checks the rest of the types.
+    #[test]
+    fn a_loaded_design_is_one_flat_object() {
+        let report = HarnessReport {
+            errors: 2,
+            messages: "x".into(),
+        };
+        let loaded = Loaded {
+            top: "soc".into(),
+            report,
+        };
+        let json = serde_json::to_value(loaded).unwrap();
+        let want = serde_json::json!({"top": "soc", "errors": 2, "messages": "x"});
+        assert_eq!(json, want);
+    }
+
     /// The clock's name in the fixture trace and in `write_vcd`'s. They differ, so an
     /// answer tells which trace it is for.
     const FST_CLK: &str = "tb.dut.clk";

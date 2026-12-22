@@ -828,6 +828,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "serde",
+ "serde_json",
  "svxprobe-ingest",
  "svxprobe-matcher",
  "svxprobe-model",

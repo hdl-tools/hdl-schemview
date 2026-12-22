@@ -2,10 +2,10 @@
 //! bidirectional source↔waveform, generate ambiguity via context + picker, and
 //! loud trace-misses.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use svxprobe_matcher::MatchOptions;
-use svxprobe_model::{NameClass, NodeId, NodeKind, WaveSignalRef};
+use svxprobe_model::{Design, NameClass, NodeId, NodeKind, WaveSignalRef};
 use svxprobe_xprobe::{CrossProbe, WaveTarget};
 
 fn fixture(rel: &str) -> String {
@@ -16,8 +16,13 @@ fn fixture(rel: &str) -> String {
         .into_owned()
 }
 
+/// A committed model, read without leaving a parse cache beside it (#352).
+fn design(rel: &str) -> Design {
+    svxprobe_ingest::from_vec(std::fs::read(fixture(rel)).unwrap()).unwrap()
+}
+
 fn build(ext: &str) -> CrossProbe {
-    let design = svxprobe_ingest::from_path(fixture("golden/hierarchy.json")).unwrap();
+    let design = design("golden/hierarchy.json");
     let wave =
         svxprobe_wave::LoadedWave::open(&fixture(&format!("traces/picorv32_soc.{ext}"))).unwrap();
     let opts = MatchOptions {
@@ -37,27 +42,54 @@ fn path_of(cp: &CrossProbe, id: NodeId) -> String {
 /// hit path (deserialize + `from_pairs`) was taken (#153).
 #[test]
 fn build_cached_uses_persisted_wave_index() {
-    let model = fixture("golden/hierarchy.json");
-    let trace = fixture("traces/picorv32_soc.vcd");
-    let opts = MatchOptions {
-        excluded_scopes: vec!["TOP".into(), "tb".into(), "soc_pkg".into()],
+    // Copies: the wrong cache must not end up beside the fixture, where the app and the
+    // GUI tests would use it (#352).
+    let dir = std::env::temp_dir().join(format!("svxprobe-xprobe-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (model, trace) = (dir.join("hierarchy.json"), dir.join("t.vcd"));
+    std::fs::copy(fixture("golden/hierarchy.json"), &model).unwrap();
+    std::fs::copy(fixture("traces/picorv32_soc.vcd"), &trace).unwrap();
+    let excluding = |scopes: &[&str]| MatchOptions {
+        excluded_scopes: scopes.iter().map(|s| s.to_string()).collect(),
         anchor: None,
     };
+    let opts = excluding(&["TOP", "tb", "soc_pkg"]);
 
     let opts_hash = svxprobe_xprobe::match_opts_hash(&opts);
-    svxprobe_ingest::write_wave_index(Path::new(&model), Path::new(&trace), opts_hash, &[(0, 999)])
-        .unwrap();
+    svxprobe_ingest::write_wave_index(&model, &trace, opts_hash, &[(0, 999)]).unwrap();
 
-    let design = svxprobe_ingest::from_path(&model).unwrap();
-    let wave = svxprobe_wave::LoadedWave::open(&trace).unwrap();
-    let cp = CrossProbe::build_cached(design, &wave, &opts, Path::new(&model), Path::new(&trace));
-
+    let wave = svxprobe_wave::LoadedWave::open(trace.to_str().unwrap()).unwrap();
+    let build = |opts: &MatchOptions| {
+        let design = svxprobe_ingest::from_path(&model).unwrap();
+        CrossProbe::build_cached(design, &wave, opts, &model, &trace)
+    };
+    let cp = build(&opts);
     assert_eq!(
         cp.wave_index().len(),
         1,
         "served from the fabricated cache, not re-matched"
     );
     assert_eq!(cp.wave_index().node_of(WaveSignalRef(999)), Some(0));
+
+    // It was made for other excluded scopes, so it is not used here. Serving it would show
+    // real signals as missing from the trace.
+    let cp = build(&excluding(&["TOP", "tb"]));
+    assert!(cp.wave_index().len() > 100, "matched again");
+}
+
+/// A click in C source selects the RTL generated from that line (#159).
+#[test]
+fn a_c_statement_selects_the_rtl_it_became() {
+    let design = design("../hls_min/golden/hierarchy.json");
+    let cp = CrossProbe::without_trace(design);
+    let c = std::fs::read_to_string(fixture("../hls_min/foo.cpp")).unwrap();
+    let click = |text: &str| {
+        let hit = cp.from_source(1, c.find(text).unwrap());
+        hit.map(|r| path_of(&cp, r.selection.anchor))
+    };
+    assert_eq!(click("a * b").as_deref(), Some("mac.$assign10.$mul12"));
+    assert_eq!(click("prod + c").as_deref(), Some("mac.$assign11.$add13"));
+    assert_eq!(click("return sum"), None, "no RTL carries this line");
 }
 
 /// waveform → source → waveform, for a known interface signal.
@@ -360,7 +392,7 @@ fn click(
 /// The nested-loop micro-fixture. It has no trace of its own: these tests are about
 /// which node a click selects, so any trace will do to build the engine.
 fn build_loops() -> CrossProbe {
-    let design = svxprobe_ingest::from_path(fixture("../gen_loops/golden/hierarchy.json")).unwrap();
+    let design = design("../gen_loops/golden/hierarchy.json");
     let wave = svxprobe_wave::LoadedWave::open(&fixture("traces/picorv32_soc.vcd")).unwrap();
     CrossProbe::build(design, &wave, &MatchOptions::default())
 }
@@ -456,8 +488,7 @@ fn memories_and_instances_follow_the_active_lane() {
 /// Without identifier spans a memory's declaration still follows the lane.
 #[test]
 fn memory_declaration_follows_the_lane_without_name_refs() {
-    let mut design =
-        svxprobe_ingest::from_path(fixture("../gen_loops/golden/hierarchy.json")).unwrap();
+    let mut design = design("../gen_loops/golden/hierarchy.json");
     design.doc.name_refs.clear();
     let design = svxprobe_model::Design::from_document(design.doc);
     let wave = svxprobe_wave::LoadedWave::open(&fixture("traces/picorv32_soc.vcd")).unwrap();
@@ -571,8 +602,7 @@ fn a_spelled_out_index_is_not_redirected() {
 // -- macro calls (#345) ------------------------------------------------------
 
 fn build_macros() -> CrossProbe {
-    let design =
-        svxprobe_ingest::from_path(fixture("../macro_calls/golden/hierarchy.json")).unwrap();
+    let design = design("../macro_calls/golden/hierarchy.json");
     let wave = svxprobe_wave::LoadedWave::open(&fixture("traces/picorv32_soc.vcd")).unwrap();
     CrossProbe::build(design, &wave, &MatchOptions::default())
 }

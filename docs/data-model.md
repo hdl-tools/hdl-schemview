@@ -15,9 +15,9 @@ See [architecture.md](architecture.md) for how these flow through the crates.
 > | TypeScript DTO interfaces | [`app/src/types.ts`](../app/src/types.ts) |
 > | JSON Schema for the harness output | [`elaborate/svxprobe_elaborate/schema/model.schema.json`](../elaborate/svxprobe_elaborate/schema/model.schema.json) |
 >
-> Change a serde field without mirroring it in `types.ts` and the TS layer **silently**
-> desyncs — there is no compile-time link between them. A model-level change usually
-> needs the third edit too.
+> After changing a serde field, run `UPDATE_DTO_SAMPLES=1 cargo test -p svxprobe-gui` in
+> `core/`, then `npx tsc` in `app/`: it fails until `types.ts` agrees (#362). A model-level
+> change usually needs the third edit too, and nothing checks that one.
 
 Model additions have so far been **additive**: `schema_version` is still `1`, and every
 opt-in harness flag leaves the default output byte-identical.
