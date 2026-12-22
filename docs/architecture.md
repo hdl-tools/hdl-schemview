@@ -100,7 +100,7 @@ The cross-probe engine: source ↔ waveform ↔ schematic.
   `wave_index` first:** `run_match` only *inserts*, so a leftover mapping would keep
   resolving nodes to the previous trace's refs.
 - **Usage resolution.** `from_source` resolves by span first (`resolve_source_range`). If
-  that anchors a concrete **leaf signal** (`Var`/`Net`/`Port`) it is trusted — a
+  that anchors a concrete **leaf signal** (`Var`/`Net`/`Memory`/`Port`) it is trusted — a
   declaration click resolves via its `def_range`, and a generate-unrolled declaration
   reaches every lane since they share one template span. Only when the span anchor is a
   process or gate block does it try `resolve_name_ref`: look up the identifier occurrence
@@ -109,6 +109,17 @@ The cross-probe engine: source ↔ waveform ↔ schematic.
   So a click on `clk` inside an `always_ff` lands on the signal, with sibling instances as
   `alternatives`. It falls through to the span result on any miss, so a model elaborated
   without `--name-refs` behaves exactly as before.
+- **Generate loops (#327).** A `rel` pins the index of one arbitrary iteration, so
+  `across_loops` widens each hit to its copies: the `GenBlock` siblings elaborated from the
+  same source range, at every loop level. A loop is *implied* when the reference's text is
+  too short to spell the path from the loop's block down, counting one character per index
+  because an index can be any expression: `g_col[c-1].x` cannot hold `g_row[0].g_col[0].x`,
+  so its row is implied. Only implied indices follow the context. A spelled-out index stays as recorded; inside a
+  loop body the other copies are still offered, because `g_lane[i-1].x` and `g_lane[0].x`
+  are the same record.
+- **Choosing the anchor.** `choose_anchor` takes the candidate sharing the innermost scope
+  with the context, so `g_lane[1].core` picks lane 1 for a signal of the lane as well as
+  for one inside the core. The rest are `alternatives`.
 
 ### `schematic` — `svxprobe-schematic`
 

@@ -4321,7 +4321,17 @@ function openSubBusPopover(ev: MouseEvent, key: number, width: number) {
   });
 }
 
-function renderPicker(resp: ProbeResponse) {
+// Whether the picker lists the copies for an open source menu, and so closes with it. The
+// one a source jump leaves stays up until the next jump.
+let pickerOfMenu = false;
+
+// `onPick` is what choosing one of them does; by default it shows it in the source.
+function renderPicker(
+  resp: ProbeResponse,
+  onPick: (picked: ProbeResponse, ev: MouseEvent) => void = (r) =>
+    void publish(crossProbeSelection(r, ["source"])),
+) {
+  pickerOfMenu = false;
   const pick = $("picker");
   if (!resp.alternatives.length) {
     pick.style.display = "none";
@@ -4332,10 +4342,7 @@ function renderPicker(resp: ProbeResponse) {
     const d = document.createElement("div");
     d.className = "alt";
     d.textContent = alt.path;
-    d.onclick = () =>
-      api
-        .probeNode(alt.path, context())
-        .then((r) => r && publish(crossProbeSelection(r, ["source"])));
+    d.onclick = (ev) => api.probeNode(alt.path, context()).then((r) => r && onPick(r, ev));
     pick.appendChild(d);
   }
   pick.style.display = "block";
@@ -4380,6 +4387,8 @@ function sourceOffsetAt(
 function closeContextMenu() {
   $("ctxmenu").style.display = "none";
   document.getElementById("ctxsubmenu")?.remove();
+  if (pickerOfMenu) $("picker").style.display = "none";
+  pickerOfMenu = false;
 }
 
 interface MenuItem {
@@ -4445,7 +4454,7 @@ function openSubmenu(anchor: HTMLElement, items: MenuItem[]) {
 }
 
 function openContextMenu(x: number, y: number, items: MenuItem[]) {
-  document.getElementById("ctxsubmenu")?.remove();
+  closeContextMenu();
   const menu = $("ctxmenu");
   renderMenuItems(menu, items, true);
   placeMenu(menu, x, y);
@@ -4476,7 +4485,14 @@ async function onSourceContextMenu(ev: MouseEvent) {
   if (offset == null || !sourceCtx) return;
   const gen = designGen;
   const resp = await api.probeSource(sourceCtx.file, offset, context());
-  if (!resp) return; // nothing resolvable at this position
+  if (resp) await openSourceMenu(resp, ev, gen); // else nothing resolvable at this position
+}
+
+// The source panes' menu for a resolved click. The other copies the click could mean
+// (generate lanes, sibling instances) go to the picker, which reopens this menu on the
+// chosen one: every copy shares the source line, so showing that again would not help.
+// `gen` is the `designGen` the click was made under.
+async function openSourceMenu(resp: ProbeResponse, ev: MouseEvent, gen: number) {
   const waveItem = await appendWaveItem(resp);
   if (gen !== designGen) return; // probed at an offset in the replaced design's text
   openContextMenu(ev.clientX, ev.clientY, [
@@ -4487,6 +4503,8 @@ async function onSourceContextMenu(ev: MouseEvent) {
     },
     waveItem,
   ]);
+  renderPicker(resp, (picked, pickEv) => void openSourceMenu(picked, pickEv, gen));
+  pickerOfMenu = true;
 }
 
 // -- C/C++ source pane (#159) ----------------------------------------------
@@ -4511,17 +4529,7 @@ async function onCSourceContextMenu(ev: MouseEvent) {
   if (offset == null || !csrcCtx) return;
   const gen = designGen;
   const resp = await api.probeSource(csrcCtx.file, offset, context());
-  if (!resp) return;
-  const waveItem = await appendWaveItem(resp);
-  if (gen !== designGen) return;
-  openContextMenu(ev.clientX, ev.clientY, [
-    {
-      label: "Show in schematic",
-      enabled: true,
-      onClick: () => void publish(crossProbeSelection(resp, ["schematic"])),
-    },
-    waveItem,
-  ]);
+  if (resp) await openSourceMenu(resp, ev, gen);
 }
 
 // Un-hide the C/C++ source tab button (kept hidden until an HLS design is loaded, #159).

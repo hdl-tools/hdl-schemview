@@ -282,6 +282,16 @@ fn probe_source_picker_with_context() {
         .probe_source(0, 1028, Some("picorv32_soc.g_lane[1]"))
         .expect("resolves");
     assert_eq!(ctx.anchor.path, "picorv32_soc.g_lane[1].lane_state");
+
+    // A use of it (`lane_state <= LANE_RUN`, offset 1225) answers the same (#327),
+    // also from a scope drilled into below the lane.
+    let no_ctx = s.probe_source(0, 1225, None).expect("resolves");
+    assert_eq!(no_ctx.alternatives.len(), 1, "picker offers the other lane");
+    let used = s
+        .probe_source(0, 1225, Some("picorv32_soc.g_lane[1].core"))
+        .expect("resolves");
+    assert_eq!(used.anchor.path, "picorv32_soc.g_lane[1].lane_state");
+    assert_eq!(used.wave.full_name, "tb.dut.g_lane[1].lane_state");
 }
 
 #[test]

@@ -308,3 +308,262 @@ fn modport_pin_click_reaches_wave_fst() {
 fn modport_pin_click_reaches_wave_vcd() {
     modport_pin_click_reaches_wave("vcd");
 }
+
+// -- generate loops (#327) ---------------------------------------------------
+
+/// Resolve a click in `file_suffix`'s source with `context` active, returning the
+/// anchor path and the picker's paths (sorted). `needle` is source text that occurs
+/// once, with a `|` just before the clicked character.
+fn click(
+    cp: &mut CrossProbe,
+    file_suffix: &str,
+    needle: &str,
+    context: Option<&str>,
+) -> (String, Vec<String>) {
+    let file = cp
+        .design()
+        .doc
+        .files
+        .iter()
+        .find(|f| f.path.ends_with(file_suffix))
+        .expect("file in model")
+        .clone();
+    let src = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join(&file.path),
+    )
+    .unwrap();
+    let text = needle.replace('|', "");
+    assert_eq!(
+        src.matches(&text).count(),
+        1,
+        "{text:?} must be unique in {file_suffix}"
+    );
+    let offset = src.find(&text).unwrap() + needle.find('|').expect("click marker");
+
+    match context {
+        Some(c) => {
+            let id = cp.design().nodes_at_path(c)[0];
+            cp.set_context(id);
+        }
+        None => cp.clear_context(),
+    }
+    let res = cp
+        .from_source(file.id, offset)
+        .unwrap_or_else(|| panic!("{needle:?} resolves"));
+    let mut others: Vec<String> = res.alternatives.iter().map(|&n| path_of(cp, n)).collect();
+    others.sort();
+    (path_of(cp, res.selection.anchor), others)
+}
+
+/// The nested-loop micro-fixture. It has no trace of its own: these tests are about
+/// which node a click selects, so any trace will do to build the engine.
+fn build_loops() -> CrossProbe {
+    let design = svxprobe_ingest::from_path(fixture("../gen_loops/golden/hierarchy.json")).unwrap();
+    let wave = svxprobe_wave::LoadedWave::open(&fixture("traces/picorv32_soc.vcd")).unwrap();
+    CrossProbe::build(design, &wave, &MatchOptions::default())
+}
+
+fn click_loops(needle: &str, context: Option<&str>) -> (String, Vec<String>) {
+    click(&mut build_loops(), "gen_loops.sv", needle, context)
+}
+
+fn paths<const N: usize>(p: [&str; N]) -> Vec<String> {
+    p.iter().map(|s| s.to_string()).collect()
+}
+
+/// A *use* of a lane signal follows the active lane, exactly as its declaration does,
+/// down to the waveform.
+fn usage_follows_active_lane(ext: &str) {
+    let mut cp = build(ext);
+    for (needle, name) in [
+        (
+            "else                    |lane_state <= LANE_RUN",
+            "lane_state",
+        ),
+        (".mem_valid(|bus.valid)", "bus.valid"),
+        ("lane_state_e          |lane_state;", "lane_state"),
+    ] {
+        for (lane, other) in [(0, 1), (1, 0)] {
+            // The lane itself, and a scope drilled into below it.
+            for ctx in [
+                format!("picorv32_soc.g_lane[{lane}]"),
+                format!("picorv32_soc.g_lane[{lane}].core"),
+            ] {
+                let (anchor, others) = click(&mut cp, "picorv32_soc.sv", needle, Some(&ctx));
+                assert_eq!(
+                    anchor,
+                    format!("picorv32_soc.g_lane[{lane}].{name}"),
+                    "[{ext}] {needle:?} in {ctx}"
+                );
+                assert_eq!(others, [format!("picorv32_soc.g_lane[{other}].{name}")]);
+
+                let sel = cp.selection_for(cp.design().nodes_at_path(&anchor)[0]);
+                match cp.to_wave(&sel) {
+                    WaveTarget::Linked { full_name, .. } => assert!(
+                        full_name.contains(&format!("g_lane[{lane}]")),
+                        "[{ext}] {full_name} is another lane's waveform"
+                    ),
+                    WaveTarget::NotInTrace => panic!("[{ext}] {anchor} should be in trace"),
+                }
+            }
+        }
+        // Neither the top scope nor an absent context picks a lane: offer both.
+        for ctx in [None, Some("picorv32_soc")] {
+            let (anchor, others) = click(&mut cp, "picorv32_soc.sv", needle, ctx);
+            assert_eq!(anchor, format!("picorv32_soc.g_lane[0].{name}"));
+            assert_eq!(others, [format!("picorv32_soc.g_lane[1].{name}")]);
+        }
+    }
+}
+
+#[test]
+fn usage_follows_active_lane_fst() {
+    usage_follows_active_lane("fst");
+}
+#[test]
+fn usage_follows_active_lane_vcd() {
+    usage_follows_active_lane("vcd");
+}
+
+/// Memories and instances follow the lane from their declaration and from a use.
+#[test]
+fn memories_and_instances_follow_the_active_lane() {
+    for (needle, name) in [
+        ("logic [3:0] |mem [0:DEPTH-1]", "mem"),
+        ("if (we) |mem[addr]", "mem"),
+        ("lane_core |core (", "core"),
+        ("lane_if     |bus ();", "bus"),
+        ("assign |bus.valid = state", "bus.valid"),
+        ("assign bus.valid = |state", "state"),
+    ] {
+        for ctx in ["gen_loops.g_lane[1]", "gen_loops.g_lane[1].core"] {
+            let (anchor, others) = click_loops(needle, Some(ctx));
+            assert_eq!(anchor, format!("gen_loops.g_lane[1].{name}"), "{needle:?}");
+            assert_eq!(
+                others,
+                [
+                    format!("gen_loops.g_lane[0].{name}"),
+                    format!("gen_loops.g_lane[2].{name}")
+                ],
+                "{needle:?}"
+            );
+        }
+    }
+}
+
+/// Without identifier spans a memory's declaration still follows the lane.
+#[test]
+fn memory_declaration_follows_the_lane_without_name_refs() {
+    let mut design =
+        svxprobe_ingest::from_path(fixture("../gen_loops/golden/hierarchy.json")).unwrap();
+    design.doc.name_refs.clear();
+    let design = svxprobe_model::Design::from_document(design.doc);
+    let wave = svxprobe_wave::LoadedWave::open(&fixture("traces/picorv32_soc.vcd")).unwrap();
+    let mut cp = CrossProbe::build(design, &wave, &MatchOptions::default());
+    let (anchor, others) = click(
+        &mut cp,
+        "gen_loops.sv",
+        "logic [3:0] |mem [0:DEPTH-1]",
+        Some("gen_loops.g_lane[1].core"),
+    );
+    assert_eq!(anchor, "gen_loops.g_lane[1].mem");
+    assert_eq!(others.len(), 2);
+}
+
+/// A path can hold a memory and the modport pin that views it; the memory is the
+/// signal.
+#[test]
+fn a_memory_anchors_ahead_of_its_modport_view() {
+    let cp = build_loops();
+    let res = cp.from_node_path("gen_loops.g_lane[1].bus.fifo").unwrap();
+    assert_eq!(
+        cp.design().node(res.selection.anchor).unwrap().kind,
+        NodeKind::Memory
+    );
+}
+
+/// Nested loops: every index comes from the context, at whatever depth it decides.
+#[test]
+fn nested_loops_follow_every_active_index() {
+    for (needle, name) in [("|cell_q <= en", "cell_q"), ("if (we) |store[", "store")] {
+        let cell = |r: u32, c: u32| format!("gen_loops.g_row[{r}].g_col[{c}].{name}");
+        let every = [cell(0, 0), cell(0, 1), cell(1, 0), cell(1, 1), cell(1, 2)];
+        for (ctx, anchor) in [
+            (Some("gen_loops.g_row[1].g_col[1]"), cell(1, 1)),
+            // An inner index the recorded path's own row does not have.
+            (Some("gen_loops.g_row[1].g_col[2]"), cell(1, 2)),
+            // Only the row is decided.
+            (Some("gen_loops.g_row[1]"), cell(1, 0)),
+            (None, cell(0, 0)),
+        ] {
+            let (got, others) = click_loops(needle, ctx);
+            assert_eq!(got, anchor, "{needle:?} in {ctx:?}");
+            let rest: Vec<String> = every.iter().filter(|p| **p != anchor).cloned().collect();
+            assert_eq!(others, rest, "{needle:?} in {ctx:?}");
+        }
+    }
+
+    // A signal of the outer loop used in the inner one has one copy per row.
+    let (anchor, others) = click_loops("cell_q <= |en", Some("gen_loops.g_row[1].g_col[1]"));
+    assert_eq!(anchor, "gen_loops.g_row[1].en");
+    assert_eq!(others, paths(["gen_loops.g_row[0].en"]));
+}
+
+/// A block only some iterations elaborate resolves among those that have it.
+#[test]
+fn a_conditional_block_offers_only_the_lanes_that_have_it() {
+    let (anchor, others) = click_loops("assign |prev =", Some("gen_loops.g_lane[2]"));
+    assert_eq!(anchor, "gen_loops.g_lane[2].g_chain.prev");
+    assert_eq!(others, paths(["gen_loops.g_lane[1].g_chain.prev"]));
+}
+
+/// An index spelled out in the source is never swapped for the active lane's.
+#[test]
+fn a_spelled_out_index_is_not_redirected() {
+    let lane1 = Some("gen_loops.g_lane[1]");
+    // Outside every loop it can only be a constant, so there is nothing to pick.
+    for (needle, want) in [
+        (
+            "assign lane0 = |g_lane[0].state",
+            "gen_loops.g_lane[0].state",
+        ),
+        (
+            "assign lane1 = |g_lane[1].bus.valid",
+            "gen_loops.g_lane[1].bus.valid",
+        ),
+    ] {
+        for ctx in [None, lane1, Some("gen_loops.g_lane[2]")] {
+            assert_eq!(click_loops(needle, ctx), (want.to_string(), vec![]));
+        }
+    }
+
+    // Inside a loop it may be a genvar expression, whose other values the model does
+    // not record: keep the recorded copy, but offer the rest.
+    for needle in ["fixed = |g_lane[0].state", "prev = |g_lane[i-1].state"] {
+        let (anchor, others) = click_loops(needle, lane1);
+        assert_eq!(anchor, "gen_loops.g_lane[0].state", "{needle:?}");
+        assert_eq!(
+            others,
+            paths(["gen_loops.g_lane[1].state", "gen_loops.g_lane[2].state"])
+        );
+    }
+
+    // Mixed: the row is implied, so it follows; the column is spelled out.
+    let (anchor, others) = click_loops(
+        "first = |g_col[0].cell_q",
+        Some("gen_loops.g_row[1].g_col[1]"),
+    );
+    assert_eq!(anchor, "gen_loops.g_row[1].g_col[0].cell_q");
+    assert_eq!(others.len(), 4);
+
+    // The same however the inner index is written: its text says nothing of the row.
+    for (needle, name) in [
+        ("left = |g_col[c-1].cell_q", "g_col[0].cell_q"),
+        ("assign |ifs[(c+1)-c].valid", "g_col[2].ifs[1].valid"),
+    ] {
+        let (anchor, _) = click_loops(needle, Some("gen_loops.g_row[1].g_col[2]"));
+        assert_eq!(anchor, format!("gen_loops.g_row[1].{name}"), "{needle:?}");
+    }
+}

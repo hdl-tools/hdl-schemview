@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use svxprobe_matcher::{run_match, MatchOptions, MatchReport};
-use svxprobe_model::{Design, NodeId, NodeKind, Range, WaveSignalRef};
+use svxprobe_model::{Design, Node, NodeId, NodeKind, Range, WaveSignalRef};
 use svxprobe_wave::{LoadedWave, WaveVar};
 
 /// An equivalence set of nodes for one logical object, with the primary `anchor`.
@@ -248,8 +248,7 @@ impl CrossProbe {
         let by_span = self.resolve_source_range(file, offset, offset + 1);
         // A declaration click already lands on a concrete signal via its `def_range`,
         // *and* resolves generate-unrolled declarations to every lane (both share the
-        // template's span). Trust it — the name-ref path can't, since a declaration's
-        // `rel` pins one arbitrary generate index.
+        // template's span), so trust it.
         if by_span
             .as_ref()
             .is_some_and(|r| self.is_leaf_signal(r.selection.anchor))
@@ -264,12 +263,12 @@ impl CrossProbe {
         self.resolve_name_ref(file, offset).or(by_span)
     }
 
-    /// Whether `id` is a concrete leaf signal (a declared net/var/port), as opposed to
-    /// a process, gate, instance, or other structural node.
+    /// Whether `id` is a concrete leaf signal (a declared net/var/memory/port), as
+    /// opposed to a process, gate, instance, or other structural node.
     fn is_leaf_signal(&self, id: NodeId) -> bool {
         matches!(
             self.design.node(id).map(|n| n.kind),
-            Some(NodeKind::Var | NodeKind::Net | NodeKind::Port)
+            Some(NodeKind::Var | NodeKind::Net | NodeKind::Memory | NodeKind::Port)
         )
     }
 
@@ -283,43 +282,145 @@ impl CrossProbe {
     /// picker that handles generate-block ambiguity. A ref stored absolute (a package
     /// parameter, a cross-hierarchy reference) names one path directly. `None` on any
     /// miss, so `from_source` falls back to declaration-span resolution.
+    ///
+    /// One span also serves every iteration of a generate loop, but `rel` pins the index
+    /// of just one of them, so each hit is widened to its copies across the loops the
+    /// source leaves implied (#327).
     fn resolve_name_ref(&self, file: u32, offset: usize) -> Option<Resolution> {
         let nref = self.design.name_ref_at(file, offset)?;
+        let covering = self.design.nodes_in_source_range(file, offset, offset + 1);
+        // Each node the ref names, with the scope its path was resolved against.
+        let mut named: Vec<(NodeId, Option<NodeId>)> = Vec::new();
         if let Some(abs) = nref.absolute_path() {
-            let ids = self.design.nodes_at_path(abs);
-            return (!ids.is_empty()).then(|| self.resolve_candidates(ids.to_vec()));
-        }
-        let rel = nref.rel.as_str();
-        let mut hits: Vec<NodeId> = Vec::new();
-        for &sid in &self.design.nodes_in_source_range(file, offset, offset + 1) {
-            let Some(scope) = self.design.node(sid) else {
-                continue;
-            };
-            if !matches!(scope.kind, NodeKind::Instance | NodeKind::Interface) {
-                continue;
+            named.extend(self.design.nodes_at_path(abs).iter().map(|&id| (id, None)));
+        } else {
+            for &sid in &covering {
+                let Some(scope) = self.design.node(sid) else {
+                    continue;
+                };
+                if !matches!(scope.kind, NodeKind::Instance | NodeKind::Interface) {
+                    continue;
+                }
+                // The module-body scope, not an instantiation site whose `inst_range`
+                // happens to cover a port-connection expression: `rel` was computed
+                // against the enclosing module's body (its `def_range`).
+                let covers_body = scope.def_range.is_some_and(|r| {
+                    r.file == file
+                        && (r.start.offset as usize) <= offset
+                        && offset < (r.end.offset as usize)
+                });
+                if !covers_body {
+                    continue;
+                }
+                let path = format!("{}.{}", scope.path, nref.rel);
+                let ids = self.design.nodes_at_path(&path);
+                named.extend(ids.iter().map(|&id| (id, Some(sid))));
             }
-            // The module-body scope, not an instantiation site whose `inst_range`
-            // happens to cover a port-connection expression: `rel` was computed against
-            // the enclosing module's body (its `def_range`).
-            let covers_body = scope.def_range.is_some_and(|r| {
-                r.file == file
-                    && (r.start.offset as usize) <= offset
-                    && offset < (r.end.offset as usize)
-            });
-            if !covers_body {
-                continue;
-            }
-            hits.extend_from_slice(
-                self.design
-                    .nodes_at_path(&format!("{}.{}", scope.path, rel)),
-            );
         }
+
+        // The span covers the whole reference, so text too short to hold even the
+        // tersest spelling of the path from a loop's block down (`g_row[0].g_col[0].x`)
+        // does not spell that loop's index: it is whichever iteration the reader is in.
+        let implied = |spelled: &str| (nref.len as usize) < tersest_len(spelled);
+        let hits = self.across_loops(&named, implied);
         if hits.is_empty() {
             return None;
         }
-        hits.sort_unstable();
-        hits.dedup();
-        Some(self.resolve_candidates(hits))
+        let mut res = self.resolve_candidates(hits);
+
+        // A spelled-out index stays as recorded. Outside every loop it is a constant,
+        // but inside one it may be a genvar expression (`g_lane[i-1].x`) that the model
+        // records for one iteration only — so offer the other copies there.
+        if covering.iter().any(|&id| self.is_iteration(id)) {
+            let anchor = self.path_of(res.selection.anchor);
+            let every = self.resolve_candidates(self.across_loops(&named, |_| true));
+            res.alternatives = std::iter::once(every.selection.anchor)
+                .chain(every.alternatives)
+                .filter(|&id| self.path_of(id) != anchor)
+                .collect();
+        }
+        Some(res)
+    }
+
+    /// Whether `id` is one iteration of a generate loop that has others.
+    fn is_iteration(&self, id: NodeId) -> bool {
+        self.design.node(id).is_some_and(|n| {
+            n.kind == NodeKind::GenBlock
+                && n.parent
+                    .and_then(|p| self.design.node(p))
+                    .is_some_and(|p| self.iterations(p, n.def_range).len() > 1)
+        })
+    }
+
+    /// The iterations of a generate loop: the generate blocks directly under `parent`
+    /// elaborated from the same source `range`.
+    fn iterations(&self, parent: &Node, range: Option<Range>) -> Vec<NodeId> {
+        let same = |id: &NodeId| {
+            self.design.node(*id).is_some_and(|n| {
+                n.kind == NodeKind::GenBlock && n.def_range.is_some() && n.def_range == range
+            })
+        };
+        parent.children.iter().copied().filter(same).collect()
+    }
+
+    /// Every copy of the `named` nodes across the generate loops between each and its
+    /// scope, for the loops `follow` accepts (given the path from the loop's block down).
+    /// The other loops keep the index the node already has.
+    fn across_loops(
+        &self,
+        named: &[(NodeId, Option<NodeId>)],
+        follow: impl Fn(&str) -> bool,
+    ) -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = Vec::new();
+        for &(id, scope) in named {
+            let path = self.path_of(id);
+            let mut blocks: Vec<&Node> = self
+                .lineage(id)
+                .skip(1)
+                .take_while(|n| Some(n.id) != scope)
+                .filter(|n| n.kind == NodeKind::GenBlock && n.def_range.is_some())
+                .filter(|n| {
+                    // An iteration (`g_row[0]`) sits under its array (`g_row`), so the
+                    // scope holding the loop is the nearest one a separator follows.
+                    self.lineage(n.id)
+                        .find(|outer| below(&n.path, &outer.path).is_some_and(|b| !b.is_empty()))
+                        .and_then(|outer| below(path, &outer.path))
+                        .is_some_and(|p| follow(&p[1..]))
+                })
+                .collect();
+            blocks.reverse(); // outermost loop first
+
+            // Walk down the loops, re-expanding under each copy of the one above it:
+            // an inner loop's bounds can differ from one outer iteration to the next.
+            let mut copies = vec![String::new()];
+            let mut at = "";
+            for block in blocks {
+                let Some(parent) = block.parent.and_then(|p| self.design.node(p)) else {
+                    continue;
+                };
+                let step = below(&parent.path, at).unwrap_or_default();
+                copies = copies
+                    .iter()
+                    .flat_map(|c| self.design.nodes_at_path(&format!("{c}{step}")))
+                    .filter_map(|&p| self.design.node(p))
+                    .flat_map(|p| self.iterations(p, block.def_range))
+                    .map(|i| self.path_of(i).to_string())
+                    .collect();
+                at = &block.path;
+            }
+            let rest = below(path, at).unwrap_or_default();
+            for c in &copies {
+                out.extend_from_slice(self.design.nodes_at_path(&format!("{c}{rest}")));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// `id` and its ancestors, innermost first.
+    fn lineage(&self, id: NodeId) -> impl Iterator<Item = &Node> {
+        std::iter::successors(self.design.node(id), |n| self.design.node(n.parent?))
     }
 
     /// Resolve the innermost node(s) whose def/inst range overlaps `[lo, hi)` in `file`.
@@ -473,7 +574,7 @@ impl CrossProbe {
 
     fn best_kind(&self, ids: &[NodeId]) -> NodeId {
         let rank = |id: NodeId| match self.design.node(id).map(|n| n.kind) {
-            Some(NodeKind::Var) => 0,
+            Some(NodeKind::Var | NodeKind::Memory) => 0,
             Some(NodeKind::Net) => 1,
             Some(NodeKind::Port) => 2,
             Some(NodeKind::Instance) => 3,
@@ -483,19 +584,50 @@ impl CrossProbe {
         *ids.iter().min_by_key(|&&id| rank(id)).unwrap()
     }
 
-    /// Pick the candidate whose path is under the active context scope; else the
-    /// first (deterministic).
+    /// Pick the candidate sharing the innermost scope with the active context: one inside
+    /// it, or the nearest one around it when the context is deeper (`g_lane[1].core` for a
+    /// signal of the lane). The first (deterministic) on a tie or without a context.
     fn choose_anchor(&self, reps: &[(String, NodeId)]) -> usize {
-        if let Some(ctx) = self.context {
-            let cpath = self.path_of(ctx).to_string();
-            let prefix = format!("{cpath}.");
-            if let Some(i) = reps
-                .iter()
-                .position(|(p, _)| *p == cpath || p.starts_with(&prefix))
-            {
-                return i;
-            }
-        }
-        0
+        let Some(ctx) = self.context else {
+            return 0;
+        };
+        let scopes: Vec<&str> = self.lineage(ctx).map(|n| n.path.as_str()).collect();
+        let distance = |id: NodeId| {
+            self.lineage(id)
+                .find_map(|n| scopes.iter().position(|&s| s == n.path))
+                .unwrap_or(usize::MAX)
+        };
+        (0..reps.len())
+            .min_by_key(|&i| distance(reps[i].1))
+            .unwrap_or(0)
     }
+}
+
+/// What follows the scope path `scope` in `path`, separator included (`.bus.valid`);
+/// all of `path` when `scope` is empty, `None` when `path` is not under it.
+fn below<'a>(path: &'a str, scope: &str) -> Option<&'a str> {
+    path.strip_prefix(scope)
+        .filter(|rest| scope.is_empty() || rest.starts_with('.'))
+}
+
+/// Length of the shortest source text that can spell `path`: an index may be written as
+/// any expression (`c-1`, a parameter's name), but takes at least one character.
+fn tersest_len(path: &str) -> usize {
+    let mut in_index = false;
+    let mut len = 0;
+    for ch in path.chars() {
+        match ch {
+            '[' => {
+                in_index = true;
+                len += 2;
+            }
+            ']' => {
+                in_index = false;
+                len += 1;
+            }
+            _ if !in_index => len += ch.len_utf8(),
+            _ => {}
+        }
+    }
+    len
 }

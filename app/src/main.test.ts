@@ -288,3 +288,57 @@ describe("loading a design over another (#325)", () => {
     expect($("schematic").textContent).toBe("new design");
   });
 });
+
+describe("right-clicking a source name with several copies (#327)", () => {
+  const lanes = (n: number) =>
+    probe(0, `top.g[${n}].s`, [node(`top.g[${1 - n}].s`)]);
+  const picker = () => $("picker").style.display;
+
+  beforeEach(async () => {
+    await showInSource(probe(0));
+    api.probeSource.mockResolvedValue(lanes(0));
+    await rightClick("source");
+    await vi.waitFor(menuOpen);
+    expect(picker()).toBe("block");
+  });
+
+  it("reopens the menu on the copy picked", async () => {
+    api.probeNode.mockResolvedValue(lanes(1));
+    $("picker").querySelector<HTMLElement>(".alt")!.click();
+    await vi.waitFor(() => expect($("picker").textContent).toContain("top.g[0].s"));
+    menuOpen();
+
+    $("ctxmenu").querySelector<HTMLElement>(".ctx-item")!.click(); // Show in schematic
+    await flush();
+    expect(api.scopeGraph).toHaveBeenCalled();
+    expect(api.probeNode).toHaveBeenCalledWith("top.g[1].s", "top");
+  });
+
+  it.each([
+    ["Escape", () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))],
+    ["a click elsewhere", () => document.body.click()],
+    ["a menu choice", () => $("ctxmenu").querySelector<HTMLElement>(".ctx-item")!.click()],
+  ])("closes the list with the menu on %s", async (_, dismiss) => {
+    dismiss();
+    await flush();
+    expect($("ctxmenu").style.display).toBe("none");
+    expect(picker()).toBe("none");
+  });
+
+  it("leaves the list of a source jump up", async () => {
+    await showInSource(lanes(0));
+    document.body.click();
+    expect(picker()).toBe("block");
+  });
+
+  it("drops a pick the load overtook", async () => {
+    const slow = deferred<ProbeResponse>();
+    api.probeNode.mockReturnValue(slow.promise);
+    $("picker").querySelector<HTMLElement>(".alt")!.click();
+    await load();
+    slow.resolve(lanes(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect($("ctxmenu").style.display).toBe("none");
+    expect(picker()).toBe("none");
+  });
+});
