@@ -1,3 +1,5 @@
+<img src="app/src/logo.svg" width="96" align="right" alt="The hdl-schemview logo: a probe line through a line of code, a schematic box and a waveform">
+
 # hdl-schemview
 
 **An open, focused, RTL-level SystemVerilog cross-probe tool.**
