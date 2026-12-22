@@ -241,7 +241,7 @@ trailing empty" — a group emptied by a move or remove is **preserved, not prun
 the pane always ends with an empty group as the landing spot for a new one
 (`normalizeGroups`/`workingGroupIndex`, re-enforced in `renderWaves`). New signals
 accumulate in the working group (the last populated one). A group header's twist folds it
-away, and **collapsed groups render no tracks** — `redrawTracks` and `markerTimeAt` map
+away, and **collapsed groups render no tracks** — `paintTracks` and `markerTimeAt` map
 canvases against `visibleLanes`, not `flattenLanes`. Deleting a group is enabled only when
 it is empty, so a delete can never drop signals.
 
@@ -276,6 +276,19 @@ x/z and unmapped values falling back to the radix.
 Left-click sets marker **A**, right-click marker **B**; the header shows A/B/Δ and the
 value column reads each trace's value at A. A unit dropdown rescales the ruler and readout
 via the trace's real timescale, while marker and window state stay in **raw ticks**.
+
+**Redraw cost follows the pane's width, not the trace's length (#333).** `buildSegments`
+finds the visible changes by binary search and merges those that share a pixel column into
+one segment, so a lane draws at most about one segment per pixel. What needs the whole lane
+— whether it is digital, and running counts of level edges and unknown values — is worked
+out once per samples array and cached (`laneSummary`), so never change a `values` array in
+place. A merged column shows a transition (on a single-bit lane only if the level changes);
+if it hides an x or z, or an unknown value is narrower than a pixel, the column is painted
+solid red on top of the lane. `valueAt`, `valueAtMarker` and `nearestEdge` are binary
+searches too, and rely on samples being in time order.
+
+`redrawTracks` only asks for a redraw: `paintTracks` runs once on the next animation frame,
+however many wheel, mouse or resize events came before it.
 
 Two CSS constraints that were bugs:
 
