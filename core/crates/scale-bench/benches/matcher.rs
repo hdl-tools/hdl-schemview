@@ -2,6 +2,9 @@
 //! node count (fixed at the ~100K basis). `run_match` needs `&mut Design`, so a
 //! fresh design is rebuilt per iteration in the batched setup (excluded from the
 //! timed region).
+//!
+//! `run_match` is given the DUT anchor; `run_match_auto_anchor` detects it, as the app
+//! does. The difference between the two rows is the cost of the detection.
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
 use scale_bench::{generate, synth_signals, SynthConfig};
@@ -15,25 +18,31 @@ fn bench_matcher(c: &mut Criterion) {
     let doc = synth.doc.clone();
     // Only needed to satisfy `synth_signals`' signature; it reads paths off `synth`.
     let scratch = Design::from_document(doc.clone());
-    let opts = MatchOptions {
-        excluded_scopes: vec![],
-        anchor: Some(vec!["top".to_string()]),
-    };
+    let runs = [
+        ("run_match", Some(vec!["top".to_string()])),
+        ("run_match_auto_anchor", None),
+    ]
+    .map(|(name, anchor)| {
+        let opts = MatchOptions {
+            excluded_scopes: vec![],
+            anchor,
+        };
+        (name, opts)
+    });
 
     let mut g = c.benchmark_group("matcher");
     for count in SIGNAL_COUNTS {
         let signals = synth_signals(&synth, &scratch, count);
-        g.bench_with_input(
-            BenchmarkId::new("run_match", count),
-            &signals,
-            |b, signals| {
-                b.iter_batched(
+        for (name, opts) in &runs {
+            g.bench_with_input(BenchmarkId::new(*name, count), &signals, |b, signals| {
+                // By reference, so that dropping the design is not timed.
+                b.iter_batched_ref(
                     || Design::from_document(doc.clone()),
-                    |mut d| black_box(run_match(&mut d, signals, &opts)),
+                    |d| black_box(run_match(d, signals, opts)),
                     BatchSize::LargeInput,
                 );
-            },
-        );
+            });
+        }
     }
     g.finish();
 }
