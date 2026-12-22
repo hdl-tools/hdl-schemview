@@ -75,7 +75,7 @@ best-effort, and is never a release artifact.**
 - **`packages.hdl-schemview-app` may be broken at any given commit.** Accepted, and
   stated in `docs/releasing.md` rather than left for a consumer to discover. The
   residual rot surface is build-time only: a stale `npmDepsHash` after
-  `app/package-lock.json` changes, a lockfile change pulling a crate that needs a
+  `app/package-lock.json` changes (gone since #350, there is no such hash now), a lockfile change pulling a crate that needs a
   system library, a nixpkgs `webkitgtk`/`gtk3` bump, `tauri.conf.json` drift, or a
   `core/crates/{gui,wave,schematic}` API break — `core/**` *is* in `nix.yml`'s filter,
   but the app is not built there.

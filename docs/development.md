@@ -37,6 +37,8 @@ npm run tauri dev   # Tauri window + Vite HMR
 | --- | --- | --- |
 | Rust | 1.94 | `rust-toolchain.toml` at the repo root, so `core/` and the app both use it — the Nix flake reads this file at eval time, so `nix develop`'s rustc cannot drift from the rustup pin |
 | Rust and npm packages | `core/Cargo.lock`, `app/src-tauri/Cargo.lock`, `app/package-lock.json` | CI builds with `--locked` and `npm ci`, which fail if a lockfile is out of date. A dependency added in `core/` can need the app's lockfile updated too: run `cargo build` in both |
+| Node | 24 in CI, 22.12 or newer locally | `.github/workflows/app.yml` |
+| GitHub Actions | commit hashes, with the version in a comment | `.github/workflows/` |
 | nixpkgs | committed `flake.lock` | Without it the "pinned Verilator" claim would be false |
 | pyslang / Python / Verilator | see [fixtures.md](fixtures.md) | |
 
@@ -63,6 +65,23 @@ contributors without Nix, and `ci.yml`/`nightly.yml` still drive the harness thr
 carries the harness's dependencies and `PYTHONPATH` points at `elaborate/`, so
 `python -m svxprobe_elaborate.<mod>` runs your **working tree**, while the
 `svxprobe-elaborate` on `PATH` is the fixed store build.
+
+## Dependency updates
+
+Dependabot (`.github/dependabot.yml`) opens up to three pull requests a month: Rust with npm,
+Python, and GitHub Actions. Nothing has to be added to them by hand. `nix/frontend.nix`
+takes its hashes from `app/package-lock.json`.
+
+- **Rust and npm come together.** `tauri build` stops if a Tauri crate and its npm package
+  have different minor versions. A pull request does not run it, so dispatch `app.yml` on the
+  branch if Tauri itself is updated.
+- **New major versions are left out**, except for actions, because they need work by hand and
+  would hold up the rest. `npm outdated` and `cargo update --verbose` list them.
+- **pyslang and nixpkgs are updated by hand.** Both can change committed fixtures.
+- Security updates are a separate switch in the repository settings.
+
+To refresh everything yourself: `cargo update` in `core/` and `app/src-tauri/`, `npm update`
+in `app/`, `uv lock --upgrade` in `elaborate/`.
 
 ## CI workflows
 

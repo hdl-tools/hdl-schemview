@@ -77,7 +77,7 @@ rustup toolchain install                # in the repo; reads the 1.94 pin
 A distro-packaged `rustc` is usually too old and cannot honour the pin — rustup is the
 supported route.
 
-**Node 20+** — `app/package-lock.json` is committed, so use `npm ci`, not `npm install`.
+**Node 22.12+** — `app/package-lock.json` is committed, so use `npm ci`, not `npm install`.
 
 **Linux system libraries** — this exact set is what CI installs and what `app.yml` proves:
 
