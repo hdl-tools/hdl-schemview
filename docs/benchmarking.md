@@ -234,14 +234,15 @@ Three layers, because no single tool covers all the axes:
    | `access_checked` | mmap + bytecheck validation only — no deserialize (#237) |
    | `access_unchecked` | same without validation, to price validation separately (#237) |
    | `nav` | load, then walk 32 scopes × 3 iterations (`scope_graph`/`expand`/`nodes_at_path`/`nodes_at_source`) plus one high-fan-out cone on the hottest net — measured **twice**, as the uncapped legacy `cone()` (`cone_ms`/`cone_nodes`, ADR 0003's baseline) and as #244's capped `cone_with()` (`cone_with_ms`/`cone_with_nodes`/`cone_with_truncated`), so the fan-out cliff and the level-of-detail answer to it sit on one row; reports the latency spread **and** the sustained working set |
-   | `match` | matcher wall + RSS at 1K / 10K / 100K signals |
+   | `match` | matcher wall + RSS at 1K / 10K / 100K signals, with the DUT anchor given (`matcher/run_match_auto_anchor` in criterion covers the detection) |
 
    The model JSON is **copied into a temp dir** before loading, so `from_path`'s
    `.schemview_data/` cache never appears beside a committed fixture or your own design.
 
 2. **Criterion** — `cargo bench -p scale-bench`, the statistical source of truth for
-   latency at 665/100K (`load`/`query`/`matcher` groups). The collector runs it with
-   `--sample-size 20 --measurement-time 3` to keep it to minutes, and only harvests
+   latency at 665/100K (`load`/`query`/`matcher` groups). `matcher/run_match` is given the
+   DUT anchor; `matcher/run_match_auto_anchor` detects it, as the app does. The collector
+   runs criterion with `--sample-size 20 --measurement-time 3` to keep it to minutes, and only harvests
    estimates written by *that* run, so a stale result can't leak into the report.
    **The collector never runs 1M through criterion** — statistical sampling of a 4-second
    load would dominate the run time, and the scenario layer already owns that point. The
@@ -439,10 +440,18 @@ normally and keeps `Dir::Out` on both walks, so those rows are untouched.
 
 ### Matcher
 
-100% hit rate at every basis and every signal count. Wall time scales with **trace signal
-count**, not design size (~3 ms at 1K → ~360-580 ms at 100K across bases), and peak RSS is
-dominated by the loaded design rather than the match. With the #153 `wave_index` cache this
-is a first-launch cost only.
+100% hit rate at every basis and every signal count. **With the DUT anchor given**, as in all
+rows of this run, wall time scales with **trace signal count**, not design size (~3 ms at 1K →
+~360-580 ms at 100K across bases), and peak RSS is dominated by the loaded design rather than
+the match.
+
+Two things these rows do not show:
+
+- **The app detects the anchor.** With the code of this run that cost signals times trace scopes,
+  tens of seconds at 30K signals; since #332 it is [one pass](#anchor-detection-in-one-pass-2026-12-22-332).
+- **It is not a first-launch cost only.** The #153 `wave_index` cache needs a model file, and
+  holds for one trace as it is on disk. A new or changed trace is matched afresh, and a design
+  opened from a filelist has no cache, so it is matched on every load and every trace swap.
 
 ### What this means for the two open issues
 
@@ -493,18 +502,54 @@ by #304, below. `src_index` is not worth pursuing at 4.8%.
 | `Design::from_document` | 533–667 ms | 280–332 ms |
 | warm `cache_hit` | 960–967 ms | 663–688 ms |
 | `nodes_at_path`, one random lookup | 192–445 ns | 734–854 ns |
-| matcher, 100K signals (first launch only, #153) | 101–111 ms | 132–192 ms |
+| matcher, 100K signals, anchor given | 101–111 ms | 132–192 ms |
 
 **The trade is deliberate:** a lookup now touches a node and its string instead of a key
 owned by the map, so it is 2–4x slower. Load saves ~300 ms at 1M; the matcher gives back
-30–80 ms of that, once, because its result is cached. Schematic traversal also looks paths up
-per signal, so `nav` was compared too (median of 5): `cone_with` is unchanged (4.69 → 4.73 ms
+30–80 ms of that whenever no cached result applies (see [Matcher](#matcher)). Schematic
+traversal also looks paths up per signal, so `nav` was compared too (median of 5): `cone_with` is unchanged (4.69 → 4.73 ms
 on `golden`, 4.53 → 4.62 ms at 1M), and `scope_graph` on `golden` moves 0.68 → 0.79 ms at p50
 and 1.16 → 1.12 ms at p95.
 
 The options #304 listed were prototyped on the same data. Build at 1M: `HashMap<String>`
 567 ms, `HashMap<&str>` 438 ms, sorted ids 299 ms, flat table 128 ms. Sorted ids also made
 lookups an order of magnitude slower in that prototype.
+
+### Anchor detection in one pass (2026-12-22, #332)
+
+To find the DUT in the trace, the matcher used to scan all signals again for every candidate
+scope. It now walks the signals once and counts each one for every prefix it has. The chosen
+anchor is the same. Measured on a 4-core Linux cloud VM shared with other jobs, so compare rows
+only with each other. Ranges are over repeated runs.
+
+`detect_anchor` alone, on synthetic designs. Each signal is a variable of the model, and the
+trace scopes are the leaf instances that hold them:
+
+| nodes | signals | trace scopes | before | after |
+| --: | --: | --: | --: | --: |
+| 40K | 10K | 4,096 | 5.1–5.6 s | 5–9 ms |
+| 100K | 1K | 1,000 | 90–175 ms | 0.5–1 ms |
+| 100K | 3K | 3,000 | 0.8–1.5 s | 2–3 ms |
+| 100K | 10K | 10,000 | 8.5–12 s | 6–13 ms |
+| 100K | 30K | 10,000 | 34 s (one run) | 20–33 ms |
+| 100K | 100K | 10,000 | not run | 61–106 ms |
+| 100K | 300K | 10,000 | not run | 193–325 ms |
+
+Both fixture traces (1,682 signals) go from 5–9 ms to 0.7–1.6 ms.
+
+The whole `run_match` in criterion, 100K nodes (means of three runs):
+
+| signals | anchor given | anchor detected |
+| --: | --: | --: |
+| 1K | 1.1–1.2 ms | 2.1–2.3 ms |
+| 10K | 10–14 ms | 19–24 ms |
+| 100K | 94–105 ms | 175–271 ms |
+
+**The cost is linear in signals now, but not zero**: detection takes about as long as the match
+itself, because it looks up one path per prefix (up to seven) for each signal.
+
+These rows no longer time the drop of the 100K-node design, about 12 ms per iteration here.
+Criterion matcher figures from before this change include it.
 
 ### One trace open, and the JSON freed after parsing (2026-12-22, #336)
 

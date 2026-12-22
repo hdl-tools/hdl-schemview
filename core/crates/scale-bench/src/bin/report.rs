@@ -15,6 +15,7 @@ use scale_bench::{
 };
 use svxprobe_matcher::{run_match, MatchOptions};
 use svxprobe_model::{Design, Dir, Document};
+use svxprobe_wave::WaveVar;
 
 const CONE_DEPTH: usize = 6;
 
@@ -27,9 +28,22 @@ fn timed<F: FnMut()>(iters: u32, mut f: F) -> f64 {
     t.elapsed().as_secs_f64() / iters as f64
 }
 
+/// Milliseconds to index `doc` and match `signals`; without an `anchor` the matcher
+/// detects it, as in the app.
+fn time_match(doc: &Document, signals: &[WaveVar], anchor: Option<Vec<String>>) -> f64 {
+    let opts = MatchOptions {
+        excluded_scopes: vec![],
+        anchor,
+    };
+    timed(3, || {
+        let mut d = Design::from_document(doc.clone());
+        std::hint::black_box(run_match(&mut d, signals, &opts));
+    }) * 1e3
+}
+
 fn header() {
-    println!("| basis | nodes | edges | json MB | from_slice ms | parse ms | index ms | scope_graph µs | expand µs | path µs | src µs | cone ms | clk fanout | match ms |");
-    println!("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
+    println!("| basis | nodes | edges | json MB | from_slice ms | parse ms | index ms | scope_graph µs | expand µs | path µs | src µs | cone ms | clk fanout | match ms | match (auto anchor) ms |");
+    println!("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
 }
 
 fn golden_row() {
@@ -45,7 +59,7 @@ fn golden_row() {
     let design = svxprobe_ingest::from_slice(&bytes).unwrap();
     let mb = bytes.len() as f64 / 1e6;
     println!(
-        "| 665 (golden) | {} | {} | {:.2} | {:.3} | - | - | - | - | - | - | - | - | - |",
+        "| 665 (golden) | {} | {} | {:.2} | {:.3} | - | - | - | - | - | - | - | - | - | - |",
         design.nodes().len(),
         design.edges().len(),
         mb,
@@ -96,18 +110,12 @@ fn synth_row(basis: &str, cfg: &SynthConfig) {
         ));
     }) * 1e3;
 
-    let opts = MatchOptions {
-        excluded_scopes: vec![],
-        anchor: Some(vec!["top".to_string()]),
-    };
     let signals = synth_signals(&synth, &design, cfg.signal_count);
-    let match_ms = timed(3, || {
-        let mut d = Design::from_document(synth.doc.clone());
-        std::hint::black_box(run_match(&mut d, &signals, &opts));
-    }) * 1e3;
+    let match_ms = time_match(&synth.doc, &signals, Some(vec!["top".to_string()]));
+    let auto_ms = time_match(&synth.doc, &signals, None);
 
     println!(
-        "| {basis} | {nodes} | {edges} | {mb:.2} | {from_slice_ms:.3} | {parse_ms:.3} | {index_ms:.3} | {sg_us:.1} | {ex_us:.1} | {path_us:.3} | {src_us:.3} | {cone_ms:.3} | {} | {match_ms:.3} |",
+        "| {basis} | {nodes} | {edges} | {mb:.2} | {from_slice_ms:.3} | {parse_ms:.3} | {index_ms:.3} | {sg_us:.1} | {ex_us:.1} | {path_us:.3} | {src_us:.3} | {cone_ms:.3} | {} | {match_ms:.3} | {auto_ms:.3} |",
         synth.clock_fanout,
     );
 }
@@ -175,15 +183,9 @@ fn external_row() {
         ));
     }) * 1e3;
 
-    let opts = MatchOptions {
-        excluded_scopes: vec![],
-        anchor: Some(vec![design.doc.design.clone()]),
-    };
     let signals = signals_from_design(&design, nodes.clamp(1, 20_000));
-    let match_ms = timed(3, || {
-        let mut d = Design::from_document(doc.clone());
-        std::hint::black_box(run_match(&mut d, &signals, &opts));
-    }) * 1e3;
+    let match_ms = time_match(&doc, &signals, Some(vec![design.doc.design.clone()]));
+    let auto_ms = time_match(&doc, &signals, None);
 
     let name = path
         .file_stem()
@@ -191,7 +193,7 @@ fn external_row() {
         .unwrap_or("real")
         .to_string();
     println!(
-        "| {name} (real) | {nodes} | {edges} | {mb:.2} | {from_slice_ms:.3} | {parse_ms:.3} | {index_ms:.3} | {sg_us:.1} | {ex_us:.1} | {path_us:.3} | {src_us:.3} | {cone_ms:.3} | {} | {match_ms:.3} |",
+        "| {name} (real) | {nodes} | {edges} | {mb:.2} | {from_slice_ms:.3} | {parse_ms:.3} | {index_ms:.3} | {sg_us:.1} | {ex_us:.1} | {path_us:.3} | {src_us:.3} | {cone_ms:.3} | {} | {match_ms:.3} | {auto_ms:.3} |",
         h.hot_fanout,
     );
 }

@@ -20,6 +20,7 @@ const api = vi.hoisted(() => ({
   nameRefs: vi.fn(),
   probeNode: vi.fn(),
   probeSource: vi.fn(),
+  signalValues: vi.fn(),
   startupArgs: vi.fn(),
 }));
 vi.mock("./api", () => ({ api }));
@@ -34,6 +35,7 @@ vi.stubGlobal(
   },
 );
 
+const raf = globalThis.requestAnimationFrame;
 const $ = (id: string) => document.getElementById(id)!;
 const flush = () => new Promise((r) => setTimeout(r, 0));
 const shown = (pane: string) =>
@@ -340,5 +342,40 @@ describe("right-clicking a source name with several copies (#327)", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect($("ctxmenu").style.display).toBe("none");
     expect(picker()).toBe("none");
+  });
+});
+
+describe("redrawing the waveform (#333)", () => {
+  it("draws once per animation frame, from the latest state", async () => {
+    const values = [
+      { time: 0, value: "0" },
+      { time: 100, value: "1" },
+    ];
+    api.signalValues.mockResolvedValue(values);
+    const wave = { in_trace: true, signal_ref: 1, full_name: "top.s" };
+    const resp = { ...probe(0), wave } as unknown as ProbeResponse;
+    await bus.publish(bus.crossProbeSelection(resp, ["waveform"]));
+    await vi.waitFor(() => expect($("wave-list").querySelector(".wave-track")).not.toBeNull());
+    await new Promise((r) => requestAnimationFrame(r));
+
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => frames.push(cb));
+    const draws = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    try {
+      const track = $("wave-list").querySelector(".wave-track")!;
+      for (let i = 0; i < 3; i++) $("wave-zoom-in").click();
+      track.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); // marker B
+      expect(draws).not.toHaveBeenCalled();
+      expect(frames).toHaveLength(1);
+      frames.shift()!(0);
+      expect(draws).toHaveBeenCalledTimes(2); // the ruler and the one lane
+      expect($("wave-readout").textContent).toMatch(/^B /);
+
+      $("wave-zoom-reset").click();
+      expect(frames).toHaveLength(1); // the next change asks for a frame again
+    } finally {
+      draws.mockRestore();
+      vi.stubGlobal("requestAnimationFrame", raf);
+    }
   });
 });

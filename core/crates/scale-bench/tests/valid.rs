@@ -3,7 +3,7 @@
 //! rely on. Runs under the existing `cargo test --all` PR gate (fast, small size).
 
 use scale_bench::{build_design, generate, synth_signals, to_json, SynthConfig};
-use svxprobe_matcher::{run_match, MatchOptions};
+use svxprobe_matcher::{detect_anchor, run_match, MatchOptions};
 use svxprobe_model::NodeKind;
 
 /// A small config that fills every per-leaf slot yet stays sub-second.
@@ -75,6 +75,8 @@ fn synth_signals_match() {
     let (mut design, synth) = build_design(&small());
     let signals = synth_signals(&synth, &design, small().signal_count);
     assert!(!signals.is_empty());
+    // So the benchmark rows with and without a forced anchor do the same match.
+    assert_eq!(detect_anchor(&design, &signals, "top"), ["top"]);
     let opts = MatchOptions {
         excluded_scopes: vec![],
         anchor: Some(vec!["top".to_string()]),

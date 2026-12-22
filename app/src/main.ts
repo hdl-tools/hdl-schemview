@@ -1884,8 +1884,7 @@ function placeWireLabels() {
 // Coalesce pan/zoom label work into one pass per animation frame (#263). Scroll
 // events fire faster than `placeWireLabels` completes on a dense scope, and
 // `setZoom` re-enters this path ~3x per wheel tick (its own call, plus the
-// scrollLeft and scrollTop writes). Same pending-flag + rAF shape the waveform
-// pane uses for resize redraws.
+// scrollLeft and scrollTop writes). Same pending-flag + rAF shape as `redrawTracks`.
 let wireLabelFrame = false;
 function scheduleWireLabels() {
   if (wireLabelFrame) return;
@@ -3553,7 +3552,7 @@ function currentView(): TimeWindow {
 // Rebuild the waveform pane: a top ruler row, then, per group (#182), a collapsible
 // header row followed by its lanes (unless collapsed) — each lane a grid row of
 // name | value-at-A | track | reorder (↑/↓) + remove (×). Track/ruler cells are canvases
-// drawn by `redrawTracks` on the shared visible window; the flat grid keeps the time
+// drawn by `paintTracks` on the shared visible window; the flat grid keeps the time
 // columns aligned across every row (#15, #16). The pane is always ≥1 group with an empty
 // trailing one, so there is no "(no signals)" state — a fresh pane shows an empty group.
 function renderWaves() {
@@ -3641,7 +3640,7 @@ function renderLaneRow(list: HTMLElement, tr: WaveTrace, first: boolean, last: b
 
   const value = document.createElement("div");
   value.className = "wave-row-value";
-  // The value text lives in a span so redrawTracks can update it without wiping the
+  // The value text lives in a span so paintTracks can update it without wiping the
   // resizer (textContent on the cell would remove all children).
   const valueLbl = document.createElement("span");
   valueLbl.className = "wave-val-lbl";
@@ -3863,28 +3862,33 @@ function loadColSplit() {
 
 // Rescale the waveform canvases whenever the wave list's box changes — a window resize
 // or a row-splitter drag (#98), which fires no window "resize" event. A ResizeObserver
-// catches both; rAF-coalesced so a burst of size changes triggers a single redraw.
+// catches both.
 // The schematic is deliberately NOT re-fitted on resize: enlarging the pane keeps the
 // drawing at its current scale (signal spacing preserved) and simply reveals empty space
 // below, instead of zooming the whole schematic up. Explicit fit stays on the zoom-reset
 // button / Ctrl+0 (#114).
 function setupResizeRedraw() {
-  let pending = false;
-  const ro = new ResizeObserver(() => {
-    if (pending) return;
-    pending = true;
-    requestAnimationFrame(() => {
-      pending = false;
-      redrawTracks();
-    });
-  });
+  const ro = new ResizeObserver(redrawTracks);
   ro.observe($("wave-list"));
+}
+
+// Redraw the waveform on the next animation frame, once however many changes ask for it:
+// wheel and mouse events arrive faster than the lanes can be drawn.
+let tracksFrame = false;
+function redrawTracks() {
+  if (tracksFrame) return;
+  tracksFrame = true;
+  requestAnimationFrame(() => {
+    tracksFrame = false;
+    paintTracks();
+  });
 }
 
 // Size each canvas to its laid-out cell and draw on the current window. Reading
 // clientWidth forces the layout needed to get the real column width; called after a
-// rebuild, on resize, and on every zoom/pan/marker change (no DOM rebuild needed).
-function redrawTracks() {
+// rebuild, on resize, and on every zoom/pan/marker change (no DOM rebuild needed), always
+// through `redrawTracks`.
+function paintTracks() {
   const list = $("wave-list");
   const view = currentView();
   const scale = displayScale(state.timescale, state.waveUnit);
@@ -4725,7 +4729,7 @@ function initSettings() {
 
 // Waveform zoom / pan / marker interaction. Listeners are delegated on #wave-list so
 // they survive the per-change canvas rebuilds. Pixel→time uses each canvas's laid-out
-// rect (drawing width == clientWidth, so 1 CSS px == 1 device px — see redrawTracks).
+// rect (drawing width == clientWidth, so 1 CSS px == 1 device px — see paintTracks).
 function setupWaveInteraction() {
   const list = $("wave-list");
   const tMax = () => maxTime(laneList());

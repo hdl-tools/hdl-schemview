@@ -4,6 +4,7 @@ import {
   isDigital,
   isUnknown,
   buildSegments,
+  drawTrack,
   timeToX,
   xToTime,
   zoomWindow,
@@ -29,6 +30,7 @@ import {
   normalizeGroups,
   workingGroupIndex,
   moveLaneTo,
+  type Segment,
   type WaveTrace,
   type WaveGroup,
 } from "./wave";
@@ -74,17 +76,160 @@ describe("isUnknown", () => {
 });
 
 describe("buildSegments", () => {
-  it("holds each value until the next change, last to tMax", () => {
-    const segs = buildSegments(vc([[0, "0"], [10, "1"]]), 25);
-    expect(segs).toEqual([
-      { t0: 0, t1: 10, value: "0" },
-      { t0: 10, t1: 25, value: "1" },
+  const brief = (segs: Segment[]) => segs.map((s) => [s.t0, s.t1, s.value]);
+
+  it("holds each value until the next change, last to the window's end", () => {
+    const segs = buildSegments(vc([[0, "0"], [10, "1"]]), { t0: 0, t1: 25 }, 100);
+    expect(brief(segs)).toEqual([
+      [0, 10, "0"],
+      [10, 25, "1"],
     ]);
+    expect(segs.map((s) => s.last)).toEqual([false, true]);
   });
 
-  it("never produces a backwards segment when tMax precedes the last change", () => {
-    const segs = buildSegments(vc([[0, "0"], [40, "1"]]), 25);
-    expect(segs[segs.length - 1]).toEqual({ t0: 40, t1: 40, value: "1" });
+  it("starts at the change holding at the left edge and stops past the right one", () => {
+    const vals = vc(Array.from({ length: 100 }, (_, i) => [i * 10, i % 2 ? "1" : "0"]));
+    // 10 px per tick; the change at 500 is 50 px left of the window, the one at 520 past it.
+    expect(brief(buildSegments(vals, { t0: 505, t1: 515 }, 100))).toEqual([
+      [500, 510, "0"],
+      [510, 520, "1"],
+    ]);
+    // Nothing changes inside the window: only the value held across it.
+    expect(brief(buildSegments(vals, { t0: 503, t1: 507 }, 100))).toEqual([[500, 510, "0"]]);
+  });
+
+  it("keeps a change just outside, whose transition reaches into the window", () => {
+    const vals = vc([[0, "00"], [98, "01"], [202, "10"], [300, "11"]]);
+    const segs = buildSegments(vals, { t0: 100, t1: 200 }, 100);
+    expect(segs.map((s) => s.t0)).toEqual([0, 98, 202]);
+  });
+
+  it("is empty before the first change comes into view", () => {
+    expect(buildSegments(vc([[500, "1"]]), { t0: 0, t1: 100 }, 100)).toEqual([]);
+    expect(buildSegments([], { t0: 0, t1: 100 }, 100)).toEqual([]);
+  });
+
+  it("merges the changes of one pixel column, keeping the value held after them", () => {
+    const vals = vc([[0, "00"], [50, "01"], [51, "10"], [52, "11"], [60, "00"]]);
+    const segs = buildSegments(vals, { t0: 0, t1: 100 }, 10); // 10 ticks per pixel
+    expect(brief(segs)).toEqual([
+      [0, 50, "00"],
+      [50, 60, "11"],
+      [60, 100, "00"],
+    ]);
+    expect(segs.map((s) => s.merged)).toEqual([false, true, false]);
+  });
+
+  it("does not merge neighbours in different columns", () => {
+    const vals = vc([[0, "0"], [19, "1"], [20, "0"]]);
+    expect(buildSegments(vals, { t0: 0, t1: 100 }, 10)).toHaveLength(3);
+  });
+
+  it("flags a level edge only where a merged single-bit column has one", () => {
+    const view = { t0: 0, t1: 100 };
+    const edges = (v: [number, string][]) => buildSegments(vc(v), view, 10).map((s) => s.edge);
+    expect(edges([[0, "0"], [50, "1"], [51, "0"]])).toEqual([false, true]); // glitch
+    expect(edges([[0, "0"], [50, "0"], [51, "0"]])).toEqual([false, false]); // repeats, as in a sub-bus
+    expect(edges([[0, "0"], [50, "x"], [70, "1"]])).toEqual([false, false, false]);
+  });
+
+  it.each([
+    ["1-bit", "0", "1", "x"],
+    ["1-bit", "0", "1", "z"],
+    ["bus", "0000", "0001", "00x0"],
+    ["bus", "0000", "0001", "zzzz"],
+  ])("flags one unknown among a %s lane's merged changes", (_, a, b, unknown) => {
+    const vals = vc(Array.from({ length: 10000 }, (_, i) => [i, i % 2 ? a : b]));
+    vals[5050].value = unknown;
+    const hit = buildSegments(vals, { t0: 0, t1: 10000 }, 100).filter((s) => s.unknown);
+    expect(brief(hit)).toEqual([[5000, 5100, vals[5099].value]]);
+  });
+
+  it("flags an unknown narrower than a pixel, not one wide enough to be drawn", () => {
+    const flags = (t1: number) =>
+      buildSegments(vc([[0, "00"], [58, "xx"], [t1, "00"]]), { t0: 0, t1: 100 }, 10).map(
+        (s) => s.unknown,
+      );
+    expect(flags(61)).toEqual([false, true, false]); // two columns, 0.3 px
+    expect(flags(90)).toEqual([false, false, false]);
+  });
+
+  it("does not take a real or a string for an unknown value", () => {
+    const vals = vc([[0, "1.5"], [50, "-1"], [51, "NaN"], [52, "Idle"], [53, "3"]]);
+    const segs = buildSegments(vals, { t0: 0, t1: 100 }, 10);
+    expect(segs.some((s) => s.unknown)).toBe(false);
+  });
+
+  it("does work bounded by the pane's width, not by the number of changes", () => {
+    const n = 100000;
+    let reads = 0;
+    const vals = Array.from({ length: n }, (_, i) => ({
+      get time() {
+        reads++;
+        return i;
+      },
+      get value() {
+        reads++;
+        return i % 2 ? "0101" : "1010";
+      },
+    }));
+    buildSegments(vals, { t0: 0, t1: n }, 500); // the first call sums the lane up once
+    for (const view of [{ t0: 0, t1: n }, { t0: 50000, t1: 50020 }]) {
+      reads = 0;
+      expect(buildSegments(vals, view, 500).length).toBeLessThan(520);
+      expect(reads).toBeLessThan(500 * 40);
+    }
+  });
+});
+
+describe("drawTrack", () => {
+  // Records what is painted, in order: [fill colour, x, width] of each fillRect, and the
+  // number of strokes.
+  const paint = (values: ReturnType<typeof vc>, t1: number) => {
+    const fills: [string, number, number][] = [];
+    const strokes: number[] = [];
+    const ctx: Record<string, unknown> = {
+      fillRect: (x: number, _y: number, w: number) =>
+        fills.push([ctx.fillStyle as string, x, w]),
+      stroke: () => strokes.push(fills.length),
+      measureText: () => ({ width: 6 }),
+    };
+    for (const m of ["clearRect", "beginPath", "moveTo", "lineTo", "fillText"]) ctx[m] = () => {};
+    const canvas = { width: 100, height: 20, getContext: () => ctx };
+    drawTrack(canvas as unknown as HTMLCanvasElement, values, { t0: 0, t1 }, { a: null, b: null });
+    return { fills, strokes };
+  };
+
+  it.each([
+    ["1-bit", "0", "1", "x"],
+    ["bus", "00", "01", "0z"],
+  ])("paints a merged unknown over its neighbours on a %s lane", (_, a, b, unknown) => {
+    const vals = vc(Array.from({ length: 10000 }, (_, i) => [i, i % 2 ? a : b]));
+    vals[5050].value = unknown;
+    const { fills, strokes } = paint(vals, 10000);
+    expect(fills[fills.length - 1]).toEqual(["#e57373", 50, 1]);
+    expect(strokes[strokes.length - 1]).toBeLessThan(fills.length); // no line is drawn after it
+  });
+
+  it("fills every column of a clock that is too fast to draw", () => {
+    const vals = vc(Array.from({ length: 10000 }, (_, i) => [i, i % 2 ? "1" : "0"]));
+    const columns = Array.from({ length: 100 }, (_, x) => ["#7fd", x, 1]);
+    expect(paint(vals, 10000).fills).toEqual(columns);
+  });
+
+  it("strokes an edge only where a 1-bit level changes", () => {
+    const rails = 4; // one per value
+    expect(paint(vc([[0, "0"], [30, "1"], [60, "1"], [80, "0"]]), 100).strokes.length).toBe(rails + 2);
+  });
+
+  it("shows the flip at the start of a merged column", () => {
+    const { fills } = paint(vc([[0, "0"], [50, "1"], [50.5, "1"]]), 100);
+    expect(fills).toEqual([["#7fd", 50, 1]]);
+  });
+
+  it("draws a repeated single-bit value as a flat line", () => {
+    const vals = vc(Array.from({ length: 10000 }, (_, i) => [i, "0"]));
+    expect(paint(vals, 10000).fills).toEqual([]);
   });
 });
 
@@ -154,6 +299,7 @@ describe("valueAt", () => {
     expect(valueAt(vals, 10)).toBe("1");
     expect(valueAt(vals, 15)).toBe("1");
     expect(valueAt(vals, 99)).toBe("0");
+    expect(valueAt(vals, Number.POSITIVE_INFINITY)).toBe("0");
   });
 
   it("returns empty before the first sample", () => {
@@ -293,6 +439,10 @@ describe("nearestEdge", () => {
     expect(nearestEdge(vals, 4)).toBe(0);
     expect(nearestEdge(vals, 6)).toBe(10);
     expect(nearestEdge(vals, 100)).toBe(20);
+  });
+  it("prefers the earlier of two equally near changes", () => {
+    expect(nearestEdge(vals, 5)).toBe(0);
+    expect(nearestEdge(vals, -3)).toBe(0);
   });
   it("returns null for an empty trace", () => {
     expect(nearestEdge([], 5)).toBeNull();
