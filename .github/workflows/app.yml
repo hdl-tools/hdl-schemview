@@ -86,6 +86,13 @@ jobs:
           SVX_BUILD_REV: ${{ github.sha }}
         run: cargo build
 
+      # Linux only: a Windows test binary lacks the app manifest that the dialog
+      # plugin's common controls need, and does not start.
+      - name: Tauri shell (command tests)
+        if: runner.os == 'Linux'
+        working-directory: app/src-tauri
+        run: cargo test --lib
+
       # The only automated exercise of the `--bench` self re-exec (#240 tier 1):
       # the parent spawns `current_exe() --bench-scenario` once per row, so this
       # fails if argv round-tripping ever breaks. `golden` is the embedded

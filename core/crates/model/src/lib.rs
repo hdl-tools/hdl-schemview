@@ -712,6 +712,8 @@ pub struct Design {
     /// `src_index`'s narrowest-covering-node outcome: a usage span is finer than the
     /// enclosing declaration and would silently alter every existing click-to-probe.
     name_ref_index: HashMap<u32, Lapper<usize, usize>>,
+    /// Set by the matcher's `run_match`. A cross-probe engine keeps its links with the
+    /// trace instead, so that it can switch traces while the design is shared.
     pub wave_index: WaveIndex,
 }
 

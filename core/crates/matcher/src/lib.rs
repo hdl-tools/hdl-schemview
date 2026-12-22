@@ -12,7 +12,7 @@ pub mod normalize;
 
 use std::collections::{BTreeMap, HashSet};
 
-use svxprobe_model::{Design, NodeId, NodeKind, WaveSignalRef};
+use svxprobe_model::{Design, NodeId, NodeKind, WaveIndex, WaveSignalRef};
 use svxprobe_wave::WaveVar;
 
 use genblk::{is_genblock, GenblkFallback};
@@ -75,8 +75,20 @@ impl MatchReport {
     }
 }
 
-/// Run the matcher, populating `design.wave_index` for matched signals.
+/// Run the matcher and set `design.wave_index` to the matched signals.
 pub fn run_match(design: &mut Design, signals: &[WaveVar], opts: &MatchOptions) -> MatchReport {
+    let (index, report) = match_signals(design, signals, opts);
+    design.wave_index = index;
+    report
+}
+
+/// The matcher itself. It only reads the design, so a trace can be matched while the
+/// design stays in use (#337).
+pub fn match_signals(
+    design: &Design,
+    signals: &[WaveVar],
+    opts: &MatchOptions,
+) -> (WaveIndex, MatchReport) {
     let design_top = design.doc.design.clone();
     let anchor = opts
         .anchor
@@ -212,10 +224,12 @@ pub fn run_match(design: &mut Design, signals: &[WaveVar], opts: &MatchOptions) 
 
     // Insert aliases first so a node's direct signal wins the by-node mapping.
     to_index.sort_by_key(|&(_, _, is_alias)| !is_alias);
-    for (nid, var_ref, _) in to_index {
-        design.wave_index.insert(nid, WaveSignalRef(var_ref as u64));
-    }
-    report
+    let index = WaveIndex::from_pairs(
+        to_index
+            .into_iter()
+            .map(|(nid, var_ref, _)| (nid, WaveSignalRef(var_ref as u64))),
+    );
+    (index, report)
 }
 
 /// Pick the best *signal* node at a path: prefer Var/Memory > Net > Port. Returns

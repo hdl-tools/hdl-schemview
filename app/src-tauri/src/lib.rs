@@ -3,6 +3,11 @@
 //! All logic lives in `svxprobe-gui` (CI-tested without a UI toolkit). These
 //! commands just lock the session and forward calls; serialization is automatic.
 //!
+//! **Threads (#337):** Tauri runs a non-async command on the UI thread, which is fine
+//! for a quick answer and keeps those in the order they were asked. Reading a model, a
+//! trace or a source file can take long, so that is `async`, runs on a thread of its own
+//! and never holds the lock that a quick answer needs. See [`Slot`].
+//!
 //! **Multi-session (#168):** the shell keys sessions by id in a map so that
 //! independent windows (e.g. waveform panes each loading their own trace, #170)
 //! can hold different designs/traces at once. Every command takes an optional
@@ -12,7 +17,7 @@
 //! drop it via `unload_design` on close.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use svxprobe_gui::{
     ConeLimits, NameRefDto, ProbeResponse, Projection, Session, SignalEntry, SourceFile,
@@ -24,16 +29,74 @@ mod console;
 pub use console::attach_parent_console;
 use svxprobe_schematic::SchematicGraph;
 use svxprobe_wave::{TraceTimescale, ValueChange};
+use tauri::async_runtime::{spawn_blocking, Mutex as AsyncMutex};
 use tauri::State;
 
 /// The session id used when a command omits `session_id` — the main window's
 /// design. Keeps existing single-session callers working untouched (#168).
 const DEFAULT_SESSION: &str = "main";
 
-/// Loaded sessions keyed by id (empty until the first `load_design`). Each entry
-/// is one loaded design + trace; independent windows own separate entries (#168).
+/// One window's design + trace.
+struct Slot {
+    id: String,
+    /// Held by a load, trace swap or unload from start to end. Those of one session run
+    /// one at a time, so none of them has to expect the session to be replaced or dropped
+    /// underneath it. They queue here once their command runs. That is normally the order
+    /// they were asked for in, but Tauri does not promise it for two sent back to back.
+    changing: AsyncMutex<()>,
+    /// The session, `None` until it is loaded and again once its window has closed.
+    /// Commands wait for this lock on the UI thread, so it is only held for one answer,
+    /// or to put a finished load in place — never while a model or trace is loaded.
+    session: Mutex<Option<Session>>,
+}
+
+impl Slot {
+    /// Run `f` against the session. Errors loudly if there is none.
+    fn with<T>(&self, f: impl FnOnce(&mut Session) -> CmdResult<T>) -> CmdResult<T> {
+        let mut session = lock(&self.session);
+        let session = session
+            .as_mut()
+            .ok_or_else(|| format!("no design loaded for session '{}'", self.id))?;
+        f(session)
+    }
+
+    /// Put `session` in place and return the design's top scope. The previous session is
+    /// freed after the lock is released, since that takes a while for a large one.
+    fn store(&self, session: Session) -> String {
+        let top = session.design_top();
+        let old = lock(&self.session).replace(session);
+        drop(old);
+        top
+    }
+}
+
+/// Lock `m` even if a command panicked while holding it. Nothing here is left half
+/// changed by that: an answer changes at most the probe context, which every probe sets,
+/// and the cache of loaded signals. Refusing would make the window unusable for good.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sessions keyed by id; independent windows own separate entries (#168). A slot is
+/// created on first use and stays: it is tiny once its session is dropped.
 #[derive(Default)]
-struct AppState(Mutex<HashMap<String, Session>>);
+struct AppState(Mutex<HashMap<String, Arc<Slot>>>);
+
+impl AppState {
+    /// The slot of `session_id`, defaulting to [`DEFAULT_SESSION`].
+    fn slot(&self, session_id: Option<String>) -> Arc<Slot> {
+        let id = session_id.unwrap_or_else(|| DEFAULT_SESSION.to_string());
+        let new = |id: &String| {
+            Arc::new(Slot {
+                id: id.clone(),
+                changing: AsyncMutex::default(),
+                session: Mutex::default(),
+            })
+        };
+        let mut slots = lock(&self.0);
+        Arc::clone(slots.entry(id).or_insert_with_key(new))
+    }
+}
 
 /// CLI launch arguments parsed before the window opened (#136); `None` for a
 /// normal no-argument launch. The frontend pulls this once via `startup_args`.
@@ -52,61 +115,59 @@ type CmdResult<T> = Result<T, String>;
 ///
 /// Generic over `Display` rather than naming `anyhow::Error`, so the shell does
 /// not take a direct dependency on anyhow for one formatting call. Intended for
-/// the anyhow-returning commands; a `PoisonError` carries no chain and stays on
-/// `to_string()` at its own call sites.
+/// the anyhow-returning commands.
 fn fmt_err<E: std::fmt::Display>(e: E) -> String {
     format!("{e:#}")
 }
 
-/// Resolve `session_id` (defaulting to [`DEFAULT_SESSION`]), look up its loaded
-/// session, and run `f` against it. Errors loudly if that session isn't loaded.
+/// Run `f` against the session `session_id`.
 fn with_session<T>(
-    state: &State<AppState>,
+    state: &AppState,
     session_id: Option<String>,
     f: impl FnOnce(&mut Session) -> CmdResult<T>,
 ) -> CmdResult<T> {
-    let id = session_id.unwrap_or_else(|| DEFAULT_SESSION.to_string());
-    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
-    let session = guard
-        .get_mut(&id)
-        .ok_or_else(|| format!("no design loaded for session '{id}'"))?;
-    f(session)
+    state.slot(session_id).with(f)
 }
 
-/// Insert a freshly-loaded session under its id (default `"main"`) and return the
-/// design's top scope. Replaces any existing session with that id.
-fn store_session(
-    state: &State<AppState>,
+/// Run slow `work` on a thread of its own, not on one of the few that serve all async
+/// commands. A panic in it comes back as an error.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> CmdResult<T> + Send + 'static,
+) -> CmdResult<T> {
+    spawn_blocking(work).await.map_err(fmt_err)?
+}
+
+/// Run `work`, which loads, changes or drops the session `session_id`, once those already
+/// running or waiting for that session are done.
+async fn change_session<T: Send + 'static>(
+    state: &AppState,
     session_id: Option<String>,
-    session: Session,
-) -> CmdResult<String> {
-    let id = session_id.unwrap_or_else(|| DEFAULT_SESSION.to_string());
-    let top = session.design_top();
-    state
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(id, session);
-    Ok(top)
+    work: impl FnOnce(&Slot) -> CmdResult<T> + Send + 'static,
+) -> CmdResult<T> {
+    let slot = state.slot(session_id);
+    let _turn = slot.changing.lock().await;
+    let theirs = Arc::clone(&slot);
+    blocking(move || work(&theirs)).await
 }
 
 #[tauri::command]
-fn load_design(
-    state: State<AppState>,
+async fn load_design(
+    state: State<'_, AppState>,
     session_id: Option<String>,
     model: String,
     trace: String,
     excluded: Vec<String>,
     src_root: String,
 ) -> CmdResult<String> {
-    let session = Session::load(&model, &trace, excluded, &src_root).map_err(fmt_err)?;
-    store_session(&state, session_id, session)
+    change_session(&state, session_id, move |slot| {
+        let session = Session::load(&model, &trace, excluded, &src_root).map_err(fmt_err)?;
+        Ok(slot.store(session))
+    })
+    .await
 }
 
 /// Designlist flow (#93): elaborate a `.f` filelist with the external pyslang
 /// harness (`svxprobe-elaborate` on PATH), then load the produced model.
-/// `async` so the multi-second subprocess runs off the main thread and the
-/// window keeps painting (Tauri executes non-async commands on the UI thread).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // Tauri command mirrors the elaborate flow's inputs + session_id
 async fn elaborate_and_load(
@@ -123,36 +184,54 @@ async fn elaborate_and_load(
     // Optional so an omitted arg means "no C sources declared" (#222) — the same
     // shape as session_id, keeping existing callers working unchanged.
     let hls_src = hls_src.unwrap_or_default();
-    let session = Session::elaborate_and_load(
-        &filelist, &top, &incdirs, &trace, excluded, &src_root, &hls_src,
-    )
-    .map_err(fmt_err)?;
-    store_session(&state, session_id, session)
+    change_session(&state, session_id, move |slot| {
+        let session = Session::elaborate_and_load(
+            &filelist, &top, &incdirs, &trace, excluded, &src_root, &hls_src,
+        )
+        .map_err(fmt_err)?;
+        Ok(slot.store(session))
+    })
+    .await
 }
 
 /// Swap a session's trace, reusing its already-ingested design (#176). Backs a waveform
 /// pane's "Load trace…" (#170): the design is unchanged, so this skips the model
 /// re-ingest — and, for a designlist, the whole re-elaboration — that a full
 /// `load_design`/`elaborate_and_load` would pay.
+///
+/// The session keeps answering for its old trace until the new one is open and matched,
+/// and keeps that trace if either fails.
 #[tauri::command]
-fn load_trace(state: State<AppState>, session_id: Option<String>, trace: String) -> CmdResult<()> {
-    with_session(&state, session_id, |s| {
-        s.load_trace(&trace).map_err(fmt_err)
+async fn load_trace(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    trace: String,
+) -> CmdResult<()> {
+    change_session(&state, session_id, move |slot| {
+        let loader = slot.with(|s| Ok(s.trace_loader()))?;
+        let trace = loader.open(&trace).map_err(fmt_err)?;
+        let old = slot.with(|s| Ok(s.swap_trace(trace)))?;
+        drop(old); // outside the lock, like the old session in `Slot::store`
+        Ok(())
     })
+    .await
 }
 
 /// Drop a session (window closed, #168). Idempotent — unloading an unknown id is a
-/// no-op, so a double close or a never-loaded pane can't error.
+/// no-op, so a double close or a never-loaded pane can't error. Closing a window that is
+/// still loading drops the session once the load is done.
 #[tauri::command]
-fn unload_design(state: State<AppState>, session_id: Option<String>) -> CmdResult<()> {
-    let id = session_id.unwrap_or_else(|| DEFAULT_SESSION.to_string());
-    state.0.lock().map_err(|e| e.to_string())?.remove(&id);
-    Ok(())
+async fn unload_design(state: State<'_, AppState>, session_id: Option<String>) -> CmdResult<()> {
+    change_session(&state, session_id, |slot| {
+        let old = lock(&slot.session).take();
+        drop(old);
+        Ok(())
+    })
+    .await
 }
 
-/// `async` for the reason stated on `elaborate_and_load` above: Tauri runs a
-/// non-async command on the UI thread, and this one builds a whole scope's
-/// graph — ~1,100 boxes under the gate-level projection (#266).
+/// `async` because it builds a whole scope's graph — ~1,100 boxes under the gate-level
+/// projection (#266).
 #[tauri::command]
 async fn scope_graph(
     state: State<'_, AppState>,
@@ -293,20 +372,21 @@ fn signal_values(
     with_session(&state, session_id, |s| Ok(s.signal_values(signal_ref)))
 }
 
+/// Read without the session's lock: on a slow network share this can take a while.
 #[tauri::command]
-fn source_text(state: State<AppState>, session_id: Option<String>, file: u32) -> CmdResult<String> {
-    with_session(&state, session_id, |s| {
-        s.source_text(file).map_err(fmt_err)
-    })
+async fn source_text(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    file: u32,
+) -> CmdResult<String> {
+    let path = with_session(&state, session_id, |s| s.source_path(file).map_err(fmt_err))?;
+    blocking(move || path.read().map_err(fmt_err)).await
 }
 
 /// Every source file in the design, with its language (#159). The frontend reveals a
 /// C/C++ source pane when this reports a non-SystemVerilog file (an HLS flow).
 #[tauri::command]
-fn source_files(
-    state: State<AppState>,
-    session_id: Option<String>,
-) -> CmdResult<Vec<SourceFile>> {
+fn source_files(state: State<AppState>, session_id: Option<String>) -> CmdResult<Vec<SourceFile>> {
     with_session(&state, session_id, |s| Ok(s.source_files()))
 }
 
@@ -422,4 +502,315 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running hdl-schemview");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tauri::async_runtime::{block_on, spawn};
+    use tauri::test::{mock_app, MockRuntime};
+    use tauri::{App, AppHandle, Manager};
+
+    /// The clock's name in the fixture trace and in `write_vcd`'s. They differ, so an
+    /// answer tells which trace it is for.
+    const FST_CLK: &str = "tb.dut.clk";
+    const OTHER_CLK: &str = "picorv32_soc.clk";
+
+    fn fixture(rel: &str) -> String {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/picorv32_soc");
+        root.join(rel).to_string_lossy().into_owned()
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hdl-schemview-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A VCD in which only the top's clock exists.
+    fn write_vcd(dir: &Path) -> String {
+        let vcd = "$timescale 1ns $end\n$scope module picorv32_soc $end\n\
+             $var wire 1 ! clk $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n#1\n1!\n";
+        let path = dir.join("other.vcd");
+        std::fs::write(&path, vcd).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Load the fixture as session `id`, with the sources under `src_root`.
+    async fn load_from(
+        app: &AppHandle<MockRuntime>,
+        id: &str,
+        trace: String,
+        src_root: &Path,
+    ) -> CmdResult<String> {
+        let (id, model) = (Some(id.to_string()), fixture("golden/hierarchy.json"));
+        let src_root = src_root.to_string_lossy().into_owned();
+        load_design(app.state(), id, model, trace, vec![], src_root).await
+    }
+
+    async fn load(app: &AppHandle<MockRuntime>, id: &str) -> CmdResult<String> {
+        let trace = fixture("traces/picorv32_soc.fst");
+        load_from(app, id, trace, Path::new(&fixture("../.."))).await
+    }
+
+    /// An app with the fixture loaded as the main session.
+    fn app() -> App<MockRuntime> {
+        let app = mock_app();
+        app.manage(AppState::default());
+        block_on(load(app.handle(), DEFAULT_SESSION)).unwrap();
+        app
+    }
+
+    /// The clock's name in the trace the main session answers for.
+    fn clk(app: &AppHandle<MockRuntime>) -> String {
+        let probe = probe_node(app.state(), None, "picorv32_soc.clk".into(), None).unwrap();
+        probe.unwrap().wave.full_name
+    }
+
+    /// Where source file 0 is, relative to the source root.
+    fn source_path(app: &App<MockRuntime>) -> String {
+        let files = source_files(app.state(), None).unwrap();
+        files.into_iter().find(|f| f.id == 0).unwrap().path
+    }
+
+    /// Start a change of session `id` that goes on until something is sent, and wait for
+    /// it to have its turn.
+    fn hold(app: &App<MockRuntime>, id: &str) -> mpsc::Sender<()> {
+        let (started, has_started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (app, id) = (app.handle().clone(), Some(id.to_string()));
+        spawn(async move {
+            let work = move |_: &Slot| {
+                started.send(()).unwrap();
+                released.recv().map_err(fmt_err)
+            };
+            change_session(&app.state::<AppState>(), id, work).await
+        });
+        has_started.recv().unwrap();
+        release
+    }
+
+    /// A file that whoever opens it has to wait for, as on a network share that has
+    /// stalled. Linux makes them wait while someone holds a write lease on the file; it
+    /// ends when this is dropped, or after 45 s.
+    #[cfg(target_os = "linux")]
+    struct Stalled(std::fs::File);
+
+    #[cfg(target_os = "linux")]
+    impl Stalled {
+        fn new(path: impl AsRef<Path>) -> Self {
+            let file = Stalled(std::fs::File::open(path).unwrap());
+            // Sent to the holder when somebody opens the file; it would end the process.
+            // SAFETY: ignoring a signal runs no handler.
+            unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
+            file.fcntl(libc::F_SETLEASE, libc::F_WRLCK);
+            file
+        }
+
+        fn fcntl(&self, command: i32, arg: i32) -> i32 {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is open, and these commands take an integer.
+            let got = unsafe { libc::fcntl(self.0.as_raw_fd(), command, arg) };
+            assert!(got >= 0, "{}", std::io::Error::last_os_error());
+            got
+        }
+
+        fn wait_until_opened(&self) {
+            while self.fcntl(libc::F_GETLEASE, 0) == libc::F_WRLCK {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// The main session still answers for its old trace, both on the UI thread and in an
+    /// async command.
+    #[cfg(target_os = "linux")]
+    fn assert_answers(app: &App<MockRuntime>) {
+        let (tx, answer) = mpsc::channel();
+        let (handle, probe) = (app.handle().clone(), tx.clone());
+        std::thread::spawn(move || probe.send(clk(&handle)));
+        let handle = app.handle().clone();
+        spawn(async move {
+            let graph = scope_graph(handle.state(), None, "picorv32_soc".into(), None).await;
+            tx.send(graph.unwrap().root)
+        });
+        let answer = || answer.recv_timeout(Duration::from_secs(10));
+        let mut answers = [answer(), answer()].map(|a| a.expect("a command had to wait"));
+        answers.sort();
+        assert_eq!(answers, ["picorv32_soc", FST_CLK]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_answers_while_its_trace_is_swapped() {
+        let app = app();
+        let dir = scratch("swap");
+        let trace = write_vcd(&dir);
+        let stalled = Stalled::new(&trace);
+        let handle = app.handle().clone();
+        let swap = spawn(async move { load_trace(handle.state(), None, trace).await });
+        stalled.wait_until_opened();
+        assert_answers(&app);
+
+        drop(stalled);
+        block_on(swap).unwrap().unwrap();
+        assert_eq!(clk(app.handle()), OTHER_CLK);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_answers_while_a_load_replaces_it() {
+        let app = app();
+        let dir = scratch("load");
+        let trace = write_vcd(&dir);
+        let stalled = Stalled::new(&trace);
+        let handle = app.handle().clone();
+        let loading =
+            spawn(async move { load_from(&handle, DEFAULT_SESSION, trace, Path::new(".")).await });
+        stalled.wait_until_opened();
+        assert_answers(&app);
+
+        drop(stalled);
+        block_on(loading).unwrap().unwrap();
+        assert_eq!(clk(app.handle()), OTHER_CLK);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_answers_while_its_sources_are_read() {
+        let app = app();
+        let dir = scratch("slow-source");
+        let source = dir.join(source_path(&app));
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "module slow;").unwrap();
+        let trace = fixture("traces/picorv32_soc.fst");
+        block_on(load_from(app.handle(), DEFAULT_SESSION, trace, &dir)).unwrap();
+
+        let stalled = Stalled::new(&source);
+        // As many as there are threads for async commands, which they must not take up.
+        let threads = std::thread::available_parallelism().unwrap().get();
+        let reads: Vec<_> = (0..threads)
+            .map(|_| {
+                let handle = app.handle().clone();
+                spawn(async move { source_text(handle.state(), None, 0).await })
+            })
+            .collect();
+        stalled.wait_until_opened();
+        assert_answers(&app);
+
+        drop(stalled);
+        for read in reads {
+            assert_eq!(block_on(read).unwrap().unwrap(), "module slow;");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_swap_or_load_keeps_what_was_loaded() {
+        let app = app();
+        for bad in [
+            "traces/no-such-trace.fst",
+            "golden/hierarchy.json",
+            "traces",
+        ] {
+            assert!(block_on(load_trace(app.state(), None, fixture(bad))).is_err());
+            assert_eq!(clk(app.handle()), FST_CLK);
+        }
+        // A single header block, but not of a header's length: the FST reader panics.
+        let dir = scratch("bad-trace");
+        let bad = dir.join("bad.fst");
+        let mut block = [0; 56];
+        block[8] = 55;
+        std::fs::write(&bad, block).unwrap();
+        let bad = bad.to_string_lossy().into_owned();
+        let e = block_on(load_trace(app.state(), None, bad)).unwrap_err();
+        assert!(e.contains("panicked"), "{e}");
+        assert_eq!(clk(app.handle()), FST_CLK);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (model, trace) = (fixture("no-such-model.json"), fixture("traces"));
+        let load = load_design(app.state(), None, model, trace, vec![], ".".into());
+        assert!(block_on(load).is_err());
+        assert_eq!(clk(app.handle()), FST_CLK);
+    }
+
+    #[test]
+    fn a_window_closed_while_it_loads_leaves_no_session() {
+        let app = app();
+        let release = hold(&app, "waveform-1");
+        let handle = app.handle().clone();
+        let loading = spawn(async move { load(&handle, "waveform-1").await });
+        std::thread::sleep(Duration::from_millis(50)); // the load is waiting for its turn
+        let handle = app.handle().clone();
+        let closing =
+            spawn(async move { unload_design(handle.state(), Some("waveform-1".into())).await });
+
+        // Another window is not held up.
+        assert_eq!(
+            block_on(load(app.handle(), "waveform-2")).unwrap(),
+            "picorv32_soc"
+        );
+
+        release.send(()).unwrap();
+        assert_eq!(block_on(loading).unwrap().unwrap(), "picorv32_soc");
+        block_on(closing).unwrap().unwrap();
+        let e = trace_timescale(app.state(), Some("waveform-1".into())).unwrap_err();
+        assert_eq!(e, "no design loaded for session 'waveform-1'");
+    }
+
+    #[test]
+    fn a_swap_asked_for_during_a_load_applies_to_the_new_design() {
+        let app = app();
+        let dir = scratch("load-then-swap");
+        let trace = write_vcd(&dir);
+        let release = hold(&app, DEFAULT_SESSION);
+        let handle = app.handle().clone();
+        let loading = spawn(async move { load(&handle, DEFAULT_SESSION).await });
+        std::thread::sleep(Duration::from_millis(50)); // the load is waiting for its turn
+        let handle = app.handle().clone();
+        let swap = spawn(async move { load_trace(handle.state(), None, trace).await });
+        release.send(()).unwrap();
+        block_on(loading).unwrap().unwrap();
+        block_on(swap).unwrap().unwrap();
+        assert_eq!(clk(app.handle()), OTHER_CLK);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_panic_does_not_make_the_session_unusable() {
+        let app = app();
+        let state = app.state::<AppState>();
+        let probe = std::panic::AssertUnwindSafe(|| {
+            with_session::<()>(&state, None, |_| panic!("in an answer"))
+        });
+        assert!(std::panic::catch_unwind(probe).is_err());
+        assert_eq!(clk(app.handle()), FST_CLK);
+
+        let change = change_session::<()>(&state, None, |_| panic!("in a change"));
+        assert!(block_on(change).is_err());
+        assert_eq!(clk(app.handle()), FST_CLK);
+        assert!(block_on(load(app.handle(), DEFAULT_SESSION)).is_ok());
+    }
+
+    #[test]
+    fn source_text_is_read_or_refused() {
+        let app = app();
+        assert!(block_on(source_text(app.state(), None, 0))
+            .unwrap()
+            .contains("module"));
+
+        let dir = scratch("source");
+        std::fs::create_dir_all(dir.join(source_path(&app))).unwrap(); // a directory in its place
+        let trace = fixture("traces/picorv32_soc.fst");
+        block_on(load_from(app.handle(), DEFAULT_SESSION, trace, &dir)).unwrap();
+        let e = block_on(source_text(app.state(), None, 0)).unwrap_err();
+        assert!(e.contains("is not a regular file"), "{e}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

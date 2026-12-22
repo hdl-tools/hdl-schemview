@@ -75,8 +75,9 @@ const failWrites = () => {
 /** A promise settled by hand, for holding a backend call open across a load. */
 function deferred<T>() {
   let resolve!: (v: T) => void;
-  const promise = new Promise<T>((r) => (resolve = r));
-  return { promise, resolve };
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => ([resolve, reject] = [res, rej]));
+  return { promise, resolve, reject };
 }
 
 const node = (path: string): NodeRef => ({ id: 1, path, kind: "Net" });
@@ -1034,6 +1035,263 @@ describe("right-clicking a source name with several copies (#327)", () => {
   });
 });
 
+// Loads, trace swaps and source reads leave the window live, so other actions fall in
+// between their start and their end.
+describe("acting while a load or a trace swap runs (#337)", () => {
+  const disabled = () =>
+    ["load", "load-trace"].map((id) => ($(id) as HTMLButtonElement).disabled);
+
+  // The backend's current trace. A signal has another number in each.
+  let trace: string;
+  const refs: Record<string, number> = { old: 1, new: 2 };
+  const wave = () => ({ in_trace: true, var_ref: 0, signal_ref: refs[trace], full_name: "s" });
+  const append = (resp: ProbeResponse) =>
+    bus.publish(bus.crossProbeSelection(resp, ["waveform"], "main", "main"));
+  const lanes = () => $("wave-list").querySelectorAll(".wave-track").length;
+
+  beforeEach(() => {
+    trace = "old";
+    api.probeNode.mockImplementation(async (path: string) => ({ ...probe(0, path), wave: wave() }));
+    api.signalValues.mockResolvedValue([{ time: 0, value: "1" }]);
+    dialog.open.mockResolvedValue("new.vcd");
+  });
+
+  it("allows one load or trace swap at a time", async () => {
+    const swap = deferred<void>();
+    api.loadTrace.mockReturnValueOnce(swap.promise);
+    $("load-trace").click();
+    await vi.waitFor(() => expect(api.loadTrace).toHaveBeenCalledOnce());
+    expect(disabled()).toEqual([true, true]);
+    swap.resolve();
+    await vi.waitFor(() => expect(disabled()).toEqual([false, false]));
+
+    const load = deferred<string>();
+    api.loadDesign.mockReturnValueOnce(load.promise);
+    $("load").click();
+    expect(disabled()).toEqual([true, true]);
+    load.resolve("top");
+    await vi.waitFor(() => expect(disabled()).toEqual([false, false]));
+  });
+
+  it.each([
+    ["the swap fails", () => api.loadTrace.mockRejectedValueOnce("not a trace")],
+    ["no file is picked", () => dialog.open.mockResolvedValueOnce(null)],
+  ])("allows another one after %s", async (_, given) => {
+    given();
+    $("load-trace").click();
+    expect(disabled()).toEqual([true, true]);
+    await vi.waitFor(() => expect(disabled()).toEqual([false, false]));
+  });
+
+  it("appends a signal asked for during a swap from the new trace", async () => {
+    const swap = deferred<void>();
+    api.loadTrace.mockReturnValueOnce(swap.promise);
+    $("load-trace").click();
+    await vi.waitFor(() => expect(api.loadTrace).toHaveBeenCalledOnce());
+    await append({ ...probe(0), wave: wave() } as ProbeResponse);
+    await flush();
+
+    trace = "new";
+    swap.resolve();
+    await vi.waitFor(() => expect(lanes()).toBe(1));
+    expect(api.signalValues.mock.calls.map(([ref]) => ref)).toEqual([2]);
+  });
+
+  it("does not use a signal number from before the swap", async () => {
+    const menu = { ...probe(0), wave: wave() } as ProbeResponse; // a menu left open
+    trace = "new";
+    $("load-trace").click();
+    await vi.waitFor(() => expect($("status-log").textContent).toContain("loaded trace"));
+    await append(menu);
+    await vi.waitFor(() => expect(lanes()).toBe(1));
+    expect(api.signalValues.mock.calls.map(([ref]) => ref)).toEqual([2]);
+  });
+
+  // Lanes and their menu. A signal's value in the old trace is 1, in the new one 0.
+  const laneValues = () =>
+    [...$("wave-list").querySelectorAll(".wave-val-lbl")].map((l) => l.textContent);
+  const laneName = (i: number) => $("wave-list").querySelectorAll(".wave-row-name")[i];
+  const choose = (label: string) =>
+    [...document.querySelectorAll<HTMLElement>("#ctxmenu .ctx-item")]
+      .find((i) => i.textContent === label)
+      ?.click();
+  const startSwap = async () => {
+    const swap = deferred<void>();
+    api.loadTrace.mockReturnValueOnce(swap.promise);
+    $("load-trace").click();
+    await vi.waitFor(() => expect(api.loadTrace).toHaveBeenCalledOnce());
+    return () => {
+      trace = "new";
+      swap.resolve();
+    };
+  };
+  const swapped = () =>
+    vi.waitFor(() => expect($("status-log").textContent).toContain("loaded trace"));
+
+  describe("with a lane", () => {
+    beforeEach(async () => {
+      api.signalValues.mockImplementation(async (ref: number) => [
+        { time: 0, value: ref === refs.old ? "1" : "0" },
+      ]);
+      await append(probe(0));
+      await vi.waitFor(() => expect(laneValues()).toEqual(["1"]));
+    });
+
+    it("closes a lane menu that was opened for the old trace", async () => {
+      const finish = await startSwap();
+      laneName(0).dispatchEvent(new MouseEvent("contextmenu"));
+      menuOpen();
+      finish();
+      await swapped();
+      expect($("ctxmenu").style.display).toBe("none");
+      expect(laneValues()).toEqual(["0"]);
+    });
+
+    // The backend is on the new trace, but the lanes are still being looked up in it.
+    it.each([
+      ["removed", () => $("wave-list").querySelectorAll<HTMLElement>(".wave-btn")[2].click(), []],
+      [
+        "cloned",
+        () => {
+          laneName(0).dispatchEvent(new MouseEvent("contextmenu"));
+          choose("Add another view");
+        },
+        ["0", "0"],
+      ],
+      [
+        "dragged to another group",
+        () => {
+          laneName(0).dispatchEvent(new Event("dragstart"));
+          const empty = $("wave-list").querySelector(".drop-zone")!;
+          empty.dispatchEvent(new Event("dragover"));
+          empty.dispatchEvent(new Event("drop"));
+        },
+        ["0"],
+      ],
+    ])("keeps a lane %s while the swap ends as it is", async (_, act, values) => {
+      const slow = deferred<unknown>();
+      const finish = await startSwap();
+      api.signalValues.mockClear();
+      api.signalValues.mockReturnValueOnce(slow.promise);
+      finish();
+      await vi.waitFor(() => expect(api.signalValues).toHaveBeenCalledOnce());
+      act();
+      expect(laneValues()).toHaveLength(values.length);
+      slow.resolve([{ time: 0, value: "0" }]);
+      await swapped();
+      expect(laneValues()).toEqual(values);
+    });
+
+    it("appends the next signal after one that failed", async () => {
+      api.probeNode.mockRejectedValueOnce("no answer");
+      await append(probe(0, "top.bad"));
+      const other = { ...wave(), signal_ref: 7 };
+      api.probeNode.mockResolvedValueOnce({ ...probe(0, "top.t"), wave: other });
+      await append(probe(0, "top.t"));
+      await vi.waitFor(() => expect(lanes()).toBe(2));
+    });
+  });
+
+  it("drops a signal whose design the load replaced", async () => {
+    const slow = deferred<unknown>();
+    api.signalValues.mockReturnValueOnce(slow.promise);
+    await append({ ...probe(0), wave: wave() } as ProbeResponse);
+    await flush();
+    await load();
+    slow.resolve([]);
+    await flush();
+    expect(lanes()).toBe(0);
+  });
+
+  async function bootWavePopOut() {
+    localStorage.setItem(
+      "detach:waveform-1:wave",
+      JSON.stringify({ load: { mode: "model", model: "m", trace: "t", excluded: [], srcRoot: "" } }),
+    );
+    await bootPage("?pane=waveform&win=waveform-1");
+  }
+
+  it("allows a waveform window one trace swap at a time", async () => {
+    await bootWavePopOut();
+    const swap = deferred<void>();
+    api.loadTrace.mockReturnValueOnce(swap.promise);
+    $("load-trace").click();
+    expect(disabled()).toEqual([true, true]);
+    $("load-trace").click();
+    await vi.waitFor(() => expect(api.loadTrace).toHaveBeenCalledOnce());
+    swap.resolve();
+    await vi.waitFor(() => expect(disabled()).toEqual([false, false]));
+    expect(api.loadTrace.mock.calls).toEqual([["new.vcd", "waveform-1"]]);
+  });
+
+  it("keeps what a waveform window is sent while its session loads", async () => {
+    const slow = deferred<string>();
+    api.loadDesign.mockReturnValueOnce(slow.promise);
+    await bootWavePopOut();
+    api.probeNode.mockClear();
+    await bus.publish(bus.crossProbeSelection(probe(0), ["waveform"], "main", "waveform-1"));
+    await flush();
+    expect(api.probeNode).not.toHaveBeenCalled(); // it has no session to answer yet
+
+    slow.resolve("top");
+    await vi.waitFor(() => expect(lanes()).toBe(1));
+  });
+
+  it("shows the last source jump, not the last one to be read", async () => {
+    files = [...files, { id: 1, path: "slow.sv" }];
+    await load();
+    const slow = deferred<string>();
+    api.sourceText.mockReturnValueOnce(slow.promise);
+    await showInSource(probe(1, "top.slow", [node("top.old")]));
+    await showInSource(probe(0));
+    expect(shown("source")).toEqual(["module old;"]);
+
+    slow.resolve("module slow;");
+    await flush();
+    expect(shown("source")).toEqual(["module old;"]);
+    expect($("picker").style.display).toBe("none");
+  });
+
+  it("does not let the names setting cancel a source jump", async () => {
+    files = [...files, { id: 1, path: "slow.sv", language: "systemverilog" }];
+    await load();
+    await showInSource(probe(0));
+    const slow = deferred<string>();
+    api.sourceText.mockReturnValueOnce(slow.promise);
+    await showInSource(probe(1, "top.slow"));
+    $("set-semantic-names").dispatchEvent(new Event("change"));
+    await flush();
+    expect(shown("source")).toEqual(["module old;"]);
+
+    slow.resolve("module slow;");
+    await flush();
+    expect(shown("source")).toEqual(["module slow;"]);
+  });
+
+  it.each([
+    ["a tree jump", () => bus.publish(bus.scopeSelection("top.old"))],
+    ["a schematic jump", () => bus.publish(bus.crossProbeSelection(probe(0, "top.old"), ["schematic"]))],
+  ])("drops %s the load overtook", async (_, jump) => {
+    const slow = deferred<unknown>();
+    api.scopeGraph.mockReturnValueOnce(slow.promise);
+    await jump();
+    await load();
+    slow.resolve({ root: "top.old", nodes: [], edges: [] });
+    await flush();
+    expect($("breadcrumb").textContent).toBe("top");
+  });
+
+  it("does not report a tree jump that failed after the load overtook it", async () => {
+    const slow = deferred<unknown>();
+    api.scopeGraph.mockReturnValueOnce(slow.promise);
+    await bus.publish(bus.scopeSelection("top.old"));
+    await load();
+    slow.reject("scope not found: top.old");
+    await flush();
+    expect($("status-log").textContent).not.toContain("could not show");
+  });
+});
+
 describe("redrawing the waveform (#333)", () => {
   it("draws once per animation frame, from the latest state", async () => {
     const values = [
@@ -1043,6 +1301,7 @@ describe("redrawing the waveform (#333)", () => {
     api.signalValues.mockResolvedValue(values);
     const wave = { in_trace: true, signal_ref: 1, full_name: "top.s" };
     const resp = { ...probe(0), wave } as unknown as ProbeResponse;
+    api.probeNode.mockResolvedValueOnce(resp);
     await bus.publish(bus.crossProbeSelection(resp, ["waveform"]));
     await vi.waitFor(() => expect($("wave-list").querySelector(".wave-track")).not.toBeNull());
     await new Promise((r) => requestAnimationFrame(r));

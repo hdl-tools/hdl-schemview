@@ -99,7 +99,7 @@ Three jobs:
 
 | Job | Runs | Notes |
 | --- | --- | --- |
-| `build` | Ubuntu + Windows | `npm test` + `npm run build` + `cargo build` — the fast PR signal |
+| `build` | Ubuntu + Windows | `npm test` + `npm run build` + `cargo build` — the fast PR signal. The command tests (`cargo test --lib`) run on Ubuntu only |
 | `bundle` | Ubuntu + Windows + macOS | A real `tauri build`, uploading each artifact. `cargo build` never exercises the bundler, so NSIS/AppImage/`.app` breakage would otherwise surface only at release |
 | `release` | on a `v*` **tag** push only | `needs: [build, bundle]`, so a red test suite or one failed OS leg blocks it — no partial releases |
 

@@ -53,11 +53,11 @@ fn build_cached_uses_persisted_wave_index() {
     let cp = CrossProbe::build_cached(design, &wave, &opts, Path::new(&model), Path::new(&trace));
 
     assert_eq!(
-        cp.design().wave_index.len(),
+        cp.wave_index().len(),
         1,
         "served from the fabricated cache, not re-matched"
     );
-    assert_eq!(cp.design().wave_index.node_of(WaveSignalRef(999)), Some(0));
+    assert_eq!(cp.wave_index().node_of(WaveSignalRef(999)), Some(0));
 }
 
 /// waveform → source → waveform, for a known interface signal.

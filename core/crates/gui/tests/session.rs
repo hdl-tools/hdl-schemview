@@ -372,33 +372,68 @@ fn load_trace_failure_leaves_the_session_intact() {
     );
 }
 
+// Opening and matching a large trace takes seconds, so the shell does it without the
+// session (#337). Until the result is swapped in, the session answers for the old trace.
+#[test]
+fn a_session_answers_for_its_old_trace_until_the_new_one_is_swapped_in() {
+    let mut s = session(); // FST
+    let link = |s: &mut Session| s.probe_node("picorv32_soc.clk", None).unwrap().wave;
+    assert_eq!(link(&mut s).full_name, "tb.dut.clk");
+
+    let dir = std::env::temp_dir().join(format!("svxprobe-gui-two-steps-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vcd = dir.join("other.vcd");
+    std::fs::write(
+        &vcd,
+        "$timescale 1ns $end\n$scope module picorv32_soc $end\n\
+         $var wire 1 ! clk $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n#7\n1!\n",
+    )
+    .unwrap();
+    let trace = s.trace_loader().open(vcd.to_str().unwrap()).unwrap();
+    assert_eq!(link(&mut s).full_name, "tb.dut.clk");
+
+    s.swap_trace(trace);
+    let new = link(&mut s);
+    assert_eq!(new.full_name, "picorv32_soc.clk");
+    let times: Vec<u64> = s
+        .signal_values(new.signal_ref)
+        .iter()
+        .map(|v| v.time)
+        .collect();
+    assert_eq!(times, [0, 7]);
+}
+
 /// A copy of the fixture model and VCD whose wave_index cache write lands on the trace
-/// itself: the cache's temp file is hard-linked to it. That write happens after matching,
-/// so a second open of the trace would find garbage (#336).
+/// itself: the trace is a symbolic link to where the cache goes. That write happens after
+/// matching, so a second open of the trace would find garbage (#336).
+#[cfg(unix)]
 fn trace_overwritten_by_the_match(test: &str) -> (String, String) {
     let dir = std::env::temp_dir().join(format!("svxprobe-gui-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (model, trace) = (dir.join("hierarchy.json"), dir.join("t.vcd"));
     std::fs::copy(fixture("golden/hierarchy.json"), &model).unwrap();
-    std::fs::copy(fixture("traces/picorv32_soc.vcd"), &trace).unwrap();
-    let mut tmp = svxprobe_ingest::wave_index_cache_path(&model, &trace).into_os_string();
-    tmp.push(".tmp");
-    std::fs::create_dir_all(Path::new(&tmp).parent().unwrap()).unwrap();
-    std::fs::hard_link(&trace, &tmp).unwrap();
+    let cache = svxprobe_ingest::wave_index_cache_path(&model, &trace);
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::copy(fixture("traces/picorv32_soc.vcd"), &cache).unwrap();
+    std::os::unix::fs::symlink(&cache, &trace).unwrap();
     let text = |p: PathBuf| p.to_string_lossy().into_owned();
     (text(model), text(trace))
 }
 
+#[cfg(unix)]
 fn assert_serves_the_overwritten_trace(s: &mut Session, trace: &str) {
+    // Compared, not opened: some of what may be in there makes the reader panic.
+    let original = std::fs::read(fixture("traces/picorv32_soc.vcd")).unwrap();
     assert!(
-        svxprobe_wave::LoadedWave::open(trace).is_err(),
+        std::fs::read(trace).unwrap() != original,
         "the match should have overwritten the trace, or this test proves nothing"
     );
     let r = s.probe_signal("tb.dut.g_lane[0].bus.valid", None).unwrap();
     assert!(s.signal_values(r.wave.signal_ref).len() > 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn load_opens_the_trace_once() {
     let (model, trace) = trace_overwritten_by_the_match("load-once");
@@ -407,6 +442,7 @@ fn load_opens_the_trace_once() {
     assert_serves_the_overwritten_trace(&mut s, &trace);
 }
 
+#[cfg(unix)]
 #[test]
 fn load_trace_opens_the_trace_once() {
     let (model, trace) = trace_overwritten_by_the_match("swap-once");
@@ -593,6 +629,54 @@ fn source_text_loads() {
     let text = s.source_text(0).unwrap();
     assert!(text.contains("module"));
     let _ = g;
+}
+
+/// `source_text(0)` for a source root where that file is whatever `make` puts there. Fails
+/// instead of hanging if the read never returns.
+fn source_text_error(test: &str, make: impl Fn(&Path)) -> String {
+    let root = std::env::temp_dir().join(format!("svxprobe-gui-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let s = Session::load(
+        &fixture("golden/hierarchy.json"),
+        &fixture("traces/picorv32_soc.fst"),
+        vec![],
+        &root,
+    )
+    .unwrap();
+    let file = s.source_files().into_iter().find(|f| f.id == 0).unwrap();
+    let path = root.join(file.path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    make(&path);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(s.source_text(0).map_err(|e| format!("{e:#}"))));
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("source_text should return")
+        .expect_err("not a regular file")
+}
+
+#[test]
+fn source_text_refuses_a_directory() {
+    let e = source_text_error("source-dir", |p| std::fs::create_dir(p).unwrap());
+    assert!(e.contains("is not a regular file"), "{e}");
+}
+
+// Opening a named pipe waits for a writer, so the check has to come first (#337).
+#[cfg(unix)]
+#[test]
+fn source_text_refuses_a_named_pipe() {
+    let mkfifo = |p: &Path| {
+        let status = std::process::Command::new("mkfifo").arg(p).status();
+        assert!(status.unwrap().success());
+    };
+    let e = source_text_error("source-fifo", mkfifo);
+    assert!(e.contains("is not a regular file"), "{e}");
+
+    let e = source_text_error("source-fifo-link", |p| {
+        let fifo = p.with_extension("fifo");
+        mkfifo(&fifo);
+        std::os::unix::fs::symlink(&fifo, p).unwrap();
+    });
+    assert!(e.contains("is not a regular file"), "{e}");
 }
 
 #[test]

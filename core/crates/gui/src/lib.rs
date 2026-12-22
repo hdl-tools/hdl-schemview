@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
@@ -24,7 +25,7 @@ use svxprobe_schematic::{
 // session crate (the Tauri layer's single import surface), not the schematic crate.
 pub use svxprobe_schematic::{ConeLimits, Projection, SchematicGraph};
 use svxprobe_wave::{LoadedWave, TraceTimescale, ValueChange};
-use svxprobe_xprobe::{CrossProbe, Resolution, Selection, WaveTarget};
+use svxprobe_xprobe::{CrossProbe, Resolution, Selection, TraceMatch, WaveTarget};
 
 /// The name the elaboration harness is resolved under, on `PATH`.
 const HARNESS_BIN: &str = "svxprobe-elaborate";
@@ -440,6 +441,53 @@ fn pick_source_path(src_root: &Path, path: &Path, exists: impl Fn(&Path) -> bool
     }
 }
 
+/// A source file of the model, not looked at on disk yet. Apart from the session, so that
+/// reading it (from a slow network share, say) does not keep the session busy (#337).
+pub struct SourcePath {
+    src_root: PathBuf,
+    path: String,
+}
+
+impl SourcePath {
+    pub fn read(&self) -> Result<String> {
+        let full = pick_source_path(&self.src_root, Path::new(&self.path), |p| p.exists());
+        let context = || format!("reading {}", full.display());
+        // Checked before opening: opening a named pipe waits for a writer that may never
+        // come. `metadata` follows symlinks.
+        let meta = std::fs::metadata(&full).with_context(context)?;
+        anyhow::ensure!(meta.is_file(), "{} is not a regular file", full.display());
+        std::fs::read_to_string(&full).with_context(context)
+    }
+}
+
+/// Opens traces for one session's design. Apart from the session, which can keep
+/// answering for its current trace in the meantime (#337).
+pub struct TraceLoader {
+    design: Arc<Design>,
+    model: Option<PathBuf>,
+    opts: MatchOptions,
+}
+
+/// A trace that is open and matched against a session's design.
+pub struct LoadedTrace {
+    wave: LoadedWave,
+    links: TraceMatch,
+}
+
+impl TraceLoader {
+    /// Open `trace` and match it. Takes seconds for a large one.
+    pub fn open(&self, trace: &str) -> Result<LoadedTrace> {
+        let wave = LoadedWave::open(trace)?;
+        // With the model on disk, the new trace's index is cached like a fresh load's
+        // (#153); an in-memory (elaborated) design has no cache key, so it matches.
+        let links = match &self.model {
+            Some(m) => TraceMatch::new_cached(&self.design, &wave, &self.opts, m, Path::new(trace)),
+            None => TraceMatch::new(&self.design, &wave, &self.opts),
+        };
+        Ok(LoadedTrace { wave, links })
+    }
+}
+
 /// A loaded design + trace: the state behind the GUI.
 pub struct Session {
     cross: CrossProbe,
@@ -535,18 +583,32 @@ impl Session {
     ///
     /// The trace is opened *before* any state changes, so a bad path leaves the
     /// session intact and still serving its current trace.
+    ///
+    /// Keeps the session borrowed throughout. To go on using it meanwhile, run the two
+    /// steps separately: [`trace_loader`](Self::trace_loader), then
+    /// [`swap_trace`](Self::swap_trace).
     pub fn load_trace(&mut self, trace: &str) -> Result<()> {
-        let wave = LoadedWave::open(trace)?;
-        // With the model on disk, the new trace's index is cached like a fresh load's
-        // (#153); an in-memory (elaborated) design has no cache key, so it matches.
-        match &self.model {
-            Some(m) => self
-                .cross
-                .rematch_cached(&wave, &self.opts, m, Path::new(trace)),
-            None => self.cross.rematch(&wave, &self.opts),
-        }
-        self.wave = wave;
+        let trace = self.trace_loader().open(trace)?;
+        self.swap_trace(trace);
         Ok(())
+    }
+
+    pub fn trace_loader(&self) -> TraceLoader {
+        TraceLoader {
+            design: self.cross.shared_design(),
+            model: self.model.clone(),
+            opts: self.opts.clone(),
+        }
+    }
+
+    /// Switch to `trace`, which must come from this session's own
+    /// [`trace_loader`](Self::trace_loader). Returns the previous trace, because freeing
+    /// a large one takes a while.
+    pub fn swap_trace(&mut self, trace: LoadedTrace) -> LoadedTrace {
+        LoadedTrace {
+            wave: std::mem::replace(&mut self.wave, trace.wave),
+            links: self.cross.swap_trace(trace.links),
+        }
     }
 
     pub fn design_top(&self) -> String {
@@ -742,6 +804,17 @@ impl Session {
     }
 
     pub fn source_text(&self, file: u32) -> Result<String> {
+        self.source_path(file)?.read()
+    }
+
+    /// Where `file` is, for reading it without the session. Resolved against the source
+    /// root, robustly: an absolute path is used as-is; otherwise `src_root/path` is
+    /// preferred, but when that does not exist and the path resolves as stored (already
+    /// relative to the process CWD — e.g. a designlist whose model records
+    /// `../../fixtures/...`) the stored path is used. This stops a mismatched src root
+    /// from double-applying `../..` into a path that points nowhere (the
+    /// `src_root/../../fixtures/...` "source unavailable" error).
+    pub fn source_path(&self, file: u32) -> Result<SourcePath> {
         let path = self
             .cross
             .design()
@@ -751,8 +824,10 @@ impl Session {
             .find(|f| f.id == file)
             .map(|f| f.path.clone())
             .with_context(|| format!("unknown file id {file}"))?;
-        let full = self.resolve_source(&path);
-        std::fs::read_to_string(&full).with_context(|| format!("reading {}", full.display()))
+        Ok(SourcePath {
+            src_root: self.src_root.clone(),
+            path,
+        })
     }
 
     /// Every source file in the loaded design, with its language (#159). The frontend
@@ -788,16 +863,6 @@ impl Session {
                 cls: r.class.as_str().to_string(),
             })
             .collect()
-    }
-
-    /// Resolve a model file path against the source root, robustly. An absolute path is
-    /// used as-is; otherwise `src_root/path` is preferred, but when that does not exist
-    /// and the path resolves as stored (already relative to the process CWD — e.g. a
-    /// designlist whose model records `../../fixtures/...` — the stored path is used.
-    /// This stops a mismatched src root from double-applying `../..` into a path that
-    /// points nowhere (the `src_root/../../fixtures/...` "source unavailable" error).
-    fn resolve_source(&self, path: &str) -> PathBuf {
-        pick_source_path(&self.src_root, Path::new(path), |p| p.exists())
     }
 
     pub fn signal_values(&mut self, signal_ref: u32) -> Vec<ValueChange> {

@@ -36,7 +36,7 @@ SystemVerilog RTL
                  └─ wave            → trace ValueChanges (wellen)
                       └─ gui        → Session + serializable DTOs (UI-toolkit-free, CI-testable)
                            └─ app/src-tauri/src/lib.rs  → #[tauri::command]s over
-                                                          Mutex<HashMap<SessionId, Session>>
+                                                          one session per id
                                 └─ app/src/api.ts         → typed invoke() wrappers
                                      └─ app/src/main.ts    → CSS-grid panes + tab groups
 ```
@@ -70,6 +70,8 @@ Two on-disk caches live under `<model dir>/.schemview_data/`:
 | Wave-index cache | `<model>.<trace>.waveidx.rkyv` | `WAVE_INDEX_FORMAT_VERSION` + both files' `len`/`mtime_ns` + a `MatchOptions` hash | A warm launch skips the matcher pass entirely. Bump the version when the matcher links signals differently, not only when the layout changes |
 
 Any miss, staleness or corruption falls back to the JSON path and rewrites the cache.
+Each write goes to a temporary file of its own, which is then renamed: two windows may load
+the same files at once, and neither waits for the other.
 `build_cache` / `svxprobe cache` pre-warm it. The load cache is Option A of
 [ADR 0003](decisions/0003-storage-backend-for-parse-scalability.md) — an owned
 deserialize, *not* zero-copy.
@@ -119,11 +121,11 @@ The cross-probe engine: source ↔ waveform ↔ schematic.
 
 - `CrossProbe::build` matches fresh; `build_cached` reuses the persisted `wave_index`
   when a fresh cache exists for `(model, trace, opts)`, else matches and writes one.
-- `rematch` / `rematch_cached` re-match the *same, unchanged* design against a **new
-  trace in place** — the trace-swap path behind a waveform pane's "Load trace…", so no
-  model is re-ingested and no designlist re-elaborated. **They must clear the old
-  `wave_index` first:** `run_match` only *inserts*, so a leftover mapping would keep
-  resolving nodes to the previous trace's refs.
+- `TraceMatch` is everything that depends on the trace: the `wave_index` and the var
+  tables. It is built from a shared, unchanged design (`TraceMatch::new` / `new_cached`)
+  while the engine keeps answering for its old trace; `CrossProbe::swap_trace` then
+  replaces the whole of it at once. This is the trace-swap path behind a waveform pane's
+  "Load trace…", so no model is re-ingested and no designlist re-elaborated.
 - **Usage resolution.** `from_source` resolves by span first (`resolve_source_range`). If
   that anchors a concrete **leaf signal** (`Var`/`Net`/`Memory`/`Port`) it is trusted — a
   declaration click resolves via its `def_range`, and a generate-unrolled declaration
@@ -234,6 +236,10 @@ only a box that anchors a wire needs the (quadratic) `boundary_of` pass.
 - `trace_graph` / `TraceStepReq` resolve each step's canonical path to a `NodeId`,
   default `depth` to one hop, clamp it to `limits.depth`, and **error** on a path that
   names no node rather than returning a quietly smaller graph.
+- **Slow work without the session.** `Session::trace_loader` and `Session::source_path`
+  hand out what is needed to open a trace or read a source file, so the shell can do that
+  without holding the session. `source_text` refuses anything that is not a regular file,
+  and checks before opening it: opening a named pipe would wait forever.
 - **Elaboration.** The harness spawn is one private `harness_command` behind two output
   shapes: `elaborate_to_json` (`-o -`, in-memory — what `Session::elaborate_and_load`
   uses) and `elaborate_to_file` (`-o <path>`, for the benchmark's `real` basis, streaming
@@ -276,8 +282,23 @@ mechanics are in [releasing.md](releasing.md).
 
 ## Tauri commands
 
-`app/src-tauri/src/lib.rs` ↔ `app/src/api.ts`. Every command delegates to a global
-`AppState(Mutex<HashMap<SessionId, Session>>)`.
+`app/src-tauri/src/lib.rs` ↔ `app/src/api.ts`. Every command delegates to a session in
+`AppState`, which maps each session id to a `Slot`.
+
+**Threads and locks.** Tauri runs a non-async command on the UI thread, so what can take
+long is `async` and runs on a thread of its own. A `Slot` has two locks:
+
+- `session` is held for one answer, or to put a finished load in place. A model or trace
+  is loaded, and a source file read, without it, so the UI thread never waits for those.
+- `changing` is held by a load, a trace swap or an unload from start to end. Those of one
+  session therefore run one at a time, normally in the order they were asked for. Tauri
+  does not promise that order for two commands sent back to back, so nothing should rely
+  on it there. A swap asked for during a load applies to the new design, and closing a
+  window that is still loading frees its session once the load is done. Other sessions are
+  not affected.
+
+A load or swap that fails changes nothing. A command that panics does not block the
+session for later ones.
 
 **Multi-session:** every command except `startup_args` takes an optional `session_id`;
 omitting it targets the `"main"` session, so single-session behavior is unchanged. Each
@@ -318,8 +339,8 @@ Notes on the less obvious ones:
   without them a designlist design shows combinational logic as opaque blocks even with
   the toggle on, and its source pane renders lexically only. When `hlsSrc` is non-empty it
   also passes `--hls-map` plus one `--hls-src` per entry.
-- **`load_trace`** opens the trace before mutating, so a bad path leaves the session
-  intact.
+- **`load_trace`** opens and matches the trace before it changes the session, which
+  answers for the old trace until then and keeps it if the new one cannot be loaded.
 - **`scope_signals`** errors for a non-scope path. It pairs with `hierarchy_tree`: that
   lists the scopes, this lists what is *in* one.
 - **`trace_graph`** seeds are canonical **paths**, not ids — that is what a pin, wire or
