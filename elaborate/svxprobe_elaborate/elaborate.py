@@ -18,14 +18,14 @@ import argparse
 import json
 import os
 import re
-import shlex
 import sys
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import pyslang
 from pyslang import Bag, SourceManager
 from pyslang.analysis import AnalysisManager
 from pyslang.ast import Compilation, CompilationOptions
+from pyslang.parsing import PreprocessorOptions
 from pyslang.syntax import SyntaxTree
 
 SCHEMA_VERSION = 1
@@ -236,6 +236,7 @@ class Elaborator:
         hls_comment_re: Optional[str] = None,
         hls_src: Optional[list[str]] = None,
         name_refs: bool = False,
+        defines: Optional[list[str]] = None,
     ) -> None:
         # Opt-in identifier-occurrence spans (#225): every declaration name token and
         # every resolved value reference, so the source pane can color identifiers and
@@ -279,7 +280,9 @@ class Elaborator:
         for inc in include_dirs or []:
             self.sm.addUserDirectories(inc)
         self.comp = Compilation(Bag([opts]))
-        self.comp.addSyntaxTree(SyntaxTree.fromFiles(files, self.sm))
+        self.comp.addSyntaxTree(
+            SyntaxTree.fromFiles(files, self.sm, Bag([preprocessor_options(defines)]))
+        )
         self.nodes: list[dict[str, Any]] = []
         # Normalized enum table: canonical type string -> {width, members}. Filled as
         # enum-typed signals are walked; referenced by node["type"] (#81).
@@ -2265,57 +2268,144 @@ def _resolve(base: str, path: str) -> str:
     return path if os.path.isabs(path) else os.path.normpath(os.path.join(base, path))
 
 
+def preprocessor_options(defines: Optional[list[str]]) -> PreprocessorOptions:
+    """slang options predefining each ``NAME[=VALUE]`` macro (no value means ``1``).
+
+    slang keeps the *first* predefine of a name; simulators let the last one win.
+    """
+    opts = PreprocessorOptions()
+    opts.predefines = list({d.partition("=")[0]: d for d in defines or []}.values())
+    return opts
+
+
+def split_defines(value: str) -> list[str]:
+    """The ``NAME[=VALUE]`` entries of a ``+define+`` directive's ``+``-separated body."""
+    return [d for d in value.split("+") if d]
+
+
+# The pieces of a filelist token: an escaped quote or space, a quoted run, a plain
+# character. A backslash escapes nothing else, so Windows paths survive; shlex can
+# only treat every backslash as an escape, or none (which loses `+define+S=\"hi\"`).
+# An apostrophe is normally part of a literal (`32'hFF`, `'1`), so it quotes only a
+# whole token or a string value (`S='"hi"'`).
+_FILELIST_PIECE = (
+    r"""\\["' ]|"(?:\\"|[^"])*"|(?<!\S)'[^']*'(?!\S)|(?<==)'"[^']*"'(?=[+\s]|$)|[^\s"]"""
+)
+_FILELIST_TOKEN = re.compile(rf"\s*((?:{_FILELIST_PIECE})+)")
+_ENV_REF = re.compile(r"\$(?:(\w+)|\{(\w+)\}|\((\w+)\))")
+
+
+def _unquote(piece: re.Match[str]) -> str:
+    text = piece.group()
+    if len(text) == 1:
+        return text
+    if text[0] == "\\":
+        return text[1]
+    body = text[1:-1]
+    return body.replace('\\"', '"') if text[0] == '"' else body
+
+
+def _expand_env(text: str) -> str:
+    """Expand ``$NAME`` / ``${NAME}`` / ``$(NAME)``; an unset one stays as written."""
+    return _ENV_REF.sub(lambda m: os.environ.get(m[m.lastindex or 0], m[0]), text)
+
+
+def _filelist_tokens(path: str) -> Iterator[tuple[int, str]]:
+    """Yield ``(line number, token)``, unquoted and with environment variables expanded.
+
+    ``//`` and ``#`` open a comment only where a token could start, so ``rtl//a.sv``
+    is a path.
+    """
+    with open(path) as fh:
+        for lineno, line in enumerate(fh, 1):
+            pos = 0
+            while m := _FILELIST_TOKEN.match(line, pos):
+                if m[1].startswith(("//", "#")):
+                    break
+                yield lineno, _expand_env(re.sub(_FILELIST_PIECE, _unquote, m[1]))
+                pos = m.end()
+            else:
+                if line[pos:].strip():
+                    raise ValueError(f"{path}:{lineno}: unclosed quote")
+
+
 def parse_filelist(
     path: str,
     files: list[str],
     include_dirs: list[str],
     seen: Optional[set[str]] = None,
+    defines: Optional[list[str]] = None,
 ) -> None:
-    """Parse an EDA-style filelist, appending sources and include dirs.
+    """Parse an EDA-style filelist, appending sources, include dirs and defines.
 
     Supports the common subset: source paths, ``+incdir+DIR`` (``+``-separated),
-    ``-I DIR`` / ``-IDIR``, nested ``-f FILE``, ``//`` and ``#`` comments. Paths
-    are resolved relative to the filelist's own directory (portable across
-    invocation cwds). Other directives are ignored.
+    ``-I DIR`` / ``-IDIR``, ``+define+NAME[=VALUE]`` (``+``-separated),
+    ``-D NAME[=VALUE]``, nested ``-f FILE`` / ``-F FILE``, ``//`` and ``#`` comments, quoted names
+    and environment variables. Paths are resolved relative to the filelist's own
+    directory (portable across invocation cwds). Every other directive is reported
+    on stderr. Raises OSError for an unreadable filelist, ValueError for a malformed one.
     """
     seen = seen if seen is not None else set()
+    defines = defines if defines is not None else []
     ap = os.path.abspath(path)
     if ap in seen:
         return
     seen.add(ap)
     base = os.path.dirname(ap)
 
-    with open(ap) as fh:
-        for raw in fh:
-            line = raw.split("//", 1)[0].strip()
-            if not line or line.startswith("#"):
-                continue
-            toks = shlex.split(line)
-            i = 0
-            while i < len(toks):
-                tok = toks[i]
-                if tok == "-f":
-                    parse_filelist(_resolve(base, toks[i + 1]), files, include_dirs, seen)
-                    i += 2
-                elif tok.startswith("-f"):
-                    parse_filelist(_resolve(base, tok[2:]), files, include_dirs, seen)
-                    i += 1
-                elif tok == "-I":
-                    include_dirs.append(_resolve(base, toks[i + 1]))
-                    i += 2
-                elif tok.startswith("-I"):
-                    include_dirs.append(_resolve(base, tok[2:]))
-                    i += 1
-                elif tok.startswith("+incdir+"):
-                    for d in tok[len("+incdir+") :].split("+"):
-                        if d:
-                            include_dirs.append(_resolve(base, d))
-                    i += 1
-                elif tok.startswith(("+", "-")):
-                    i += 1  # unsupported directive; ignore
-                else:
-                    files.append(_resolve(base, tok))
-                    i += 1
+    def warn(line: int, directive: str, what: str) -> None:
+        # stderr only: stdout carries the model.
+        print(f"warning: {ap}:{line}: '{directive}' {what}", file=sys.stderr)
+
+    toks = _filelist_tokens(ap)
+    for line, tok in toks:
+        value = ""
+        if tok in ("-f", "-F", "-I", "-D", "-y", "-v", "-timescale"):
+            flag = tok
+            _, value = next(toks, (line, ""))
+            if not value:
+                raise ValueError(f"{ap}:{line}: {flag} needs an argument")
+        elif tok.startswith(("-I", "-D")):  # not -f: that would claim `-full64`
+            flag, value = tok[:2], tok[2:]
+        elif tok.startswith(("+incdir+", "+define+")):
+            flag, value = tok[:8], tok[8:]
+        else:
+            flag = tok
+
+        if flag in ("-f", "-F"):
+            parse_filelist(_resolve(base, value), files, include_dirs, seen, defines)
+        elif flag == "-I":
+            include_dirs.append(_resolve(base, value))
+        elif flag == "+incdir+":
+            include_dirs.extend(_resolve(base, d) for d in value.split("+") if d)
+        elif flag == "-D":
+            defines.append(value)
+        elif flag == "+define+":
+            defines.extend(split_defines(value))
+        elif flag == "-v":
+            # Dropping the file would black-box every cell the design takes from it.
+            warn(line, f"-v {value}", "is not supported; reading it as an ordinary source")
+            files.append(_resolve(base, value))
+        elif flag.startswith(("+", "-")):
+            warn(line, f"{flag} {value}".rstrip(), "is not supported; ignored")
+        else:
+            files.append(_resolve(base, tok))
+
+
+def collect_sources(args: argparse.Namespace) -> tuple[list[str], list[str], list[str]]:
+    """The sources, include dirs and defines named by a command line and its filelists."""
+    files = [f for f in args.files if not f.startswith("+define+")]
+    include_dirs: list[str] = list(args.include)
+    defines: list[str] = []
+    seen: set[str] = set()
+    for fl in args.filelist:
+        parse_filelist(fl, files, include_dirs, seen, defines)
+    # Last, so the command line overrides a filelist.
+    for f in args.files:
+        if f.startswith("+define+"):
+            defines.extend(split_defines(f[len("+define+") :]))
+    defines.extend(args.define)
+    return files, include_dirs, defines
 
 
 def build_model(
@@ -2327,6 +2417,7 @@ def build_model(
     hls_comment_re: Optional[str] = None,
     hls_src: Optional[list[str]] = None,
     name_refs: bool = False,
+    defines: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     return Elaborator(
         files,
@@ -2337,6 +2428,7 @@ def build_model(
         hls_comment_re=hls_comment_re,
         hls_src=hls_src,
         name_refs=name_refs,
+        defines=defines,
     ).build()
 
 
@@ -2364,7 +2456,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="append",
         default=[],
         metavar="FILE",
-        help="EDA-style filelist of sources/+incdir+/-I/-f (repeatable).",
+        help="EDA-style filelist of sources/+incdir+/-I/+define+/-D/-f (repeatable).",
     )
     ap.add_argument(
         "-I",
@@ -2373,6 +2465,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=[],
         metavar="DIR",
         help="Add an include directory (repeatable).",
+    )
+    ap.add_argument(
+        "-D",
+        "--define",
+        action="append",
+        default=[],
+        metavar="NAME[=VALUE]",
+        help="Define a preprocessor macro, 1 if no value is given (repeatable; "
+        "+define+NAME[=VALUE]+... also works). Overrides a filelist's define.",
     )
     ap.add_argument("-o", "--out", default="-", help="Output path ('-' = stdout).")
     ap.add_argument(
@@ -2415,25 +2516,30 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     args = ap.parse_args(argv)
 
-    files: list[str] = list(args.files)
-    include_dirs: list[str] = list(args.include)
-    seen: set[str] = set()
-    for fl in args.filelist:
-        parse_filelist(fl, files, include_dirs, seen)
+    try:
+        files, include_dirs, defines = collect_sources(args)
+    except (OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
 
     if not files:
         ap.error("no source files given (pass files and/or -f FILELIST)")
 
-    el = Elaborator(
-        files,
-        args.top,
-        include_dirs,
-        gate_level=args.gate_level,
-        hls_map=args.hls_map,
-        hls_comment_re=args.hls_comment_re,
-        hls_src=args.hls_src,
-        name_refs=args.name_refs,
-    )
+    try:
+        el = Elaborator(
+            files,
+            args.top,
+            include_dirs,
+            gate_level=args.gate_level,
+            hls_map=args.hls_map,
+            hls_comment_re=args.hls_comment_re,
+            hls_src=args.hls_src,
+            name_refs=args.name_refs,
+            defines=defines,
+        )
+    except OSError as e:  # a source file that is missing or unreadable
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     model = el.build()
     # Compile errors always render to stderr for visibility, but only an empty
     # design (nothing elaborated) fails the run: slang flags pedantic errors
