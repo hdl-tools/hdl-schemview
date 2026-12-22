@@ -2,9 +2,11 @@
 //!
 //! The trace names the DUT by its *instance* name (e.g. `dut`), not the design
 //! module name (`picorv32_soc`), and wraps it in a testbench + simulator top
-//! (`TOP.tb.dut`). We can't hard-code that prefix, so we detect it: try every
-//! candidate scope prefix and pick the one that, when rebased to the design top,
-//! makes the most signals resolve to a real canonical path.
+//! (`TOP.tb.dut`). We can't hard-code that prefix, so we detect it: count, for every
+//! candidate scope prefix, the signals that resolve to a real canonical path when it
+//! is rebased to the design top, and pick the prefix with the most.
+
+use std::collections::HashMap;
 
 use svxprobe_model::Design;
 use svxprobe_wave::WaveVar;
@@ -14,73 +16,82 @@ use crate::block::in_block;
 /// Maximum anchor depth to consider (TB wrappers are rarely deeper).
 const MAX_ANCHOR_DEPTH: usize = 6;
 
+/// A candidate anchor: the first `depth` segments of the trace path `name`.
+struct Prefix<'a> {
+    name: &'a str,
+    depth: usize,
+    score: usize,
+}
+
 /// Detect the DUT anchor (leading trace scope segments) maximizing matches.
 ///
 /// Returns the segments to strip, e.g. `["TOP","tb","dut"]`. Falls back to an
 /// empty anchor (design at trace root) if nothing scores better.
 pub fn detect_anchor(design: &Design, signals: &[WaveVar], design_top: &str) -> Vec<String> {
-    // Collect candidate prefixes (segment vectors) from the signal scope paths.
-    let mut candidates: Vec<Vec<String>> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    // The candidates in the order the trace first names them, and the tree they form:
+    // (parent, segment) → child. One walk down the tree per signal finds every
+    // candidate it counts for, so the cost does not grow with signals times scopes.
+    let mut prefixes = vec![Prefix {
+        name: "",
+        depth: 0,
+        score: 0,
+    }];
+    let mut children: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut path = String::new();
     for s in signals {
-        let segs: Vec<&str> = s.full_name.split('.').collect();
-        // A signal needs at least one segment beyond the anchor (the var name).
-        let mut max = segs.len().saturating_sub(1).min(MAX_ANCHOR_DEPTH);
-        // The DUT is a module instance, so it is never inside a procedural block. Its
-        // locals resolve under no prefix, and an array of them could outvote the DUT.
-        if let Some(depth) = segs.iter().position(|seg| in_block(seg)) {
-            max = max.min(depth);
-        }
-        for depth in 0..=max {
-            let prefix: Vec<String> = segs[..depth].iter().map(|s| s.to_string()).collect();
-            if seen.insert(prefix.clone()) {
-                candidates.push(prefix);
+        let mut at = 0;
+        let mut below = s.full_name.as_str();
+        loop {
+            if !s.is_parameter && resolves(design, design_top, below, &mut path) {
+                prefixes[at].score += 1;
             }
+            let depth = prefixes[at].depth + 1;
+            // A signal needs at least one segment beyond the anchor (the var name).
+            let Some((seg, rest)) = below.split_once('.') else {
+                break;
+            };
+            // The DUT is a module instance, so it is never inside a procedural block. Its
+            // locals resolve under no prefix, and an array of them could outvote the DUT.
+            if depth > MAX_ANCHOR_DEPTH || in_block(seg) {
+                break;
+            }
+            at = *children.entry((at, seg)).or_insert_with(|| {
+                prefixes.push(Prefix {
+                    name: &s.full_name,
+                    depth,
+                    score: 0,
+                });
+                prefixes.len() - 1
+            });
+            below = rest;
         }
     }
 
-    let mut best: Vec<String> = Vec::new();
-    let mut best_score = 0usize;
-    for prefix in candidates {
-        let score = score_prefix(design, signals, design_top, &prefix);
-        // Prefer a higher score; tie-break on the longer (more specific) prefix.
-        if score > 0 && (score > best_score || (score == best_score && prefix.len() > best.len())) {
-            best = prefix;
-            best_score = score;
+    // Prefer a higher score; tie-break on the longer (more specific) prefix, then on the
+    // one seen first. Never iterate `children` for this: its order is random.
+    let mut best = &prefixes[0];
+    for p in &prefixes {
+        if p.score > 0 && (p.score, p.depth) > (best.score, best.depth) {
+            best = p;
         }
     }
-    best
+    let segs = best.name.split('.').take(best.depth);
+    segs.map(str::to_string).collect()
 }
 
-/// How many signals resolve to a real canonical path under this anchor prefix
-/// (direct path lookup only — the alias fallback is applied later).
-fn score_prefix(
-    design: &Design,
-    signals: &[WaveVar],
-    design_top: &str,
-    prefix: &[String],
-) -> usize {
-    let mut hits = 0;
-    for s in signals {
-        if s.is_parameter {
+/// True if a trace path `below` some prefix is a real canonical path once rebased to the
+/// design top (direct path lookup only — the alias fallback is applied later). `path` is
+/// a buffer to reuse.
+fn resolves(design: &Design, design_top: &str, below: &str, path: &mut String) -> bool {
+    path.clear();
+    path.push_str(design_top);
+    for seg in below.split('.') {
+        // Skip pure array-element segments so the array node still matches.
+        if seg.starts_with('[') && seg.ends_with(']') {
             continue;
         }
-        let segs: Vec<&str> = s.full_name.split('.').collect();
-        if segs.len() <= prefix.len() || prefix.iter().zip(&segs).any(|(p, x)| p != x) {
-            continue;
-        }
-        let mut path = String::from(design_top);
-        for &seg in &segs[prefix.len()..] {
-            // Skip pure array-element segments so the array node still matches.
-            if seg.starts_with('[') && seg.ends_with(']') {
-                continue;
-            }
-            path.push('.');
-            path.push_str(seg);
-        }
-        if !design.nodes_at_path(&path).is_empty() {
-            hits += 1;
-        }
+        path.push('.');
+        path.push_str(seg);
     }
-    hits
+    !design.nodes_at_path(path).is_empty()
 }

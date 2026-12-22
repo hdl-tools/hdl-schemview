@@ -30,18 +30,27 @@ pub fn model(nodes: &[(&str, &str)]) -> Design {
     svxprobe_ingest::from_slice(doc.as_bytes()).unwrap()
 }
 
-/// Trace signals under `tb.dut`, whose `var_ref` is their position in `names`.
-pub fn trace(names: &[&str]) -> Vec<WaveVar> {
+/// Trace signals whose `var_ref` is their position in `names`.
+pub fn signals(names: &[&str]) -> Vec<WaveVar> {
     names
         .iter()
         .enumerate()
         .map(|(i, name)| WaveVar {
             var_ref: i as u32,
             signal_ref: i as u32,
-            full_name: format!("tb.dut.{name}"),
+            full_name: name.to_string(),
             is_parameter: false,
         })
         .collect()
+}
+
+/// [`signals`] with every name under `tb.dut`.
+pub fn trace(names: &[&str]) -> Vec<WaveVar> {
+    let mut signals = signals(names);
+    for s in &mut signals {
+        s.full_name.insert_str(0, "tb.dut.");
+    }
+    signals
 }
 
 pub fn run(design: &mut Design, signals: &[WaveVar]) -> MatchReport {
