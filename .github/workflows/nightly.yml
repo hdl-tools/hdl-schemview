@@ -75,7 +75,7 @@ jobs:
       # (#22/#155), a short criterion pass, and the single-shot report. No
       # --full: the 1M basis needs several GB and a hosted runner has ~7.
       - name: Build the collector
-        run: cargo build --release -p scale-bench
+        run: cargo build --locked --release -p scale-bench
       - name: Scalability metrics
         # --online: the collector defaults to --offline for the isolated-machine
         # case, which would fail here on a cold registry cache.

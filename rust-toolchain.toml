@@ -1,0 +1,4 @@
+# Pins Rust for every build here: core/, the desktop app and the Nix flake.
+[toolchain]
+channel = "1.94"
+components = ["rustfmt", "clippy"]

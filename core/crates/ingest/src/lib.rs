@@ -264,10 +264,10 @@ struct CacheArchive {
 // change the mapping). It lives beside the model JSON, like the model cache.
 
 /// Bumped whenever the wave_index archive layout changes incompatibly (#153) or the
-/// matcher links signals differently (#323, #322), since a fresh archive would otherwise
-/// keep serving the old links; independent of [`RKYV_FORMAT_VERSION`], which gates
-/// the model cache.
-pub const WAVE_INDEX_FORMAT_VERSION: u32 = 3;
+/// matcher links signals differently (#323, #322, #341, #358), since a fresh archive would
+/// otherwise keep serving the old links; independent of [`RKYV_FORMAT_VERSION`], which
+/// gates the model cache.
+pub const WAVE_INDEX_FORMAT_VERSION: u32 = 4;
 
 /// `<model dir>/.schemview_data/<model name>.<trace name>.waveidx.rkyv`. Keyed by
 /// both file names so distinct model/trace pairs in one dir don't collide.

@@ -100,7 +100,7 @@ proprietary NVIDIA driver.) On NixOS, run `./result/bin/hdl-schemview` directly.
 
 ```bash
 cd app
-npm install
+npm ci
 npm run tauri dev        # launches the desktop window
 # or build a bundle:
 npm run tauri build

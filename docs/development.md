@@ -35,7 +35,8 @@ npm run tauri dev   # Tauri window + Vite HMR
 
 | Tool | Pin | Where |
 | --- | --- | --- |
-| Rust | 1.94 | `core/rust-toolchain.toml` — the Nix flake reads this file at eval time, so `nix develop`'s rustc cannot drift from the rustup pin |
+| Rust | 1.94 | `rust-toolchain.toml` at the repo root, so `core/` and the app both use it — the Nix flake reads this file at eval time, so `nix develop`'s rustc cannot drift from the rustup pin |
+| Rust and npm packages | `core/Cargo.lock`, `app/src-tauri/Cargo.lock`, `app/package-lock.json` | CI builds with `--locked` and `npm ci`, which fail if a lockfile is out of date. A dependency added in `core/` can need the app's lockfile updated too: run `cargo build` in both |
 | nixpkgs | committed `flake.lock` | Without it the "pinned Verilator" claim would be false |
 | pyslang / Python / Verilator | see [fixtures.md](fixtures.md) | |
 
@@ -183,7 +184,7 @@ deliberately re-running `ci.yml`'s Rust gate *through the flake* — that is the
 rots), then `nix build` + `--help` so the binary is proven to run and not merely to link.
 
 It also asserts the two invariants the flake exists for: `nix develop`'s rustc matches
-`core/rust-toolchain.toml`, and `flake.lock` is committed and current — checked with
+`rust-toolchain.toml`, and `flake.lock` is committed and current — checked with
 `git ls-files --error-unmatch` **and** `git diff --exit-code`, because an *untracked* lock
 never shows in a diff, so the tracked test is the one that catches "no lock at all". The
 job uploads `flake.lock` on `always()`, since the step that most often needs that artifact
@@ -193,8 +194,12 @@ is the one that just failed.
 
 - **No heuristics.** Resolve through model indices; the elaborated hierarchy is the single
   source of truth. See [architecture.md](architecture.md).
-- **DTO sync.** Rust serde ↔ `app/src/types.ts` ↔ `elaborate/svxprobe_elaborate/schema/model.schema.json` —
-  the TS layer desyncs *silently*. See [data-model.md](data-model.md).
+- **DTO sync, in part.** CI checks that the frontend and backend agree on command and
+  argument names (`app/src/api.test.ts`) and on the fields of everything they exchange
+  (`core/crates/gui/tests/dto_samples.rs` writes `app/src/dto.samples.ts`, which `tsc`
+  checks against `types.ts`). It does not check the *types* of command arguments, an
+  optional field that is left in `types.ts` after the backend dropped it, or
+  `elaborate/svxprobe_elaborate/schema/model.schema.json`. See [data-model.md](data-model.md).
 - **Docs are part of the change.** A PR that alters architecture, commands, DTOs, gates or
   workflow updates the relevant docs in the same PR, not as a follow-up. A decision with
   lasting consequences gets an ADR in [decisions/](decisions/).

@@ -419,6 +419,8 @@ class Elaborator:
         self.files: list[dict[str, Any]] = []
         # (instance node id, InstanceSymbol) collected for edge extraction.
         self.instances: list[tuple[int, Any]] = []
+        # (interface port node id, InstanceSymbol of the interface it is connected to).
+        self.interface_ports: list[tuple[int, Any]] = []
         # (pin node id, underlying member path, dir) for each modport member pin,
         # collected for edge extraction (the pin wires to its bundle member).
         self.modport_pins: list[tuple[int, str, str]] = []
@@ -804,7 +806,28 @@ class Elaborator:
             )
         return out
 
-    def _add_modport_pins(self, sym: Any, parent: int) -> None:
+    def _add_interface_port(
+        self, sym: Any, parent: Optional[int], iface: Any, dims: list[Any], index: str = ""
+    ) -> None:
+        """The node of an interface port, with the pins of its modport. `iface` is the
+        interface instance it is connected to, for `_edges`: slang follows the connection
+        to the instance itself, however many levels of ports lie between.
+
+        The elements of an array port (`dims`: its unpacked dimensions) lead to different
+        instances, so like those of an instance array each is a node of its own (#341)."""
+        if dims and iface is not None:
+            for i, element in enumerate(iface.elements, dims[0].lower):
+                self._add_interface_port(sym, parent, element, dims[1:], f"{index}[{i}]")
+            return
+        nid = self._add(sym, "Interface", parent, path=f"{sym.hierarchicalPath}{index}")
+        self.nodes[nid]["name"] += index
+        if iface is None:
+            return
+        self.interface_ports.append((nid, iface))
+        if self.nodes[nid]["modport"]:
+            self._add_modport_pins(iface, nid)
+
+    def _add_modport_pins(self, iface: Any, parent: int) -> None:
         """Directional member pins for a modport-specialized interface port.
 
         Through a named modport view every bundle member has one concrete
@@ -818,11 +841,9 @@ class Elaborator:
         interface port (no modport) stays port-less: its members carry both
         directions, so there is nothing unambiguous to pin.
         """
-        conn = getattr(sym, "connection", None)
-        modport = conn[1] if isinstance(conn, tuple) and len(conn) == 2 else None
-        if modport is None:
-            return
-        for mp in modport:
+        # Not the modport of slang's `connection`: for an array that is always the one of
+        # the first interface (#341).
+        for mp in iface.body.find(self.nodes[parent]["modport"]):
             if _kind_name(mp) != "ModportPort":
                 continue
             mpath = self._value_sym_path(mp)
@@ -2524,6 +2545,11 @@ class Elaborator:
             if mem_depth is not None:
                 kind = "Memory"
 
+        if kname == "InterfacePort":
+            iface = (sym.connection or [None])[0]
+            self._add_interface_port(sym, parent, iface, sym.declaredRange or [])
+            return
+
         my_id = parent
         if kind is not None:
             # An interface instance is a slang `Instance` whose definition is an
@@ -2538,9 +2564,6 @@ class Elaborator:
             # extraction. The slang symbol kind is `Instance` for each.
             if kname == "Instance":
                 self.instances.append((my_id, sym))
-            # A modport-specialized interface port pins its members (#64).
-            if kname == "InterfacePort" and self.nodes[my_id]["modport"]:
-                self._add_modport_pins(sym, my_id)
             # `wire w = expr;` — a net declaration initializer is a continuous
             # assign the member walk otherwise misses (#110): emit an Assign
             # node so the cone through `w` stays traceable. A *variable*
@@ -2679,11 +2702,13 @@ class Elaborator:
             for c in conns:
                 port = getattr(c, "port", None)
                 expr = getattr(c, "expression", None)
-                if port is None or expr is None:
+                # Interface ports are wired below, from `interface_ports`: the expression
+                # of an array names no interface.
+                if port is None or expr is None or _kind_name(port) == "InterfacePort":
                     continue
                 port_path = getattr(port, "hierarchicalPath", None)
                 port_id = self._pick_node(port_path, ("Port", "Var", "Net")) if port_path else None
-                # Interface ports have no leaf node; anchor the wire to the box.
+                # A port without a node of its own: anchor the wire to the box.
                 if port_id is None:
                     port_id = inst_id
                 direction = dir_map.get(
@@ -2707,6 +2732,11 @@ class Elaborator:
                     self.nodes[port_id]["const"] = lit
                 else:
                     self._add_port_expr(inst_id, sym, port_id, direction, expr)
+
+        for port_id, iface in self.interface_ports:
+            end_id = self._pick_node(iface.hierarchicalPath, ("Interface",))
+            if end_id is not None:
+                seen_edges.add((port_id, end_id, "inout", None, None, None))
 
         # A modport member pin connects to its underlying bundle member — the
         # same shape as a module port connection, so the schematic can wire and
@@ -2888,7 +2918,7 @@ class Elaborator:
                     # A top instance has no instantiation site — its `location` *is* the
                     # definition name token just emitted.
                     continue
-            name = node["name"]
+            name = getattr(sym, "name", "")  # a node's can have an array index
             loc = getattr(sym, "location", None)
             if name and loc is not None:
                 self._add_decl_ref(loc, name, cls, self._name_ref_rel(node["path"], scope))

@@ -15,9 +15,9 @@ See [architecture.md](architecture.md) for how these flow through the crates.
 > | TypeScript DTO interfaces | [`app/src/types.ts`](../app/src/types.ts) |
 > | JSON Schema for the harness output | [`elaborate/svxprobe_elaborate/schema/model.schema.json`](../elaborate/svxprobe_elaborate/schema/model.schema.json) |
 >
-> Change a serde field without mirroring it in `types.ts` and the TS layer **silently**
-> desyncs — there is no compile-time link between them. A model-level change usually
-> needs the third edit too.
+> After changing a serde field, run `UPDATE_DTO_SAMPLES=1 cargo test -p svxprobe-gui` in
+> `core/`, then `npx tsc` in `app/`: it fails until `types.ts` agrees (#362). A model-level
+> change usually needs the third edit too, and nothing checks that one.
 
 Model additions have so far been **additive**: `schema_version` is still `1`, and every
 opt-in harness flag leaves the default output byte-identical.
@@ -36,8 +36,10 @@ Interface, Modport, Memory,
 And, Or, Xor, Xnor, Nand, Nor, Not, Buf, Add, Sub, Mul, Cmp, Shift, Mux, Const, Concat
 ```
 
-- **`Interface`** is an interface instance *or* a modport-specialized interface port;
-  **`Modport`** is a named view of a bundle.
+- **`Interface`** is an interface instance *or* an interface port; **`Modport`** is a named
+  view of a bundle. A port has one edge to another `Interface`: the instance it is connected
+  to, even if the connection passes through ports of several modules. An array port, like an
+  instance array, has a node per element (`u.a[0]`) and none for the array (#341).
 - **`GenBlock`** is one *elaborated* generate branch. The harness drops uninstantiated
   branches, so a discarded `if`-branch neither reparents phantom logic nor collides on the
   shared LRM-implicit name (`genblk1`).

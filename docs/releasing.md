@@ -90,7 +90,7 @@ not suppress this: GitHub does not evaluate path filters for pushes of tags.
 | Job | On a tag | What it contributes |
 | --- | --- | --- |
 | `checks` | ✅ | All of `ci.yml`: the Rust, matcher and Python checks. A failure **blocks the release**. |
-| `build` | ✅ | `npm test`, `npm run build`, `cargo build` (Ubuntu + Windows). A red test suite **blocks the release**. |
+| `build` | ✅ | `npm test`, `npm run build`, `cargo build --locked` (Ubuntu + Windows). A red test suite **blocks the release**. |
 | `bundle` | ✅ | The real `tauri build` on Ubuntu + Windows + macOS. Windows uses the `tauri.offline.conf.json` overlay, so WebView2 is vendored. Linux additionally installs the `.deb` and `.rpm` in clean containers, runs each headlessly, and validates its desktop entry and icons (#260, #261). |
 | `release` | ✅ | Downloads every bundle artifact, stages the installers flat, writes `SHA256SUMS`, checks that the tag still points at the commit that was built, and creates a **draft** release. |
 
@@ -245,7 +245,7 @@ Two consequences worth knowing before cutting a tag:
 `.github/workflows/nix.yml` keeps the outputs from rotting: it runs
 `nix flake check` (which mirrors `ci.yml`'s Rust gate through the flake), builds
 and runs the binary, and asserts both that the dev shell's rustc matches
-`core/rust-toolchain.toml` and that `flake.lock` is committed and current.
+`rust-toolchain.toml` and that `flake.lock` is committed and current.
 
 ## Caveat — this is a staging point, not a distribution channel
 

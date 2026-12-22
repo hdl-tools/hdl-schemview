@@ -115,12 +115,13 @@ a bare `cargo run` there cannot pick one.
 
 ## Conventions & gotchas
 
-- **Rust toolchain pinned to 1.94** (`core/rust-toolchain.toml`) — match locally.
+- **Rust toolchain pinned to 1.94** (`rust-toolchain.toml`) — match locally.
 - **No heuristics.** Resolve via model indices; the elaborated hierarchy is the single
   source of truth.
 - **DTO sync.** Rust serde DTOs (`gui`, `schematic`) ↔ [`app/src/types.ts`](app/src/types.ts)
-  ↔ `elaborate/svxprobe_elaborate/schema/model.schema.json` must stay aligned. There is no compile-time link
-  between them, so the TS layer desyncs **silently**. Details:
+  ↔ `elaborate/svxprobe_elaborate/schema/model.schema.json` must stay aligned. Tests
+  check command names and DTO fields against `types.ts`, but not the schema. After a DTO
+  change run `UPDATE_DTO_SAMPLES=1 cargo test -p svxprobe-gui`, then `npx tsc`. Details:
   [`docs/data-model.md`](docs/data-model.md).
 - **Harness flags are additive.** Every opt-in flag leaves the default output
   byte-identical and `schema_version` at `1`. `elaborate_and_load` nonetheless always

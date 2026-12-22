@@ -371,18 +371,56 @@ fn a_design_opens_without_a_trace_and_links_one_loaded_later() {
 // that (model, trace) pair, exactly as a fresh `Session::load` would.
 #[test]
 fn load_trace_persists_the_wave_index_cache() {
-    let model = fixture("golden/hierarchy.json");
+    let dir = std::env::temp_dir().join(format!("svxprobe-gui-swap-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir); // start from a cold cache
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("hierarchy.json");
+    std::fs::copy(fixture("golden/hierarchy.json"), &model).unwrap();
     let vcd = fixture("traces/picorv32_soc.vcd");
-    let cache = svxprobe_ingest::wave_index_cache_path(Path::new(&model), Path::new(&vcd));
-    let _ = std::fs::remove_file(&cache); // start from a cold cache
+    let cache = svxprobe_ingest::wave_index_cache_path(&model, Path::new(&vcd));
 
-    let mut s = session(); // FST
+    let fst = fixture("traces/picorv32_soc.fst");
+    let mut s = Session::load(model.to_str().unwrap(), &fst, vec![], repo_root()).unwrap();
+    assert!(!cache.exists());
     s.load_trace(&vcd).expect("swaps to the VCD");
 
     assert!(
         cache.exists(),
         "swapping to a trace should persist its wave_index for the next load (#153)"
     );
+}
+
+/// An object that was generated from C is shown in both sources (#159).
+#[test]
+fn a_probe_names_the_c_source_of_generated_rtl() {
+    let model = fixture("../hls_min/golden/hierarchy.json");
+    let mut s = Session::load(&model, "", vec![], repo_root()).unwrap();
+    let r = s.probe_node("mac.$assign10", None).unwrap();
+    assert_eq!(r.source.unwrap().path, "fixtures/hls_min/foo.sv");
+    let c = r.mapped_source.expect("the C line it came from");
+    assert_eq!((c.path.as_str(), c.line), ("fixtures/hls_min/foo.cpp", 5));
+    let r = s.probe_node("mac.sum", None).unwrap();
+    assert!(r.mapped_source.is_none(), "a port has no C line");
+}
+
+/// The waveform shows an enum by its names, so it needs them with the signal (#81).
+#[test]
+fn a_probe_carries_the_names_of_an_enum() {
+    let mut s = session();
+    let mut names = |path: &str| {
+        let wave = s.probe_node(path, None).unwrap().wave;
+        assert!(wave.in_trace, "{path}");
+        let members = wave.enum_map?;
+        Some(
+            members
+                .into_iter()
+                .map(|m| (m.name, m.value))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let states = [("LANE_RESET", 0), ("LANE_RUN", 1), ("LANE_TRAP", 2)].map(|(n, v)| (n.into(), v));
+    assert_eq!(names("picorv32_soc.g_lane[0].lane_state").unwrap(), states);
+    assert_eq!(names("picorv32_soc.clk"), None);
 }
 
 // A bad pick in a waveform pane's "Load trace…" dialog must not cost the user their
@@ -414,7 +452,14 @@ fn load_trace_failure_leaves_the_session_intact() {
 fn a_session_answers_for_its_old_trace_until_the_new_one_is_swapped_in() {
     let mut s = session(); // FST
     let link = |s: &mut Session| s.probe_node("picorv32_soc.clk", None).unwrap().wave;
+    let reset_linked = |s: &mut Session| {
+        s.probe_node("picorv32_soc.resetn", None)
+            .unwrap()
+            .wave
+            .in_trace
+    };
     assert_eq!(link(&mut s).full_name, "tb.dut.clk");
+    assert!(reset_linked(&mut s));
 
     let dir = std::env::temp_dir().join(format!("svxprobe-gui-two-steps-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -431,6 +476,7 @@ fn a_session_answers_for_its_old_trace_until_the_new_one_is_swapped_in() {
     s.swap_trace(trace);
     let new = link(&mut s);
     assert_eq!(new.full_name, "picorv32_soc.clk");
+    assert!(!reset_linked(&mut s), "the new trace has no reset");
     let times: Vec<u64> = s
         .signal_values(new.signal_ref)
         .iter()
