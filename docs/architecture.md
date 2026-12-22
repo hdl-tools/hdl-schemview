@@ -46,7 +46,7 @@ SystemVerilog RTL
 ### `model` — `svxprobe-model`
 
 The spine. The elaborated node model plus the indices everything else resolves through:
-`path_index` (canonical path → nodes), `src_index` (an interval tree over declaration
+`path_index` (canonical path → nodes, a flat table over node ids that stores no strings), `src_index` (an interval tree over declaration
 spans), `wave_index` (node → trace signal), and the three later additions —
 `gen_map_index` / `src_map_index` (HLS C↔RTL provenance) and `name_ref_index`
 (identifier occurrences).
@@ -57,8 +57,8 @@ result. Shapes are in [data-model.md](data-model.md).
 
 ### `ingest` — `svxprobe-ingest`
 
-JSON → `Design` deserialization plus referential-integrity validation (reference ranges
-and within-scope name uniqueness, whitelisting the port/backing-net dual-node pattern).
+JSON → `Design` deserialization plus referential-integrity validation (node ids in
+document order, reference ranges and within-scope name uniqueness, whitelisting the port/backing-net dual-node pattern).
 
 Two on-disk caches live under `<model dir>/.schemview_data/`:
 

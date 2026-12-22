@@ -369,11 +369,14 @@ return to the indicated loop-back point rather than proceeding.
 >   the baseline that measurement is against.
 >
 > **Open and gated on this data:** **#22** (Phase B — redb/SQLite demand-loading) and
-> **#155** (true zero-copy rkyv read-back). For #155 the split is already measured:
-> `access_unchecked` 0.29 ms vs `cache_hit` 1,414 ms at 1M, but 294 ms of that gap is
-> bytecheck *validation* a zero-copy path still needs, and most of the rest is
-> **index build**, not `deserialize` — so the payoff is smaller than the headline gap
-> suggests.
+> **#237** (true zero-copy rkyv read-back, which absorbed #155). For #237 the split is
+> already measured: `access_unchecked` 0.29 ms vs `cache_hit` 1,414 ms at 1M, but 294 ms
+> of that gap is bytecheck *validation* a zero-copy path still needs
+> ([ADR 0011](decisions/0011-rkyv-cache-validation-policy.md) keeps it), and most of the
+> rest was **index build**, not `deserialize`. Its main payoff is resident memory.
+>
+> **Index build, since that run:** `conn_index` went flat in #238 and `path_index` in
+> #304, which together remove most of that term. Numbers in `benchmarking.md` §Findings.
 
 - **Goal:** Survive a real SoC, not just a core.
 - **Tasks:** lazy everywhere (hierarchy, connectivity, signal data via wellen's

@@ -1,19 +1,21 @@
-# Scalability benchmarking — the runbook for #22 and #155
+# Scalability benchmarking — the runbook for #22 and #237
 
 > How to produce the numbers that decide **#22** (Phase B: redb/SQLite demand-loading)
-> and **#155** (true zero-copy rkyv read-back), and what to hand back for evaluation.
+> and **#237** (true zero-copy rkyv read-back), and what to hand back for evaluation.
+> #237 absorbed **#155**, so older notes, code comments and `collect` output that say #155
+> mean the same work.
 > Runs fully **offline**.
 
 ## What each issue needs from a run
 
 Neither issue can be settled by latency alone. #22's premise is a design *too large to
-materialize*; #155's payoff is *not making the owned copy*. Both are memory questions,
+materialize*; #237's payoff is *not making the owned copy*. Both are memory questions,
 so every scenario reports **peak RSS** next to wall time.
 
 | Issue | The question | The numbers that answer it |
 | --- | --- | --- |
 | **#22** | Does the eager, fully-resident load path survive 1M nodes — and if not, is the fix a storage swap or an algorithmic one? | `from_slice`/`cache_hit` wall + **peak RSS** at 100K and 1M; scripted-navigation working set; `cone()` under the high-fan-out clock; matcher wall + RSS vs signal count; cache build time (the Phase-A analogue of "DB build time") |
-| **#155** | Is skipping `rkyv::deserialize` worth an `effort: large`? | The split of a warm load into `access_unchecked` → `access_checked` → `cache_hit`: validation cost, deserialize cost, and the **RSS gap** between an archive-only read and an owned `Document` |
+| **#237** | Is skipping `rkyv::deserialize` worth an `effort: large`? | The split of a warm load into `access_unchecked` → `access_checked` → `cache_hit`: validation cost, deserialize cost, and the **RSS gap** between an archive-only read and an owned `Document` |
 
 ADR 0003 (`docs/decisions/0003-storage-backend-for-parse-scalability.md`) allows a
 **third outcome** for #22 — streaming / level-of-detail / fan-out caps instead of a
@@ -229,8 +231,8 @@ Three layers, because no single tool covers all the axes:
    | `prepare` | materializes the model JSON into a scratch dir and times `build_cache` — the one-time cost any Phase-B store must beat. Run first; the others need it. |
    | `from_slice` | cold path: JSON parse + referential-integrity validation + index build |
    | `cache_hit` | warm path (#21): mmap + validating access + **deserialize** + index build |
-   | `access_checked` | mmap + bytecheck validation only — no deserialize (#155) |
-   | `access_unchecked` | same without validation, to price validation separately (#155) |
+   | `access_checked` | mmap + bytecheck validation only — no deserialize (#237) |
+   | `access_unchecked` | same without validation, to price validation separately (#237) |
    | `nav` | load, then walk 32 scopes × 3 iterations (`scope_graph`/`expand`/`nodes_at_path`/`nodes_at_source`) plus one high-fan-out cone on the hottest net — measured **twice**, as the uncapped legacy `cone()` (`cone_ms`/`cone_nodes`, ADR 0003's baseline) and as #244's capped `cone_with()` (`cone_with_ms`/`cone_with_nodes`/`cone_with_truncated`), so the fan-out cliff and the level-of-detail answer to it sit on one row; reports the latency spread **and** the sustained working set |
    | `match` | matcher wall + RSS at 1K / 10K / 100K signals |
 
@@ -297,7 +299,7 @@ collector, which is the shape a lean packaged build can ask for.
 - **A failure is a result.** If the 1M basis is killed by the OS, the collector records
   the row with its exit code and carries on. "1M does not fit in 16 GB" is exactly the
   datapoint #22 is gated on.
-- **`access_*` vs `cache_hit` is the #155 verdict.** `cache_hit − access_checked` is
+- **`access_*` vs `cache_hit` is the #237 verdict.** `cache_hit − access_checked` is
   deserialize + index build; the `load/index_build` criterion row splits that further.
   The **RSS** column matters at least as much as the time column: an archive-only read
   keeps only the mmap, while `cache_hit` also holds the owned `Document`.
@@ -328,7 +330,7 @@ unless marked criterion; treat wall times as order-of-magnitude and RSS as the s
 for **#22**: its premise is a design *too large to materialize*, and 1M does not meet it on a
 16 GB desktop. The rkyv cache (#21) is worth **3.8×** at 100K and 2.9× at 1M.
 
-### Where warm-load time goes (#155)
+### Where warm-load time goes (#237)
 
 | basis | `access_unchecked` | `access_checked` | `cache_hit` | ⇒ validate | ⇒ deserialize + index |
 |---|--:|--:|--:|--:|--:|
@@ -341,8 +343,8 @@ A true zero-copy read-back removes **deserialize** but keeps **validation** and 
 construction that zero-copy does not touch. RSS is the stronger argument: 380 MB archive-only
 vs 1,432 MB owned at 1M. A checksum in
 place of bytecheck was measured and does not help ([ADR 0011](decisions/0011-rkyv-cache-validation-policy.md)),
-so validation is a fixed cost here. **Verdict: the win is real but partial**; #155 should be scoped
-against the index-build cost, not against the full 1.4 s.
+so validation is a fixed cost here. **Verdict: the win is real but partial**; #237 should be scoped
+against `deserialize` alone, not against the full 1.4 s.
 
 ### Query cost tracks edge density, not node count
 
@@ -446,8 +448,9 @@ is a first-launch cost only.
 
 - **#22** — trigger unmet at 1M. Keep open, but re-arm it on a design that actually exceeds
   RAM; the measured bottleneck is algorithmic (`cone()` fan-out), not storage.
-- **#155** — worth doing, worth scoping honestly: budget against `deserialize` alone, with
-  validation and index build staying put.
+- **#237** (absorbed #155) — worth doing, worth scoping honestly: budget against
+  `deserialize` alone. Validation stays (ADR 0011), and the index-build term has since
+  shrunk on its own (#238, #304, below). The stronger argument is resident memory.
 
 ### Index build, attributed (2026-08-16, #238)
 
