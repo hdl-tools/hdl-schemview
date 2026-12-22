@@ -339,7 +339,9 @@ A true zero-copy read-back removes **deserialize** but keeps **validation** and 
 **index building**. Criterion splits the remainder further: at 100K, `load/index_build` is
 76.8 ms of a 175 ms `load/cache_hit` — i.e. roughly *half* the post-validation cost is index
 construction that zero-copy does not touch. RSS is the stronger argument: 380 MB archive-only
-vs 1,432 MB owned at 1M. **Verdict: the win is real but partial**; #155 should be scoped
+vs 1,432 MB owned at 1M. A checksum in
+place of bytecheck was measured and does not help ([ADR 0011](decisions/0011-rkyv-cache-validation-policy.md)),
+so validation is a fixed cost here. **Verdict: the win is real but partial**; #155 should be scoped
 against the index-build cost, not against the full 1.4 s.
 
 ### Query cost tracks edge density, not node count
