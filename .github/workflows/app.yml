@@ -14,9 +14,21 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths: ["app/**", "core/crates/**", ".github/workflows/app.yml"]
+    paths:
+      - "app/**"
+      - "core/crates/**"
+      - core/Cargo.toml
+      - rust-toolchain.toml
+      - ".github/scripts/**"
+      - .github/workflows/app.yml
   pull_request:
-    paths: ["app/**", "core/crates/**", ".github/workflows/app.yml"]
+    paths:
+      - "app/**"
+      - "core/crates/**"
+      - core/Cargo.toml
+      - rust-toolchain.toml
+      - ".github/scripts/**"
+      - .github/workflows/app.yml
   # `bundle` skips pull_request, so a packaging change can only be proven by
   # dispatching this workflow on the branch — and a full matrix bills ~49
   # minutes, nearly all of it the 10x macOS leg, to test something Linux-only.
@@ -34,7 +46,20 @@ on:
 permissions:
   contents: read
 
+# A tag that is pushed again cancels the run for its old commit. All other runs have a
+# group of their own.
+concurrency:
+  group: app-${{ github.ref_type == 'tag' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
+  # A tag must not be released on code that fails the main checks. On a branch or pull
+  # request ci.yml runs by itself.
+  checks:
+    name: Main checks
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Desktop app build (${{ matrix.os }})
     strategy:
@@ -63,7 +88,6 @@ jobs:
 
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
-        working-directory: core
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -76,22 +100,24 @@ jobs:
       - name: Frontend (install / test / build)
         working-directory: app
         run: |
-          npm install
+          npm ci
           npm test
           npm run build
 
+      # The app has its own Cargo.lock. `--locked` fails if a dependency was added in
+      # core/ or here without updating it (#349).
       - name: Tauri shell (compile — exercises the Windows resource/icon embed)
         working-directory: app/src-tauri
         env:
           SVX_BUILD_REV: ${{ github.sha }}
-        run: cargo build
+        run: cargo build --locked
 
       # Linux only: a Windows test binary lacks the app manifest that the dialog
       # plugin's common controls need, and does not start.
       - name: Tauri shell (command tests)
         if: runner.os == 'Linux'
         working-directory: app/src-tauri
-        run: cargo test --lib
+        run: cargo test --locked --lib
 
       # The only automated exercise of the `--bench` self re-exec (#240 tier 1):
       # the parent spawns `current_exe() --bench-scenario` once per row, so this
@@ -109,7 +135,7 @@ jobs:
       # and the launch arms refuse instead of opening a window.
       - name: Tauri shell (compile — no bench feature)
         working-directory: app/src-tauri
-        run: cargo build --no-default-features
+        run: cargo build --locked --no-default-features
 
   # The bundle path (#240): `cargo build` above never exercises the bundler, so
   # NSIS/AppImage/.app packaging could break unnoticed until release. This job
@@ -194,7 +220,6 @@ jobs:
 
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
-        working-directory: core
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -206,7 +231,7 @@ jobs:
 
       - name: Install frontend deps
         working-directory: app
-        run: npm install
+        run: npm ci
 
       # Vendored into the bundle so installing needs no network and no admin
       # rights — the whole point of tier 1. Cached: it is ~180 MB and pinned.
@@ -271,12 +296,13 @@ jobs:
           SVX_BUILD_REV: ${{ github.sha }}
         run: |
           case "${{ runner.os }}" in
+            # The second `--` hands `--locked` to cargo.
             # --config is resolved relative to the CWD (here app/), not to the
             # tauri dir — so the overlay needs its src-tauri/ prefix or the CLI
             # rejects the flag outright.
-            Windows) npm run tauri build -- --config src-tauri/tauri.offline.conf.json --bundles nsis ;;
-            Linux)   npm run tauri build -- --bundles appimage,deb,rpm ;;
-            macOS)   npm run tauri build -- --bundles app,dmg ;;
+            Windows) npm run tauri build -- --config src-tauri/tauri.offline.conf.json --bundles nsis -- --locked ;;
+            Linux)   npm run tauri build -- --bundles appimage,deb,rpm -- --locked ;;
+            macOS)   npm run tauri build -- --bundles app,dmg -- --locked ;;
           esac
 
       # The whole point of pinning the Linux runner (see the bundle matrix): a
@@ -363,7 +389,7 @@ jobs:
   # entirely — no partial releases.
   release:
     name: Publish draft release
-    needs: [build, bundle]
+    needs: [checks, build, bundle]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     # Job level on purpose. The workflow default stays `contents: read`, so
@@ -394,13 +420,34 @@ jobs:
           fi
           cd assets && sha256sum * > SHA256SUMS && cat SHA256SUMS
 
+      # A run for the tag's old commit is cancelled when the tag moves, but it may be
+      # this far already, or the tag may be gone.
+      - name: Tag still points at the commit that was built
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          now=$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)
+          if [ "$now" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME now points at $now, but this run built $GITHUB_SHA" >&2
+            exit 1
+          fi
+
       # Draft, not published: macOS is unverified end-to-end (ADR 0009), so
       # auto-publishing a .dmg nobody has opened would overclaim. A human checks
       # the assets and publishes. See docs/releasing.md.
+      #
+      # GitHub allows several drafts for one tag, so drafts of earlier runs go first. For
+      # a tag that is already published, `gh release create` fails.
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft and .tag_name == env.GITHUB_REF_NAME) | .id' > old-drafts
+          while read -r id; do
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done < old-drafts
           gh release create "$GITHUB_REF_NAME" --draft --generate-notes \
             --title "$GITHUB_REF_NAME" assets/*

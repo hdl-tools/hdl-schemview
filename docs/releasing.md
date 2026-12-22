@@ -27,7 +27,7 @@ produces a partial release: they produce **no** release.
   <https://developer.microsoft.com/microsoft-edge/webview2/> (Fixed Version). It is
   pinned on purpose: the runtime version is part of what the bundle ships.
 
-  Because `release` is `needs: [build, bundle]`, **one failed OS leg skips the
+  Because `release` needs every `bundle` leg, **one failed OS leg skips the
   release job entirely**. That is the intended behaviour — no half-populated
   releases — but it means an unset variable turns a tag push into a full 3-OS
   build that publishes nothing.
@@ -41,6 +41,17 @@ produces a partial release: they produce **no** release.
   private repo. A tag pushed with the quota exhausted fails instantly with
   zero-step jobs and no logs — an unhelpful signature that looks nothing like a
   code failure, so check the billing page before assuming the workflow is broken.
+
+- **The nightly checks.** Start them by hand and wait for the result, which takes up to an
+  hour:
+
+  ```bash
+  gh workflow run nightly.yml
+  ```
+
+  A failure is listed in the open issue *Nightly checks are failing*, also when the run is
+  green. Do not rely on the nightly schedule alone: GitHub stops scheduled runs in a
+  repository without activity for 60 days, and no job can report that.
 
 ## Cutting a release
 
@@ -68,6 +79,9 @@ produces a partial release: they produce **no** release.
    The tag must match, or `bundle` fails within seconds of starting (see *The
    version guard* below).
 
+   If the tag is wrong, move it and push it again. That cancels the run for the old
+   commit, and the new run replaces any draft the old one left.
+
 ## What CI does
 
 A `refs/tags/v*` push runs `app.yml` in full. The workflow's `paths:` filter does
@@ -75,16 +89,21 @@ not suppress this: GitHub does not evaluate path filters for pushes of tags.
 
 | Job | On a tag | What it contributes |
 | --- | --- | --- |
-| `build` | ✅ | `npm test`, `npm run build`, `cargo build` (Ubuntu + Windows). A red test suite **blocks the release**. |
+| `checks` | ✅ | All of `ci.yml`: the Rust, matcher and Python checks. A failure **blocks the release**. |
+| `build` | ✅ | `npm test`, `npm run build`, `cargo build --locked` (Ubuntu + Windows). A red test suite **blocks the release**. |
 | `bundle` | ✅ | The real `tauri build` on Ubuntu + Windows + macOS. Windows uses the `tauri.offline.conf.json` overlay, so WebView2 is vendored. Linux additionally installs the `.deb` and `.rpm` in clean containers, runs each headlessly, and validates its desktop entry and icons (#260, #261). |
-| `release` | ✅ | Downloads every bundle artifact, stages the installers flat, writes `SHA256SUMS`, and creates a **draft** release. |
+| `release` | ✅ | Downloads every bundle artifact, stages the installers flat, writes `SHA256SUMS`, checks that the tag still points at the commit that was built, and creates a **draft** release. |
 
 Notes on the `release` job:
 
 - **One aggregating job**, not per-matrix-leg uploads — three legs racing on
   `gh release create` would fight over creating the same release.
-- **`needs: [build, bundle]`** on a `fail-fast: false` matrix: if any single OS leg
-  fails, the release job is skipped entirely. There are no partial releases.
+- **`needs: [checks, build, bundle]`** on a `fail-fast: false` matrix: if the checks or
+  any single OS leg fail, the release job is skipped entirely. There are no partial
+  releases.
+- **One draft per tag, from the tag's final commit.** Drafts that earlier runs made for the
+  same tag are deleted first, with any notes edited in them. A tag that is already
+  published makes the job fail instead.
 - **`permissions: contents: write` is job-level.** The workflow default stays
   `read`, so `build` and `bundle` — which run on every PR — never hold a write
   token.
@@ -116,12 +135,21 @@ The release is created as a **draft** on purpose: macOS is unverified end-to-end
 1. Open the draft under **Releases**.
 2. Check the assets — the installers plus `SHA256SUMS`, all carrying the expected
    version in their filenames.
-3. Sanity-run at least the Windows installer and the AppImage. The `.deb` and
+3. Compare the commit the files were built from with the tag. The two must be the same:
+
+   ```bash
+   git fetch --force --tags && git rev-parse 'v0.2.0^{commit}'
+   ./hdl-schemview_*.AppImage --bench --bases golden --out bench.md && grep ' @ ' bench.md
+   ```
+
+   The published v0.2.0 files fail this check: its tag was pushed twice, and they come from
+   the first push (#335).
+4. Sanity-run at least the Windows installer and the AppImage. The `.deb` and
    `.rpm` need no manual check: `bundle` installs each in a clean container,
    runs it headlessly, and validates its desktop entry and icons (#260, #261).
    What CI cannot check is whether the launcher entry *looks* right in a desktop
    environment — if that matters for a release, open it once by hand.
-4. Edit the generated notes if needed, then **Publish**.
+5. Edit the generated notes if needed, then **Publish**.
 
 ## Verifying an artifact after copying
 
@@ -188,7 +216,7 @@ is not. The flake covers `packages.svxprobe` (the CLI) and, since #280,
 Neither the harness nor the app is in `checks`, so `nix flake check` does not
 build them: the harness compiles slang from source, the app links webkitgtk, and
 there is no binary cache. `nightly.yml`'s `nix-harness` and `nix-app` jobs cover
-them instead, non-blocking. See [ADR 0012](decisions/0012-nix-outputs-are-a-build-channel.md),
+them instead, non-blocking; a failure is reported in an issue. See [ADR 0012](decisions/0012-nix-outputs-are-a-build-channel.md),
 which records that `checks` is the supported surface and everything else in
 `packages` is best-effort.
 
@@ -217,7 +245,7 @@ Two consequences worth knowing before cutting a tag:
 `.github/workflows/nix.yml` keeps the outputs from rotting: it runs
 `nix flake check` (which mirrors `ci.yml`'s Rust gate through the flake), builds
 and runs the binary, and asserts both that the dev shell's rustc matches
-`core/rust-toolchain.toml` and that `flake.lock` is committed and current.
+`rust-toolchain.toml` and that `flake.lock` is committed and current.
 
 ## Caveat — this is a staging point, not a distribution channel
 

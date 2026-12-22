@@ -196,6 +196,8 @@ body { margin:0; font:13px/1.4 system-ui, sans-serif; background:var(--bg); colo
 .log-row { display:flex; gap:8px; padding:1px 0; white-space:pre-wrap; word-break:break-word; }
 .log-row .log-ts { flex:0 0 auto; color:var(--muted); }
 .log-row .log-msg { flex:1; color:var(--fg); }
+.log-row summary { cursor:pointer; }
+.log-row pre { margin:4px 0; color:var(--fg); font:inherit; white-space:pre-wrap; }
 .log-row.log-warn .log-msg { color:var(--warn); }
 .log-row.log-error .log-msg { color:var(--error); }
 /* Horizontal splitter between the content row and the bottom drawer (#98). Mirrors the

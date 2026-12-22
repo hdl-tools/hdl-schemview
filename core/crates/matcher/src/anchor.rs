@@ -12,6 +12,7 @@ use svxprobe_model::Design;
 use svxprobe_wave::WaveVar;
 
 use crate::block::in_block;
+use crate::names::Names;
 
 /// Maximum anchor depth to consider (TB wrappers are rarely deeper).
 const MAX_ANCHOR_DEPTH: usize = 6;
@@ -28,6 +29,10 @@ struct Prefix<'a> {
 /// Returns the segments to strip, e.g. `["TOP","tb","dut"]`. Falls back to an
 /// empty anchor (design at trace root) if nothing scores better.
 pub fn detect_anchor(design: &Design, signals: &[WaveVar], design_top: &str) -> Vec<String> {
+    detect(&Names::new(design), signals, design_top)
+}
+
+pub(crate) fn detect(names: &Names, signals: &[WaveVar], design_top: &str) -> Vec<String> {
     // The candidates in the order the trace first names them, and the tree they form:
     // (parent, segment) → child. One walk down the tree per signal finds every
     // candidate it counts for, so the cost does not grow with signals times scopes.
@@ -42,7 +47,7 @@ pub fn detect_anchor(design: &Design, signals: &[WaveVar], design_top: &str) -> 
         let mut at = 0;
         let mut below = s.full_name.as_str();
         loop {
-            if !s.is_parameter && resolves(design, design_top, below, &mut path) {
+            if !s.is_parameter && resolves(names, design_top, below, &mut path) {
                 prefixes[at].score += 1;
             }
             let depth = prefixes[at].depth + 1;
@@ -80,9 +85,9 @@ pub fn detect_anchor(design: &Design, signals: &[WaveVar], design_top: &str) -> 
 }
 
 /// True if a trace path `below` some prefix is a real canonical path once rebased to the
-/// design top (direct path lookup only — the alias fallback is applied later). `path` is
-/// a buffer to reuse.
-fn resolves(design: &Design, design_top: &str, below: &str, path: &mut String) -> bool {
+/// design top. A signal seen through an interface port does not count. `path` is a buffer
+/// to reuse.
+fn resolves(names: &Names, design_top: &str, below: &str, path: &mut String) -> bool {
     path.clear();
     path.push_str(design_top);
     for seg in below.split('.') {
@@ -93,5 +98,5 @@ fn resolves(design: &Design, design_top: &str, below: &str, path: &mut String) -
         path.push('.');
         path.push_str(seg);
     }
-    !design.nodes_at_path(path).is_empty()
+    names.contains(path)
 }

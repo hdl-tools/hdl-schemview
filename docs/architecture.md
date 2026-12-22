@@ -114,6 +114,20 @@ the committed fixture is a hard PR gate** — see [fixtures.md](fixtures.md).
   `unnamedblk1` gets no such links at all.
   These count as unmatched, so a design with many of them can fall below 95%. Only
   Verilator's naming is recognised: such locals in another simulator's trace stay unmatched.
+- **`interface.rs` follows interface ports** (`InterfaceAlias`, #341). A trace repeats an
+  interface's members under every port, by the port's name (`u.b.valid`). The model's edge from
+  that port says which interface instance it is, and the member is looked up there. This works
+  for ports with and without a modport, array ports, and any number of levels. A signal below a
+  port without such an edge is unmatched, never linked by name. So is one below two ports in a
+  row (`u.wi.b.v`) if a generate level that only the trace has comes before them.
+- **`names.rs` compares escaped identifiers** (#358). The model writes `\bus.valid `, a trace
+  `bus.valid`, so a path that the model does not have as written is looked up among its paths
+  without their escapes. If two of those have the same text, neither is linked. The exact path
+  wins, also one through an interface port. A one-bit name with an index (`\cnt[0] `) is lost
+  already in the trace reader, which takes it for a bit of `cnt`. Not covered:
+  escaped names in or around an unnamed procedural block, and across the generate levels that
+  `genblk.rs` pairs. Verilator 5.040 cuts the scope of an interface or interface port whose
+  escaped name has a dot (`\i.f ` becomes `f`), so nothing in it can match.
 
 ### `xprobe` — `svxprobe-xprobe`
 
@@ -310,8 +324,8 @@ to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.
 
 | Command | Args (all also take optional `session_id`) | Returns |
 | --- | --- | --- |
-| `load_design` | `model, trace, excluded[], srcRoot` | `String` (top scope) |
-| `elaborate_and_load` | `filelist, top, incdirs[], trace, excluded[], srcRoot, hlsSrc[]?` | `String` (top scope) |
+| `load_design` | `model, trace, excluded[], srcRoot` | `Loaded` — `{top, errors, messages}` |
+| `elaborate_and_load` | `filelist, top, incdirs[], trace, excluded[], srcRoot, hlsSrc[]?` | `Loaded` |
 | `load_trace` | `trace` | `()` — swaps the trace, reusing the ingested design |
 | `unload_design` | — | `()` — drops the session; idempotent |
 | `scope_graph` | `scope, projection?` | `SchematicGraph` |
@@ -339,6 +353,11 @@ Notes on the less obvious ones:
   without them a designlist design shows combinational logic as opaque blocks even with
   the toggle on, and its source pane renders lexically only. When `hlsSrc` is non-empty it
   also passes `--hls-map` plus one `--hls-src` per entry.
+- **`Loaded`** carries what the harness reported (#338), because it goes on after compile
+  errors and the design can then have holes. `messages` is its text and `errors` the number
+  of errors, read off its closing line. A model file does not carry either: `0` and `""`.
+- **An empty `trace`** in either load command opens the design without one (#339). No signal
+  is in the trace, there is no timescale and no match cache file, until `load_trace`.
 - **`load_trace`** opens and matches the trace before it changes the session, which
   answers for the old trace until then and keeps it if the new one cannot be loaded.
 - **`scope_signals`** errors for a non-scope path. It pairs with `hierarchy_tree`: that

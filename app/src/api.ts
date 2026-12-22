@@ -8,6 +8,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ConeLimits,
+  Loaded,
   NameRefDto,
   ProbeResponse,
   Projection,
@@ -22,13 +23,14 @@ import type {
 } from "./types";
 
 export const api = {
+  // An empty `trace` loads the design without one (#339); loadTrace can add it later.
   loadDesign: (
     model: string,
     trace: string,
     excluded: string[],
     srcRoot: string,
     sessionId?: string,
-  ) => invoke<string>("load_design", { sessionId, model, trace, excluded, srcRoot }),
+  ) => invoke<Loaded>("load_design", { sessionId, model, trace, excluded, srcRoot }),
   elaborateAndLoad: (
     filelist: string,
     top: string,
@@ -41,7 +43,7 @@ export const api = {
     // HLS provenance pass entirely, so a pure-RTL designlist is unaffected.
     hlsSrc: string[] = [],
   ) =>
-    invoke<string>("elaborate_and_load", {
+    invoke<Loaded>("elaborate_and_load", {
       sessionId,
       filelist,
       top,

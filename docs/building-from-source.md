@@ -67,13 +67,11 @@ Also available: `nix build .#svxprobe` (CLI, any system) and `nix develop` (full
 
 ### Prerequisites
 
-**Rust** — `core/rust-toolchain.toml` pins 1.94, and `app/src-tauri/` has no toolchain file,
-so it uses your rustup default. Install both:
+**Rust** — `rust-toolchain.toml` at the repo root pins 1.94 for both `core/` and the app:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup default stable
-cd core && rustup toolchain install     # reads the 1.94 pin
+rustup toolchain install                # in the repo; reads the 1.94 pin
 ```
 
 A distro-packaged `rustc` is usually too old and cannot honour the pin — rustup is the

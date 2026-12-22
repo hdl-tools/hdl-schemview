@@ -12,13 +12,17 @@ on:
     paths:
       - flake.nix
       - flake.lock
+      - rust-toolchain.toml
       - "core/**"
+      - "nix/**"
       - .github/workflows/nix.yml
   pull_request:
     paths:
       - flake.nix
       - flake.lock
+      - rust-toolchain.toml
       - "core/**"
+      - "nix/**"
       - .github/workflows/nix.yml
   workflow_dispatch:
 
@@ -42,7 +46,7 @@ jobs:
         run: nix flake check -L
 
       # The specific bug #243 fixes: nixpkgs ships a rustc that is not the one
-      # core/rust-toolchain.toml pins, and with no rustup in the shell the pin
+      # rust-toolchain.toml pins, and with no rustup in the shell the pin
       # was silently ignored. The drift has since reversed direction — 25.05 was
       # behind at 1.86, 25.11 is ahead at 1.97.1 (#280) — which changes nothing:
       # either way the shell must hand out the pinned 1.94. The flake reads the
@@ -56,13 +60,13 @@ jobs:
       - name: Dev shell matches rust-toolchain.toml
         run: |
           set -euo pipefail
-          pinned=$(grep -oP 'channel\s*=\s*"\K[^"]+' core/rust-toolchain.toml)
+          pinned=$(grep -oP 'channel\s*=\s*"\K[^"]+' rust-toolchain.toml)
           actual=$(nix develop .#ci --command rustc --version | cut -d' ' -f2)
           echo "pinned=[$pinned] actual=[$actual]"
           # Without these two guards the comparison passes vacuously: if both
           # extractions fail, "" matches "" and the step reports success while
           # having checked nothing. Caught by running this logic by hand.
-          [ -n "$pinned" ] || { echo "::error::could not read the pin from core/rust-toolchain.toml"; exit 1; }
+          [ -n "$pinned" ] || { echo "::error::could not read the pin from rust-toolchain.toml"; exit 1; }
           [ -n "$actual" ] || { echo "::error::could not read rustc from the dev shell"; exit 1; }
           # The pin is a rustup channel ("1.94" = newest 1.94.x), so an exact
           # match and a patch-level match are both correct.

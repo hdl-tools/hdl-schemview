@@ -198,7 +198,7 @@ vendored; experimental until hardened.
 
 | Tool | Pin | Where |
 |---|---|---|
-| Rust | `1.94` + rustfmt/clippy | `core/rust-toolchain.toml` |
+| Rust | `1.94` + rustfmt/clippy | `rust-toolchain.toml` |
 | Rust deps | `Cargo.lock` | `core/Cargo.lock` |
 | pyslang | `==11.0.0` | `elaborate/pyproject.toml` + `uv.lock` |
 | Python | `>=3.11` | `elaborate/pyproject.toml` |

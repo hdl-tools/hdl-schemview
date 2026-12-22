@@ -19,6 +19,8 @@ serde = { workspace = true }
 anyhow = { workspace = true }
 
 [dev-dependencies]
+# Writes the samples that the frontend's types are checked against (#362).
+serde_json = { workspace = true }
 # The session tests assert the #153 wave_index cache survives a trace swap (#176),
 # which means resolving its on-disk path.
 svxprobe-ingest = { workspace = true }
