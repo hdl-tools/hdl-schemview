@@ -551,6 +551,15 @@ itself, because it looks up one path per prefix (up to seven) for each signal.
 These rows no longer time the drop of the 100K-node design, about 12 ms per iteration here.
 Criterion matcher figures from before this change include it.
 
+### Matcher lookups for interface ports and escaped names (2026-12-22, #341, #358)
+
+The matcher now reads every node path once to find escaped names. That is a fixed cost per
+match, whatever the trace: about 3 ms at 100K nodes and 40–70 ms at 1M, on the same shared VM as
+above. It shows most with few signals (1K signals at 1M nodes: 1 ms before). Signals seen
+through an interface port got cheaper, because one lookup replaces a trial of every path
+segment: 220K signals below 20,000 ports of one interface went from 0.6 s to 0.3 s. That cost is
+linear in the number of signals.
+
 ### One trace open, and the JSON freed after parsing (2026-12-22, #336)
 
 Measured on a 4-core Linux cloud VM shared with other jobs (load average 3–9), so read the

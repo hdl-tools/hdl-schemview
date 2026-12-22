@@ -36,8 +36,10 @@ Interface, Modport, Memory,
 And, Or, Xor, Xnor, Nand, Nor, Not, Buf, Add, Sub, Mul, Cmp, Shift, Mux, Const, Concat
 ```
 
-- **`Interface`** is an interface instance *or* a modport-specialized interface port;
-  **`Modport`** is a named view of a bundle.
+- **`Interface`** is an interface instance *or* an interface port; **`Modport`** is a named
+  view of a bundle. A port has one edge to another `Interface`: the instance it is connected
+  to, even if the connection passes through ports of several modules. An array port, like an
+  instance array, has a node per element (`u.a[0]`) and none for the array (#341).
 - **`GenBlock`** is one *elaborated* generate branch. The harness drops uninstantiated
   branches, so a discarded `if`-branch neither reparents phantom logic nor collides on the
   shared LRM-implicit name (`genblk1`).

@@ -1,31 +1,47 @@
 //! Small models and traces for the matcher tests, written as lists of paths.
 #![allow(dead_code)] // each test binary uses its own share
 
+use std::collections::HashMap;
+use std::path::Path;
+
 use svxprobe_matcher::{run_match, MatchOptions, MatchReport};
 use svxprobe_model::{Design, WaveSignalRef};
-use svxprobe_wave::WaveVar;
+use svxprobe_wave::{LoadedWave, WaveVar};
 
-/// A model from `(kind, path)` pairs, parents first.
+/// A model from `(kind, path)` pairs, parents first. The kind `->top.bus` is an interface
+/// port that is connected to the interface `top.bus`.
 pub fn model(nodes: &[(&str, &str)]) -> Design {
     // The nearest scope that is a node: a procedural block is none.
     let id_of = |path: &str| {
         std::iter::successors(Some(path), |p| p.rsplit_once('.').map(|(up, _)| up))
             .find_map(|p| nodes.iter().position(|&(_, at)| at == p))
     };
+    let mut edges: Vec<String> = Vec::new();
     let nodes: Vec<String> = nodes
         .iter()
         .enumerate()
-        .map(|(id, (kind, path))| {
+        .map(|(id, &(kind, path))| {
             let (parent, name) = path.rsplit_once('.').unwrap_or(("", path));
             let parent = id_of(parent).map_or("null".to_string(), |p| p.to_string());
+            let target = kind.strip_prefix("->");
+            if let Some(target) = target {
+                let end = nodes.iter().position(|&(_, at)| at == target).unwrap();
+                edges.push(format!(
+                    r#"{{"id":{},"port":{id},"endpoint":{end},"dir":"inout"}}"#,
+                    edges.len()
+                ));
+            }
+            let kind = target.map_or(kind, |_| "Interface");
+            let (name, path) = (name.replace('\\', "\\\\"), path.replace('\\', "\\\\"));
             format!(
                 r#"{{"id":{id},"kind":"{kind}","name":"{name}","path":"{path}","parent":{parent},"symbol_key":"{path}"}}"#
             )
         })
         .collect();
     let doc = format!(
-        r#"{{"schema_version":1,"design":"top","files":[],"nodes":[{}]}}"#,
-        nodes.join(",")
+        r#"{{"schema_version":1,"design":"top","files":[],"nodes":[{}],"edges":[{}]}}"#,
+        nodes.join(","),
+        edges.join(",")
     );
     svxprobe_ingest::from_slice(doc.as_bytes()).unwrap()
 }
@@ -89,4 +105,31 @@ pub fn link(nodes: &[(&str, &str)], names: &[&str]) -> (Vec<Option<String>>, Mat
 
 pub fn to(path: &str) -> Option<String> {
     Some(path.to_string())
+}
+
+/// The links that matching a VCD with this header gives: signal name → node path.
+pub fn vcd_links(
+    design: &mut Design,
+    file: &str,
+    header: &str,
+) -> (HashMap<String, Option<String>>, MatchReport) {
+    let vcd = Path::new(env!("CARGO_TARGET_TMPDIR")).join(file);
+    std::fs::write(&vcd, header).unwrap();
+    let signals = LoadedWave::open(vcd.to_str().unwrap()).unwrap().signals();
+    let opts = MatchOptions {
+        excluded_scopes: vec!["tb".into()],
+        anchor: None,
+    };
+    let report = run_match(design, &signals, &opts);
+    let links = signals
+        .into_iter()
+        .map(|s| {
+            let id = design.wave_index.node_of(WaveSignalRef(s.var_ref.into()));
+            (
+                s.full_name,
+                id.map(|id| design.node(id).unwrap().path.clone()),
+            )
+        })
+        .collect();
+    (links, report)
 }

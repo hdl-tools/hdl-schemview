@@ -8,14 +8,19 @@
 mod anchor;
 mod block;
 mod genblk;
+mod interface;
+mod names;
 pub mod normalize;
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashSet};
 
 use svxprobe_model::{Design, NodeId, NodeKind, WaveIndex, WaveSignalRef};
 use svxprobe_wave::WaveVar;
 
-use genblk::{is_genblock, GenblkFallback};
+use genblk::GenblkFallback;
+use interface::InterfacePorts;
+use names::Names;
 
 pub use anchor::detect_anchor;
 pub use normalize::{classify, Classification, NormalizeConfig, Rule};
@@ -90,10 +95,13 @@ pub fn match_signals(
     opts: &MatchOptions,
 ) -> (WaveIndex, MatchReport) {
     let design_top = design.doc.design.clone();
+    let names = Names::new(design);
+    // Not needed if the model has every path as written.
+    let ports = LazyCell::new(|| InterfacePorts::new(design));
     let anchor = opts
         .anchor
         .clone()
-        .unwrap_or_else(|| detect_anchor(design, signals, &design_top));
+        .unwrap_or_else(|| anchor::detect(&names, signals, &design_top));
     let cfg = NormalizeConfig {
         design_top,
         anchor: anchor.clone(),
@@ -124,21 +132,48 @@ pub fn match_signals(
     let looked_up: Vec<(Classification, Option<NodeId>)> = signals
         .iter()
         .map(|s| {
-            let class = classify(&cfg, &s.full_name);
-            let node = match &class {
-                Classification::InDesign { candidate, .. } => pick_node(design, candidate),
-                _ => None,
+            let mut class = classify(&cfg, &s.full_name);
+            let Classification::InDesign { candidate, trail } = &mut class else {
+                return (class, None);
             };
+            let node = pick_node(design, candidate);
+            if node.is_some() {
+                return (class, node);
+            }
+            // The path through a port comes before an escaped name with the same text.
+            let through_port = ports.follow(&names, candidate);
+            let node = through_port.as_deref().and_then(|path| names.signal(path));
+            if node.is_none() {
+                let escaped = names.signal(candidate).or_else(|| {
+                    // A trace cannot tell the name `\m[0][1] ` from an element of `m`.
+                    let (_, indices) = s.full_name.split_once(".[")?;
+                    names.signal(&format!("{candidate}[{}", indices.replace(".[", "[")))
+                });
+                if escaped.is_some() {
+                    return (class, escaped);
+                }
+            }
+            if let Some(path) = through_port {
+                *candidate = path;
+                trail.push(Rule::InterfaceAlias);
+            }
             (class, node)
         })
         .collect();
-    let taken: HashSet<NodeId> = looked_up.iter().filter_map(|(_, node)| *node).collect();
+    let through_port = |trail: &[Rule]| trail.contains(&Rule::InterfaceAlias);
+    let taken: HashSet<NodeId> = looked_up
+        .iter()
+        .filter_map(|(class, node)| match class {
+            Classification::InDesign { trail, .. } if !through_port(trail) => *node,
+            _ => None,
+        })
+        .collect();
     let pending: HashSet<&str> = signals
         .iter()
         .zip(&looked_up)
         .filter_map(|(s, looked_up)| match looked_up {
             (Classification::InDesign { candidate, .. }, None)
-                if !s.is_parameter && !is_parameter_path(design, candidate) =>
+                if !s.is_parameter && !names.is_parameter(candidate) =>
             {
                 Some(candidate.as_str())
             }
@@ -153,50 +188,46 @@ pub fn match_signals(
     let genblk = GenblkFallback::build(design, &pending, &taken);
     let block_locals = block::pair_locals(design, &in_blocks, &genblk, &taken);
 
-    for (s, (class, exact)) in signals.iter().zip(looked_up) {
+    for (s, (class, found)) in signals.iter().zip(looked_up) {
         match class {
             Classification::InDesign {
-                candidate,
+                mut candidate,
                 mut trail,
             } => {
                 let across_genblk = genblk.leaf(&candidate);
                 let block_local = block_locals.get(&candidate).copied();
                 let paired = across_genblk.or(block_local);
-                let direct_signal = exact.or_else(|| paired.and_then(|p| pick_node(design, p)));
-                // Resolve via the interface-alias fallback (drop a holder
-                // segment) when the direct path has no node.
-                let alias = if direct_signal.is_some() {
-                    None
-                } else {
-                    alias_path(design, &candidate).or_else(|| {
-                        let (view, member) = candidate.rsplit_once('.')?;
-                        alias_path(design, &format!("{}.{member}", genblk.interface(view)?))
-                    })
-                };
-                let alias_signal = alias.as_deref().and_then(|p| pick_node(design, p));
+                let mut node = found.or_else(|| paired.and_then(|p| pick_node(design, p)));
+                if node.is_none() {
+                    // The interface port itself may be across an unnamed generate level.
+                    let member = candidate.rsplit_once('.').and_then(|(port, member)| {
+                        let path = format!("{}.{member}", genblk.interface(port)?);
+                        ports.follow(&names, &path)
+                    });
+                    if let Some(path) = member {
+                        node = names.signal(&path);
+                        candidate = path;
+                        trail.push(Rule::InterfaceAlias);
+                    }
+                }
 
-                if let Some(nid) = direct_signal {
+                if let Some(nid) = node {
                     if across_genblk.is_some() {
                         trail.push(Rule::GenBlockFlatten);
                     } else if block_local.is_some() {
                         trail.push(Rule::UnnamedBlock);
                     }
-                    report.matched_direct += 1;
+                    let is_alias = through_port(&trail);
+                    if is_alias {
+                        report.matched_alias += 1;
+                    } else {
+                        report.matched_direct += 1;
+                    }
                     record_rules(&mut report.rule_counts, &trail);
-                    to_index.push((nid, s.var_ref, false));
-                } else if let Some(nid) = alias_signal {
-                    trail.push(Rule::InterfaceAlias);
-                    report.matched_alias += 1;
-                    record_rules(&mut report.rule_counts, &trail);
-                    to_index.push((nid, s.var_ref, true));
-                } else if s.is_parameter
-                    || is_parameter_path(design, paired.unwrap_or(&candidate))
-                    || alias
-                        .as_deref()
-                        .is_some_and(|p| is_parameter_path(design, p))
-                {
-                    // A simulator-dumped parameter, not a real signal (possibly
-                    // viewed through an interface modport). The golden is
+                    to_index.push((nid, s.var_ref, is_alias));
+                } else if s.is_parameter || names.is_parameter(paired.unwrap_or(&candidate)) {
+                    // A simulator-dumped parameter, not a real signal (possibly one
+                    // of an interface, seen through a port). The golden is
                     // authoritative; the trace's own flag is a fallback.
                     report.excluded_parameter += 1;
                 } else {
@@ -269,51 +300,6 @@ fn is_parameter_path(design: &Design, path: &str) -> bool {
         && ids
             .iter()
             .all(|&id| design.node(id).map(|n| n.kind) == Some(NodeKind::Param))
-}
-
-/// Interface-alias fallback: an interface modport-port view (e.g.
-/// `…memory.bus.clk`) aliases the interface instance (`…bus.clk`). Try dropping
-/// each interior segment; return the path only if exactly one variant resolves
-/// to a node (signal or parameter). Refuses to guess when ambiguous.
-///
-/// A generate level is no holder, so it is never dropped alone: that would link a
-/// block's signal to an outer one of the same name. It goes along with a holder it
-/// encloses (`….genblk1.memory.bus.clk`) when the model has an interface there.
-///
-/// Nothing inside an unnamed procedural block is such a view; dropping its segment would
-/// link a local to a signal of the scope around it (#322).
-fn alias_path(design: &Design, candidate: &str) -> Option<String> {
-    let segs: Vec<&str> = candidate.split('.').collect();
-    if segs.len() < 3 || block::in_block(candidate) {
-        return None;
-    }
-    let is_view = candidate
-        .rsplit_once('.')
-        .is_some_and(|(view, _)| has_kind(design, view, NodeKind::Interface));
-    // The segment before the member is then the interface itself, not a holder: without
-    // it the path would name the holder's own signal (`….memory.clk`).
-    let holders = 1..segs.len() - if is_view { 2 } else { 1 };
-    let mut hit: Option<String> = None;
-    for holder in holders {
-        if is_genblock(segs[holder]) {
-            continue;
-        }
-        let mut start = holder;
-        loop {
-            let path = [&segs[..start], &segs[holder + 1..]].concat().join(".");
-            if !design.nodes_at_path(&path).is_empty() {
-                if hit.is_some() {
-                    return None; // ambiguous — refuse to guess
-                }
-                hit = Some(path);
-            }
-            if !is_view || start == 1 || !is_genblock(segs[start - 1]) {
-                break;
-            }
-            start -= 1;
-        }
-    }
-    hit
 }
 
 fn record_rules(counts: &mut BTreeMap<Rule, usize>, trail: &[Rule]) {
