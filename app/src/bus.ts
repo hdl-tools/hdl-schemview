@@ -147,5 +147,5 @@ function channel<T>(event: string) {
 export const { publish, subscribe } = channel<Selection>(SELECT_EVENT);
 
 // Says that the main session has a new design (#354), and names its top scope. The main
-// window sends it, for the windows that share that session.
+// window sends it, for the windows that share that session or look something up in it.
 export const designLoaded = channel<string>("xprobe:design-loaded");

@@ -53,7 +53,8 @@ drill); one `subscribe(handleSelection)` in `main.ts` drives the panes.
   | `schematic`, `waveform` | An **addressed** selection drives exactly the window whose `self` label equals `dest` (main is addressable as `"main"`); a **broadcast** drives only main's own pane. A pop-out never follows a broadcast, and never follows another pop-out |
 
 A second channel, `designLoaded`, carries the top scope of a design that main has just
-loaded, for the windows that share its session (see [Detached panes](#detached-panes)).
+loaded, for the windows that share its session or, as a waveform pop-out does, look
+something up in it (see [Detached panes](#detached-panes)).
 
 Pure builders `crossProbeSelection` / `scopeSelection` (both taking an optional `dest`),
 plus `paneModeOf` and `ownsSelection`, are unit-tested.
@@ -347,6 +348,15 @@ level. The label of a long real is cut off or rounded (`≈`); the value column 
 digits. An event has a transition wherever it happens, and no value. The lane menu disables
 radix and sub-bus and says why. The lane keeps its radix and state names for a trace in which
 the signal has bits.
+
+**A lane leads back to its signal (#321).** The first items of the menu on a lane's name are
+**Show in source** and **Show in schematic**, which publish a `crossProbeSelection` as the
+other panes' menus do. The menu opens at once with the two disabled;
+`completeLaneProbeItems` looks up the lane's `path` and then enables them, or says why not.
+A sub-bus has the path of its signal. The lookup always goes to **main's** session, in a
+waveform pop-out too: main is where both are shown, its design may be another than the
+pop-out's, and file and node ids mean something in one design only. For the same reason the
+pop-out closes an open menu on `designLoaded`.
 
 Left-click sets marker **A**, right-click marker **B**; the header shows A/B/Δ and the
 value column reads each trace's value at A. A unit dropdown rescales the ruler and readout

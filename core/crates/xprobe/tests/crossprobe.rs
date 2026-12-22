@@ -77,6 +77,49 @@ fn build_cached_uses_persisted_wave_index() {
     assert!(cp.wave_index().len() > 100, "matched again");
 }
 
+/// A design opened a second time answers as it did the first (#321): the cache keeps every
+/// signal's node, not only the one signal that each node shows.
+#[test]
+fn the_cache_answers_as_the_match_did() {
+    let dir = std::env::temp_dir().join(format!("svxprobe-xprobe-warm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (model, trace) = (dir.join("hierarchy.json"), dir.join("t.vcd"));
+    std::fs::copy(fixture("golden/hierarchy.json"), &model).unwrap();
+    std::fs::copy(fixture("traces/picorv32_soc.vcd"), &trace).unwrap();
+    let opts = MatchOptions {
+        excluded_scopes: ["TOP", "tb", "soc_pkg"].map(String::from).to_vec(),
+        anchor: None,
+    };
+    let wave = svxprobe_wave::LoadedWave::open(trace.to_str().unwrap()).unwrap();
+    let open = || {
+        let design = svxprobe_ingest::from_path(&model).unwrap();
+        CrossProbe::build_cached(design, &wave, &opts, &model, &trace)
+    };
+    let (first, second) = (open(), open());
+    assert!(first.report().is_some(), "matched");
+    assert!(second.report().is_none(), "from the cache");
+
+    let mut linked = 0;
+    for s in wave.signals() {
+        let sig = WaveSignalRef(s.var_ref as u64);
+        let node = first.wave_index().node_of(sig);
+        linked += usize::from(node.is_some());
+        assert_eq!(second.wave_index().node_of(sig), node, "{}", s.full_name);
+    }
+    assert!(
+        linked > first.wave_index().len(),
+        "several signals share a node"
+    );
+    for node in &first.design().doc.nodes {
+        assert_eq!(
+            second.wave_index().signal_of(node.id),
+            first.wave_index().signal_of(node.id),
+            "{}",
+            node.path
+        );
+    }
+}
+
 /// A click in C source selects the RTL generated from that line (#159).
 #[test]
 fn a_c_statement_selects_the_rtl_it_became() {

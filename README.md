@@ -17,12 +17,9 @@
 - **Waveform** — simulation traces (VCD/FST/GHW; user-supplied readers for others are planned).
 
 Right-click a signal in the source or the schematic to show it in the other view or add
-it to the waveform. Here is the signal highlighted above after choosing **Show in source**:
+it to the waveform, and right-click its name in the waveform to go back to either. Here is the signal highlighted above after choosing **Show in source**:
 
 ![The source pane with the declaration of "valid" highlighted, above the same waveform](docs/images/source-waveform.png)
-
-Going the other way, from a waveform signal to its source and schematic, works in the
-`svxprobe` command line ([Try it](#try-it)) but has no gesture in the app yet.
 
 The commercial equivalents are Synopsys Verdi and Cadence Indago; we are **not**
 matching their breadth. We are building a focused, open, RTL-level tool by

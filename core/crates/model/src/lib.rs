@@ -585,7 +585,9 @@ pub struct EnumMember {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WaveSignalRef(pub u64);
 
-/// Node ↔ waveform signal bijection. Skeleton in Phase 0.
+/// Which node each waveform signal belongs to, and which signal each node shows. Not a
+/// bijection: several signals can share a node (an array's elements, a port and the net
+/// it is connected to). The node shows the one inserted last.
 #[derive(Debug, Default)]
 pub struct WaveIndex {
     by_node: HashMap<NodeId, WaveSignalRef>,
@@ -599,7 +601,8 @@ impl WaveIndex {
     }
     /// Rebuild the index from a flat `(node, signal)` list — the inverse of
     /// [`pairs`](Self::pairs). Lets the matcher's output be persisted as a plain
-    /// `Vec` and restored without re-running the match (#153 wave cache).
+    /// `Vec` and restored without re-running the match (#153 wave cache). Order counts:
+    /// a node shows the last signal listed for it.
     pub fn from_pairs(pairs: impl IntoIterator<Item = (NodeId, WaveSignalRef)>) -> Self {
         let mut idx = WaveIndex::default();
         for (node, sig) in pairs {
@@ -607,10 +610,16 @@ impl WaveIndex {
         }
         idx
     }
-    /// The `(node, signal)` bijection as a flat iterator — the serializable form
-    /// of the index (both maps rebuild from it via [`from_pairs`](Self::from_pairs)).
+    /// Every signal with its node, as a flat iterator — the serializable form of the
+    /// index (both maps rebuild from it via [`from_pairs`](Self::from_pairs)). The signals
+    /// that the nodes show come last, so that they win there again (#321).
     pub fn pairs(&self) -> impl Iterator<Item = (NodeId, WaveSignalRef)> + '_ {
-        self.by_node.iter().map(|(&node, &sig)| (node, sig))
+        let others = self
+            .by_signal
+            .iter()
+            .map(|(&sig, &node)| (node, sig))
+            .filter(|&(node, sig)| self.signal_of(node) != Some(sig));
+        others.chain(self.by_node.iter().map(|(&node, &sig)| (node, sig)))
     }
     pub fn node_of(&self, sig: WaveSignalRef) -> Option<NodeId> {
         self.by_signal.get(&sig).copied()
@@ -618,6 +627,7 @@ impl WaveIndex {
     pub fn signal_of(&self, node: NodeId) -> Option<WaveSignalRef> {
         self.by_node.get(&node).copied()
     }
+    /// How many nodes have a signal.
     pub fn len(&self) -> usize {
         self.by_node.len()
     }
@@ -1289,6 +1299,22 @@ mod tests {
         assert_eq!(rebuilt.node_of(WaveSignalRef(20)), Some(7));
         assert_eq!(rebuilt.signal_of(3), Some(WaveSignalRef(10)));
         assert_eq!(rebuilt.signal_of(7), Some(WaveSignalRef(20)));
+    }
+
+    #[test]
+    fn pairs_keep_every_signal_of_a_node_and_the_one_it_shows() {
+        // Both ways round, and often enough, so that the order of a map can't pass it.
+        for node in 0..32 {
+            for (first, shown) in [(10, 20), (20, 10)] {
+                let mut wi = WaveIndex::default();
+                wi.insert(node, WaveSignalRef(first));
+                wi.insert(node, WaveSignalRef(shown));
+                let rebuilt = WaveIndex::from_pairs(wi.pairs());
+                assert_eq!(rebuilt.node_of(WaveSignalRef(first)), Some(node));
+                assert_eq!(rebuilt.node_of(WaveSignalRef(shown)), Some(node));
+                assert_eq!(rebuilt.signal_of(node), Some(WaveSignalRef(shown)));
+            }
+        }
     }
 
     #[test]

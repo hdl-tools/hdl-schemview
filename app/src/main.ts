@@ -4310,8 +4310,59 @@ const NOT_BITS: Record<ValueKind, string> = {
   event: "an event",
 };
 
-// Per-signal value-format menu (radix / another view / move to group / sub-bus), opened
-// from the name cell (#78). Addressed by the lane's stable key (#179).
+// "Show in source" and "Show in schematic" for the signal of a lane (#321), before it is
+// looked up (`signal` undefined) and after. `why` is the reason that there is none.
+function laneProbeItems(signal?: ProbeResponse | null, why?: string): MenuItem[] {
+  const item = (view: "source" | "schematic", missing?: string): MenuItem => ({
+    label: `Show in ${view}${missing ? ` (${missing})` : ""}`,
+    enabled: !!signal && !missing,
+    onClick: () => void publish(crossProbeSelection(signal!, [view], selfLabel)),
+  });
+  return [
+    item("source", why ?? (signal && !signal.source ? "no location" : undefined)),
+    item("schematic", why),
+  ];
+}
+
+// Look a lane's signal up and complete those two items, which are the first in its menu.
+// The menu is open meanwhile: the rest of it needs no answer.
+//
+// Main's session is asked, not this window's (`sid`): main is where both are shown, and its
+// design may be another than the one a waveform pop-out was opened with. A file or a node id
+// means something in one design only. Which trace is loaded makes no difference here.
+async function completeLaneProbeItems(ev: MouseEvent, path: string | undefined) {
+  const menu = $("ctxmenu");
+  const gen = menuGen;
+  let items: MenuItem[];
+  if (path === undefined) {
+    // From an old snapshot; else even a sub-bus has the path of its signal.
+    items = laneProbeItems(null, "its place in the design is not known");
+  } else {
+    try {
+      const signal = await api.probeNode(path, null);
+      const design = sid === undefined ? "the design" : "the main window's design";
+      items = laneProbeItems(signal, signal ? undefined : `not in ${design}`);
+    } catch (e) {
+      log("error", `probe failed: ${e}`);
+      items = laneProbeItems(null, "lookup failed");
+    }
+  }
+  if (gen !== menuGen) return; // closed, or another menu by now
+  const { right } = menu.getBoundingClientRect();
+  items.forEach((item, i) => menu.children[i].replaceWith(menuItemEl(item, true)));
+  // A reason makes the menu wider, and an open flyout goes beside it.
+  placeMenu(menu, ev.clientX, ev.clientY);
+  const grown = menu.getBoundingClientRect().right - right;
+  const flyout = document.getElementById("ctxsubmenu");
+  if (flyout && grown) {
+    const at = flyout.getBoundingClientRect();
+    placeMenu(flyout, at.left + grown, at.top);
+  }
+}
+
+// A lane's menu: where its signal is (source / schematic, #321) and how to show it here
+// (radix / another view / move to group / sub-bus), opened from the name cell (#78).
+// Addressed by the lane's stable key (#179).
 function openSignalMenu(ev: MouseEvent, key: number) {
   const found = findLane(key);
   if (!found) return;
@@ -4355,6 +4406,7 @@ function openSignalMenu(ev: MouseEvent, key: number) {
   const notBits = NOT_BITS[tr.values.kind];
   const noSubBus = notBits || (width > 1 ? "" : "not a bus");
   openContextMenu(ev.clientX, ev.clientY, [
+    ...laneProbeItems(),
     notBits
       ? { label: `Change radix (${notBits})`, enabled: false }
       : { label: "Change radix", enabled: true, submenu: radixSubmenu },
@@ -4384,6 +4436,7 @@ function openSignalMenu(ev: MouseEvent, key: number) {
       onClick: () => openSubBusPopover(ev, key, width),
     },
   ]);
+  void completeLaneProbeItems(ev, tr.path);
 }
 
 // Insert a derived track of parent[hi:lo] right after the parent, in the parent's group.
@@ -4512,7 +4565,11 @@ async function probeClick(file: number | null, ev: MouseEvent): Promise<ProbeRes
   return api.probeSource(file, at.line, at.col, context());
 }
 
+// Counts openings and closings, so that a late answer can tell that its menu is gone.
+let menuGen = 0;
+
 function closeContextMenu() {
+  menuGen++;
   $("ctxmenu").style.display = "none";
   document.getElementById("ctxsubmenu")?.remove();
   if (pickerOfMenu) $("picker").style.display = "none";
@@ -4531,29 +4588,30 @@ interface MenuItem {
 // hovering a leaf dismisses any open submenu (submenu panels skip that so hovering
 // their own items doesn't close them).
 function renderMenuItems(menu: HTMLElement, items: MenuItem[], isRoot: boolean) {
-  menu.innerHTML = "";
-  for (const item of items) {
-    const hasSub = !!item.submenu?.length;
-    const d = document.createElement("div");
-    d.className = "ctx-item" + (item.enabled ? "" : " disabled");
-    const label = document.createElement("span");
-    label.textContent = item.label;
-    d.appendChild(label);
-    if (hasSub) {
-      const arrow = document.createElement("span");
-      arrow.className = "ctx-arrow";
-      arrow.textContent = "▸";
-      d.appendChild(arrow);
-      d.onmouseenter = () => openSubmenu(d, item.submenu!);
-    } else if (item.enabled) {
-      if (isRoot) d.onmouseenter = () => document.getElementById("ctxsubmenu")?.remove();
-      d.onclick = () => {
-        closeContextMenu();
-        item.onClick?.();
-      };
-    }
-    menu.appendChild(d);
+  menu.replaceChildren(...items.map((item) => menuItemEl(item, isRoot)));
+}
+
+function menuItemEl(item: MenuItem, isRoot: boolean): HTMLElement {
+  const hasSub = !!item.submenu?.length;
+  const d = document.createElement("div");
+  d.className = "ctx-item" + (item.enabled ? "" : " disabled");
+  const label = document.createElement("span");
+  label.textContent = item.label;
+  d.appendChild(label);
+  if (hasSub) {
+    const arrow = document.createElement("span");
+    arrow.className = "ctx-arrow";
+    arrow.textContent = "▸";
+    d.appendChild(arrow);
+    d.onmouseenter = () => openSubmenu(d, item.submenu!);
+  } else if (item.enabled) {
+    if (isRoot) d.onmouseenter = () => document.getElementById("ctxsubmenu")?.remove();
+    d.onclick = () => {
+      closeContextMenu();
+      item.onClick?.();
+    };
   }
+  return d;
 }
 
 // Position a menu panel at (x, y), clamped into the viewport.
@@ -5031,6 +5089,8 @@ async function initDetached(pane: DetachablePane) {
     } else if (scope) navToScope(scope);
     return;
   }
+  // This pane keeps its design, but a lane's menu shows places in main's (#321).
+  await designLoaded.subscribe(closeContextMenu);
   setupWaveInteraction();
   setupResizeRedraw();
   activateTab("wave-pane");
