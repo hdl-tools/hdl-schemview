@@ -51,7 +51,8 @@ nix build .#hdl-schemview-app     # -> ./result/bin/hdl-schemview
 ```
 
 The harness is baked into the wrapper via `SVXPROBE_ELABORATE`, so designlist (`.f`) loading
-works with nothing else installed. The trade is closure size and build time: `nix/pyslang.nix`
+works with nothing else installed; set the variable yourself to use a different harness. The
+trade is closure size and build time: `nix/pyslang.nix`
 builds slang from the PyPI sdist with no binary cache — **~21 min on 8 cores**, once.
 
 This output is **best-effort, not a release artifact** ([ADR 0012](decisions/0012-nix-outputs-are-a-build-channel.md)).
