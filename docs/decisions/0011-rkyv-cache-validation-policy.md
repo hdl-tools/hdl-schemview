@@ -1,10 +1,36 @@
 # ADR 0011 — Validation policy for the rkyv load cache
 
-- **Status:** Proposed — the recommendation is option 3; not yet decided
+- **Status:** Rejected (2026-12-22) — option 1 stands: keep bytecheck. The checksum was
+  measured and is not meaningfully cheaper; see [Outcome](#outcome--2026-12-22-rejected)
 - **Date:** 2026-08-16
 - **Deciders:** project maintainers
-- **Relates to:** issue #237 (blocked on this), issue #155, issue #304;
+- **Relates to:** issue #237 (was blocked on this), issue #155, issue #304;
   amends [ADR 0003](0003-storage-backend-for-parse-scalability.md)'s Phase A as-built
+
+## Outcome — 2026-12-22: rejected
+
+The proposal below was conditional on a checksum costing far less than bytecheck. Measured
+over the same mapped archives (median of 5, 4-core Linux cloud VM, file already in the page
+cache):
+
+| basis | archive | bytecheck | xxh3 | crc32 |
+| --- | --: | --: | --: | --: |
+| 100K | 30.8 MB | 3.2 ms | 1.4 ms | 1.1 ms |
+| 1M | 304 MB | **38.3 ms** | **38.8 ms** | **24.0 ms** |
+
+At 1M, xxh3 matches bytecheck and crc32 saves 14 ms of a load measured in hundreds. That is
+the "small factor" this ADR said should reject it, so validation stays as it is: no
+unchecked load path, no header change, no `RKYV_FORMAT_VERSION` bump.
+
+Two consequences:
+
+- **#237 is unblocked, with the smaller budget:** a zero-copy read would save deserialize
+  only, never validation. Its stronger argument is resident memory, not load time.
+- **The 294 ms below is machine-dependent.** It came from a different machine and is ~8x
+  this one. It was not re-measured there, so if bytecheck ever dominates a real load,
+  measure both on that machine before reopening this.
+
+The rest of this record is the proposal as written.
 
 ## Context
 
