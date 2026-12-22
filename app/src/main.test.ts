@@ -343,6 +343,349 @@ describe("loading a design over another (#325)", () => {
   });
 });
 
+/** A box with the signals it reads and the one it drives. Pin ids are new on every call. */
+let pinId = 0;
+const logicBox = (id: number, reads: string[], drives?: string) => ({
+  id,
+  kind: "Comb",
+  label: `b${id}`,
+  path: `top.b${id}`,
+  expandable: false,
+  ports: [...reads.map((p) => [p, "west"]), ...(drives ? [[drives, "east"]] : [])].map(
+    ([path, side]) => ({ id: ++pinId, name: path.split(".").pop(), side, path }),
+  ),
+});
+/** The boxes with every signal wired from the box that drives it to those that read it. */
+const wired = (boxes: ReturnType<typeof logicBox>[], more = {}) => {
+  const pins = boxes.flatMap((b) => b.ports);
+  const edges = pins
+    .filter((p) => p.side === "east")
+    .flatMap((from) =>
+      pins
+        .filter((p) => p.side === "west" && p.path === from.path)
+        .map((to) => ({ source: from.id, target: to.id, net: from.name, net_path: from.path })),
+    )
+    .map((e, id) => ({ id, ...e }));
+  return { root: "top", nodes: boxes, edges, ...more };
+};
+const drawn = () => vi.waitFor(() => expect($("schematic").querySelector("svg")).not.toBeNull());
+const labels = () => [...$("schematic").querySelectorAll<SVGElement>(".wire-label")];
+
+describe("wire labels (#355)", () => {
+  async function draw(graph: object) {
+    api.scopeGraph.mockResolvedValue(graph);
+    await load();
+    await drawn();
+  }
+
+  it("gives two nets of one name a label each, which selects its own", async () => {
+    await draw(
+      wired([
+        logicBox(1, [], "top.g[0].trap"),
+        logicBox(2, ["top.g[0].trap"]),
+        logicBox(3, [], "top.g[1].trap"),
+        logicBox(4, ["top.g[1].trap"]),
+      ]),
+    );
+    expect(labels().map((l) => l.textContent)).toEqual(["trap", "trap"]);
+    for (const l of labels()) {
+      l.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      const lit = [...$("schematic").querySelectorAll<SVGElement>(".wire.sel")];
+      expect(lit.map((w) => w.dataset.netPath)).toEqual([l.dataset.netPath]);
+    }
+    expect(new Set(labels().map((l) => l.dataset.netPath)).size).toBe(2);
+  });
+
+  it("labels the wires of one net once, but its bits apart", async () => {
+    const graph = wired([logicBox(1, [], "top.t"), logicBox(2, ["top.t"]), logicBox(3, ["top.t"])]);
+    await draw(graph);
+    expect(labels().map((l) => l.textContent)).toEqual(["t"]);
+
+    graph.edges.forEach((e, i) => (e.net = `t[${i}]`));
+    await draw(graph);
+    expect(labels().map((l) => l.textContent)).toEqual(["t[0]", "t[1]"]);
+  });
+});
+
+describe("expanding a trace (#347)", () => {
+  // The seed's box, and what its fan-in and fan-out add before and after it.
+  const seed = () => logicBox(1, ["top.a"], "top.b");
+  const driver = () => logicBox(2, ["top.c"], "top.a");
+  const reader = () => logicBox(3, ["top.b"], "top.d");
+  // A chain of three, and the same with a box between the first two: the first stays, and
+  // the others, which are in the middle of the pane, move away from it.
+  const chain = () => wired([seed(), reader(), logicBox(4, ["top.d"])]);
+  const longer = () =>
+    wired([
+      seed(),
+      logicBox(5, ["top.b"], "top.e"),
+      logicBox(3, ["top.b", "top.e"], "top.d"),
+      logicBox(4, ["top.d"]),
+    ]);
+  const pane = { w: 300, h: 100 };
+
+  // happy-dom has no layout: give the canvas a size, and a bar that pushes it down.
+  beforeEach(() => {
+    const host = $("schematic");
+    for (const [name, get] of [
+      ["clientWidth", () => pane.w],
+      ["offsetWidth", () => pane.w],
+      ["clientHeight", () => pane.h],
+      ["offsetHeight", () => pane.h],
+    ] as const) {
+      Object.defineProperty(host, name, { get });
+    }
+    host.getBoundingClientRect = () => new DOMRect(0, $("trace-banner").hidden ? 0 : 24);
+  });
+
+  const transform = (el: Element, fn: string) =>
+    (new RegExp(`${fn}\\(([^)]*)\\)`).exec(el.getAttribute("transform")!)?.[1] ?? "0,0")
+      .split(",")
+      .map(Number);
+  /** Where a point of the drawing is on the screen. */
+  function onScreen(x: number, y: number) {
+    const host = $("schematic");
+    const root = host.querySelector("svg > g")!;
+    const [[k], [left, top]] = [transform(root, "scale"), transform(root, "translate")];
+    return {
+      x: x * k + left - host.scrollLeft,
+      y: y * k + top - host.scrollTop + host.getBoundingClientRect().top,
+    };
+  }
+  /** Where box `id` is on the screen. */
+  function at(id: number) {
+    const box = $("schematic").querySelector(`.box[data-node-id="${id}"]`)!.parentElement!;
+    const [x, y] = transform(box, "translate");
+    return onScreen(x, y);
+  }
+  const zoomed = () => $("zoom-reset").textContent;
+  const expand = (what: string) =>
+    [...$("schematic").querySelectorAll(".afford")]
+      .find((a) => a.querySelector("title")!.textContent === `Expand ${what}`)!
+      .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  const banner = () => ($("trace-banner").hidden ? null : $("trace-banner").textContent);
+  /** Answer the next trace request, and wait until the answer is drawn. */
+  async function answer(graph: object, ask: () => void) {
+    api.traceGraph.mockResolvedValueOnce(graph);
+    const old = $("schematic").querySelector("svg");
+    ask();
+    await vi.waitFor(() => {
+      const svg = $("schematic").querySelector("svg");
+      expect(svg).not.toBeNull();
+      expect(svg).not.toBe(old);
+    });
+    await flush();
+  }
+  async function start(graph: object) {
+    $("mode-trace").click();
+    await flush();
+    await answer(graph, () => void showInSchematic(probe(0, "top.b")));
+  }
+  const near = (p: { x: number; y: number }) => ({
+    x: expect.closeTo(p.x, 5),
+    y: expect.closeTo(p.y, 5),
+  });
+
+  it.each([
+    ["fan-in of top.a", driver],
+    ["fan-out of top.b", reader],
+  ])("keeps the clicked box in place on %s", async (what, added) => {
+    await start(wired([seed()]));
+    $("zoom-in").click();
+    $("schematic").scrollLeft = 20;
+    $("schematic").scrollTop = 10;
+    const before = at(1);
+    const zoom = zoomed();
+    await answer(wired([added(), seed()]), () => expand(what));
+    expect(at(1)).toEqual(near(before));
+    expect(zoomed()).toBe(zoom);
+  });
+
+  it("zooms, labels and fits the drawing without the room around it", async () => {
+    // A drawing that shrinks from the left leaves room there.
+    await start(wired([driver(), seed(), reader()]));
+    const before = at(1);
+    await answer(wired([seed(), reader()]), () => expand("fan-out of top.b"));
+    expect(before.x).toBeGreaterThan(50);
+    expect(at(1)).toEqual(near(before));
+
+    $("zoom-in").click(); // about the centre of the pane
+    const mid = { x: pane.w / 2, y: pane.h / 2 };
+    expect(at(1)).toEqual(
+      near({ x: mid.x + (before.x - mid.x) * 1.25, y: mid.y + (before.y - mid.y) * 1.25 }),
+    );
+
+    // Pan until only the last pixels of the wire show: the label rides those.
+    const host = $("schematic");
+    host.scrollLeft += at(3).x - 20;
+    host.dispatchEvent(new Event("scroll"));
+    await frame();
+    const [label] = labels();
+    const { x } = onScreen(Number(label.getAttribute("x")), Number(label.getAttribute("y")));
+    expect(x).toEqual(expect.closeTo(10, 5));
+
+    $("zoom-reset").click();
+    expect(at(1).x).toBeLessThan(before.x);
+    expect(Number(host.querySelector("svg")!.getAttribute("width"))).toBeLessThanOrEqual(pane.w);
+  });
+
+  it("drops the room when a zoom button is pressed", async () => {
+    // A drawing that shrinks from the left leaves room there.
+    await start(wired([driver(), seed(), reader()]));
+    await answer(wired([seed(), reader()]), () => expand("fan-out of top.b"));
+    const spare = () => {
+      const svg = $("schematic").querySelector("svg")!;
+      return Number(svg.getAttribute("width")) - Number(svg.dataset.baseW) * (parseInt(zoomed()!) / 100);
+    };
+    expect(spare()).toBeGreaterThan(20);
+    $("zoom-in").click();
+    expect(Math.abs(spare())).toBeLessThan(5);
+  });
+
+  it("does not move the canvas for an expansion that adds nothing", async () => {
+    await start(wired([seed()]));
+    $("schematic").scrollLeft = 20;
+    const before = at(1);
+    await answer(wired([seed()]), () => expand("fan-in of top.a"));
+    // The note takes room above the canvas.
+    expect(banner()).toMatch(/already on the canvas/);
+    expect(at(1)).toEqual(near(before));
+  });
+
+  it("holds the pin of the last of two quick clicks", async () => {
+    await start(chain());
+    const before = at(1);
+    const slow = deferred<unknown>();
+    api.traceGraph.mockReturnValueOnce(slow.promise);
+    expand("fan-out of top.d");
+    await answer(longer(), () => expand("fan-in of top.a"));
+    slow.resolve(chain());
+    await flush();
+    expect(at(1)).toEqual(near(before));
+  });
+
+  it("goes on from the last view when the next answer comes during a layout", async () => {
+    await start(wired([seed()]));
+    $("schematic").scrollLeft = 20;
+    const before = at(1);
+    api.traceGraph.mockResolvedValueOnce(wired([seed(), reader()]));
+    expand("fan-out of top.b");
+    await vi.waitFor(() => expect($("schematic").childElementCount).toBe(0), { interval: 0 });
+    $("schematic").scrollLeft = 0; // an empty canvas can't be scrolled
+    await answer(wired([driver(), seed()]), () => void showInSchematic(probe(0, "top.a")));
+    expect(at(1)).toEqual(near(before));
+  });
+
+  it("holds the pin of a right-click, also on the far end of its label", async () => {
+    await start(chain());
+    const before = at(1);
+    api.probeNode.mockResolvedValue(null);
+    $("schematic")
+      .querySelector('[data-probe-path="top.a"]')!
+      .dispatchEvent(
+        new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: pane.w - 10 }),
+      );
+    await flush();
+    document.querySelector("#ctxmenu .ctx-item")!.dispatchEvent(new MouseEvent("mouseenter"));
+    await answer(longer(), () =>
+      document.querySelector<HTMLElement>("#ctxsubmenu .ctx-item")!.click(),
+    );
+    expect(at(1)).toEqual(near(before));
+  });
+
+  it("holds the pin whose dropped connections are asked for", async () => {
+    const capped = chain();
+    Object.assign(capped.nodes[0].ports[0], { more: 3 });
+    await start(capped);
+    const before = at(1);
+    await answer(longer(), () =>
+      $("schematic")
+        .querySelector(".more-badge")!
+        .parentElement!.dispatchEvent(new MouseEvent("click", { bubbles: true })),
+    );
+    expect(at(1)).toEqual(near(before));
+    const [steps] = api.traceGraph.mock.lastCall!;
+    expect(steps.at(-1)).toEqual({ path: "top.a", dir: "in", fanout: 35 });
+  });
+
+  it("does not keep the trace's view as that of the scope below it", async () => {
+    api.scopeGraph.mockResolvedValue(wired([seed()]));
+    await load();
+    await drawn();
+    const fitted = zoomed();
+    await start(wired([seed()]));
+    for (let i = 0; i < 3; i++) $("zoom-in").click();
+    expect(zoomed()).not.toBe(fitted);
+    $("set-gate-level").click();
+    await vi.waitFor(() => expect($("mode-hier").classList.contains("active")).toBe(true));
+    await vi.waitFor(() => expect(zoomed()).toBe(fitted));
+  });
+
+  it("expands a signal that is not in the waveform from the keyboard", async () => {
+    api.scopeSignals.mockResolvedValue([
+      { path: "top.b", name: "b", kind: "Net", in_trace: false },
+    ]);
+    await start(wired([seed()]));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    await vi.waitFor(() => expect($("schem-palette-list").querySelector(".snode")).not.toBeNull());
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true });
+    await answer(wired([seed(), reader()]), () => $("schem-palette-input").dispatchEvent(enter));
+    expect(api.traceGraph.mock.lastCall![0].at(-1)).toMatchObject({ path: "top.b" });
+  });
+
+  it("holds what is left when a step is taken back", async () => {
+    await start(wired([seed()]));
+    await answer(wired([driver(), seed()]), () => expand("fan-in of top.a"));
+    const before = at(1);
+    await answer(wired([seed()]), () => $("breadcrumb").querySelectorAll("span")[1].click());
+    expect(at(1)).toEqual(near(before));
+  });
+
+  it("fits the first trace of a signal, whatever the zoom was", async () => {
+    api.scopeGraph.mockResolvedValue(wired([seed()]));
+    await load();
+    await drawn();
+    for (let i = 0; i < 5; i++) $("zoom-in").click();
+    await start(wired([driver(), seed(), reader()]));
+    const svg = $("schematic").querySelector("svg")!;
+    expect(Number(svg.getAttribute("width"))).toBeLessThanOrEqual(pane.w);
+    expect(Number(svg.getAttribute("height"))).toBeLessThanOrEqual(pane.h);
+    expect($("schematic").scrollLeft).toBe(0);
+
+    // The room a trace needed is not the scope's.
+    await answer(wired([seed()]), () => expand("fan-in of top.a"));
+    expect(onScreen(0, 0).x).toBeGreaterThan(0);
+
+    // Back from the hierarchy view there is no trace on the canvas to go on from.
+    $("mode-hier").click();
+    await vi.waitFor(() => expect(labels()).toEqual([]));
+    await drawn();
+    expect(onScreen(0, 0)).toEqual({ x: 0, y: 0 });
+    $("zoom-in").click();
+    await answer(wired([driver(), seed(), reader()]), () => $("mode-trace").click());
+    expect(Number($("schematic").querySelector("svg")!.getAttribute("width"))).toBeLessThanOrEqual(
+      pane.w,
+    );
+  });
+
+  it.each([true, false])("follows the note with what the graph says (capped: %s)", async (cap) => {
+    await start(wired([seed()], { truncated: cap }));
+    const before = at(1);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      api.traceGraph.mockResolvedValueOnce(wired([seed()], { truncated: cap }));
+      expand("fan-in of top.a");
+      await vi.waitFor(() => expect(banner()).toMatch(/already on the canvas/));
+      vi.advanceTimersByTime(4000);
+    } finally {
+      vi.useRealTimers();
+    }
+    if (cap) expect(banner()).toMatch(/^Trace capped/);
+    else expect(banner()).toBeNull();
+    expect(at(1)).toEqual(near(before));
+  });
+});
+
 // A design of a few signals for the waveform tests, by model path. The trace of a session
 // is what `signalValues` answers from; `refs` maps each path to its entry there.
 const changes = (...values: string[]) => values.map((value, i) => ({ time: i * 10, value }));
