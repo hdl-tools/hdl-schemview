@@ -102,6 +102,13 @@ reached (#269). So a group must not assume its members are unconnected.
 `Design { doc, path_index, src_index, conn_index, wave_index, gen_map_index,
 src_map_index, name_ref_index }`.
 
+- **`path_index: PathIndex`** — canonical path → node ids, as an open-addressing hash
+  table that stores no paths of its own: a slot holds a hash tag and its group's range in
+  a flat `values`, and the path is checked through the group's first node. That relies on
+  a node's id being its position in `Document.nodes`, which ingest enforces. Replaced a
+  `HashMap<String, Vec<NodeId>>` in #304. Read through `nodes_at_path`, whose groups are
+  ascending by id.
+
 - **`conn_index: ConnIndex`** — node id → incident `doc.edges` positions, in CSR form:
   `starts[n]..starts[n + 1]` bounds node `n`'s slice of a flat `values`. Direct indexing
   is sound because ingest's referential-integrity pass enforces

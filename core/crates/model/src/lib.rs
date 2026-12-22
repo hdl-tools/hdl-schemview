@@ -16,6 +16,9 @@ use std::collections::HashMap;
 use rust_lapper::{Interval, Lapper};
 use serde::{Deserialize, Serialize};
 
+mod path_index;
+use path_index::PathIndex;
+
 /// Index of a node within [`Document::nodes`].
 pub type NodeId = u32;
 
@@ -692,7 +695,7 @@ pub struct Design {
     pub doc: Document,
     /// Canonical path → node ids. One-to-many: a port and its backing variable
     /// can share a path (the reverse maps are explicitly many per the roadmap).
-    path_index: HashMap<String, Vec<NodeId>>,
+    path_index: PathIndex,
     /// Per-file interval tree over source offsets → node ids.
     src_index: HashMap<u32, Lapper<usize, NodeId>>,
     /// Node id → indices into `doc.edges` incident on that node (port or endpoint).
@@ -715,14 +718,10 @@ impl Design {
     /// Build a `Design` (and its indices) from a deserialized document.
     pub fn from_document(doc: Document) -> Self {
         let conn_index = ConnIndex::build(doc.nodes.len(), &doc.edges);
-        let mut path_index: HashMap<String, Vec<NodeId>> = HashMap::new();
+        let path_index = PathIndex::build(&doc.nodes);
         let mut per_file: HashMap<u32, Vec<Interval<usize, NodeId>>> = HashMap::new();
 
         for node in &doc.nodes {
-            path_index
-                .entry(node.path.clone())
-                .or_default()
-                .push(node.id);
             for r in [node.def_range, node.inst_range].into_iter().flatten() {
                 let (lo, hi) = (r.start.offset as usize, r.end.offset as usize);
                 // Lapper needs stop > start; widen zero-length points by 1.
@@ -808,7 +807,7 @@ impl Design {
 
     /// Nodes at an exact canonical path.
     pub fn nodes_at_path(&self, path: &str) -> &[NodeId] {
-        self.path_index.get(path).map(Vec::as_slice).unwrap_or(&[])
+        self.path_index.get(&self.doc.nodes, path)
     }
 
     /// Resolve a modport member (by name) to the underlying signal node(s).
@@ -1006,6 +1005,58 @@ mod tests {
         assert_eq!(hit, vec![0, 1]);
         // offset 9 is only inside t
         assert_eq!(d.nodes_at_source(0, 9), vec![0]);
+    }
+
+    /// Paths shared by several nodes, with the group members interleaved with other
+    /// paths and a run of unrelated ones, so grouping cannot succeed by adjacency.
+    fn shared_path_nodes() -> Vec<Node> {
+        let mut specs = vec![
+            ("t", NodeKind::Instance),
+            ("t.a", NodeKind::Port),
+            ("t.b", NodeKind::Net),
+            ("t.a", NodeKind::Var),
+            ("t.ab", NodeKind::Net),
+            ("t.a", NodeKind::Net),
+        ]
+        .into_iter()
+        .map(|(p, k)| (p.to_string(), k))
+        .collect::<Vec<_>>();
+        specs.extend((0..500).map(|i| (format!("t.n{i}"), NodeKind::Net)));
+        specs.push(("t.b".to_string(), NodeKind::Port));
+        specs
+            .iter()
+            .enumerate()
+            .map(|(i, (p, k))| node(i as NodeId, p, *k, None))
+            .collect()
+    }
+
+    /// The equivalence set cross-probe depends on (#285, #304): every node at a path,
+    /// in ascending id order, and nothing for a path that merely shares a prefix.
+    #[test]
+    fn nodes_at_path_returns_the_whole_group_in_id_order() {
+        let mut doc = conn_doc();
+        doc.edges.clear();
+        doc.nodes = shared_path_nodes();
+        let last = doc.nodes.len() as NodeId - 1;
+        let d = Design::from_document(doc);
+        assert_eq!(d.nodes_at_path("t.a"), &[1, 3, 5]);
+        assert_eq!(d.nodes_at_path("t.b"), &[2, last]);
+        assert_eq!(d.nodes_at_path("t.ab"), &[4]);
+        assert_eq!(d.nodes_at_path("t.n499"), &[last - 1]);
+        for absent in ["", "t.", "t.abc", "t.n500", "T.a"] {
+            assert!(d.nodes_at_path(absent).is_empty(), "{absent:?}");
+        }
+        assert_eq!(d.path_count(), 504, "groups, not nodes");
+    }
+
+    #[test]
+    fn nodes_at_path_answers_for_an_empty_design() {
+        let mut doc = conn_doc();
+        doc.nodes.clear();
+        doc.edges.clear();
+        let d = Design::from_document(doc);
+        assert!(d.nodes_at_path("t").is_empty());
+        assert_eq!(d.path_count(), 0);
     }
 
     #[test]

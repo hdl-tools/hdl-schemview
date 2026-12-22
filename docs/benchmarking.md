@@ -473,9 +473,30 @@ guard. So the CSR shipped and the archiving did not.
 The same logic is what makes `path_index` hard: at 59.5% it is the biggest term, but it is
 `HashMap<String, …>`, and deserializing an archived one still allocates every key and
 rehashes it. Its share also *grows* with scale (44% at 100K → 60% at 1M) as paths lengthen
-with depth. Recovering it is a data-structure question (sorted key array + binary search
-over one string blob), not a serialization one — and its payoff is coupled to whether #237
-lands a zero-copy read model. `src_index` is not worth pursuing at 4.8%.
+with depth. Recovering it is a data-structure question, not a serialization one — answered
+by #304, below. `src_index` is not worth pursuing at 4.8%.
+
+### `path_index` without strings (2026-12-22, #304)
+
+`path_index` is now a flat hash table over node ids that resolves paths through
+`Document.nodes`, so it clones no path and allocates no per-path `Vec`. Before/after on one
+4-core Linux cloud VM (compare rows only with each other; two runs each, so ranges):
+
+| at 1M | before | after |
+| --- | --: | --: |
+| `path_index` term, by ablation | ~476 ms | ~78 ms |
+| `Design::from_document` | 533–667 ms | 280–332 ms |
+| warm `cache_hit` | 960–967 ms | 663–688 ms |
+| `nodes_at_path`, one random lookup | 192–445 ns | 734–854 ns |
+| matcher, 100K signals (first launch only, #153) | 101–111 ms | 132–192 ms |
+
+**The trade is deliberate:** a lookup now touches a node and its string instead of a key
+owned by the map, so it is 2–4x slower. Load saves ~300 ms at 1M; the only bulk caller, the
+matcher, gives back 30–80 ms of that, once, because its result is cached.
+
+The options #304 listed were prototyped on the same data. Build at 1M: `HashMap<String>`
+567 ms, `HashMap<&str>` 438 ms, sorted ids 299 ms, flat table 128 ms. Sorted ids also made
+lookups an order of magnitude slower in that prototype.
 
 ## Handing the results over
 
