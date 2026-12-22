@@ -20,7 +20,10 @@ See [architecture.md](architecture.md) for how these flow through the crates.
 > needs the third edit too.
 
 Model additions have so far been **additive**: `schema_version` is still `1`, and every
-opt-in harness flag leaves the default output byte-identical.
+opt-in harness flag leaves the default output byte-identical. A field that every model
+needs is written without a flag instead, as an optional one that older models lack
+(`def_name` and `bit_width`, #346); the goldens are then regenerated, see
+[fixtures.md](fixtures.md).
 
 ## Model (`core/crates/model/src/lib.rs`)
 
@@ -84,13 +87,15 @@ And, Or, Xor, Xnor, Nand, Nor, Not, Buf, Add, Sub, Mul, Cmp, Shift, Mux, Const, 
 ```rust
 Node {
     id, name, path, parent, children, kind, symbol_key,
-    def_range, inst_range, type_, dir, const_value, modport,
+    def_name, def_range, inst_range, type_, bit_width, dir, const_value, modport,
     drivers, loads, mem_depth, init_source, op, reset, enable, members,
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
+| `def_name` | The name of the module or interface an `Instance` or `Interface` node is made from (`dma`), as declared in the source, without parameters (#346). The module sublabel in the schematic and the tree. Absent on a generic `interface` port. For a model without it, `module_of` shows the name of the defining file |
+| `bit_width` | The elaborated number of bits of a `Net`/`Port`/`Var`/`Memory`; for an unpacked array those of one element (#346). A `Memory` has it whatever its type says. Any other signal has it only where `type_` does not state it: multi-dimensional, struct, union, enum, `int`-like and typedef types, but not for one bit, nor for a typedef with a range other than `[N-1:0]` (a count would hide its indexes). A type without a fixed number of bits, such as `string` or `real`, never has it |
 | `op` | A datapath primitive's exact operator (`Cmp` → `"LessThan"`; `Divide`/`Mod`/`Power` on a `Mul`-kind node) — the label is a model fact, not a re-derivation |
 | `mem_depth` / `init_source` | A `Memory`'s word count and its `$readmemh`/`$readmemb` INIT text |
 | `modport` | The view name on a modport-specialized interface port (e.g. `mem`). Such a port carries directional `Port` children, one per modport member; each pin's `path` is the *underlying member's* canonical path |
@@ -157,7 +162,7 @@ src_map_index, name_ref_index }`.
   trace holds: `-1` in a 32-bit enum is `4294967295`. A member with x/z bits is left out.
   The whole enum is omitted when a value is above 2^53 - 1, because the frontend could not
   hold it exactly, or when the instances of a parameterized module give one type string
-  different values or types. Its signals then show plain values and no width label.
+  different values or types. Its signals then show plain values.
 - **`Document.source_map: Vec<SourceMapEntry { generated, source }>`** — the bidirectional
   line-region provenance map for HLS designs, with `FileEntry.language` tagging each source
   file (`"systemverilog"` / `"c"` / `"cpp"`; `None` ⇒ SV). Emitted only by `--hls-map`.
@@ -200,8 +205,12 @@ Side { West, East }                                                 // drives EL
 
 ```rust
 SchNode { id, kind, label, path, expandable, ports: Vec<SchPort>,
-          module, constant, modport, mem_depth, init_source, parent }
+          module, constant, modport, mem_depth, mem_width, init_source, parent }
 ```
+
+A memory box shows `mem_depth`×`mem_width`, such as `32×32`; `mem_width` is the `bit_width`
+of its node. For a model without that field it comes from the type string of a plain vector
+(`logic[7:0]$[0:15]`). For any other type it is `None` and the box shows `[0:31]`.
 
 `parent` is the instance that **contains** this box, present only when the graph spans more
 than one scope — i.e. trace mode (#293). Every other view *is* a single scope, so the frame
@@ -235,7 +244,7 @@ SchPort { id, name, side: Side, path, width, role, bundle, dangling, constant, m
 | Field | Meaning |
 | --- | --- |
 | `path` | The pin's canonical model path, so a right-click cross-probes it. Empty for synthetic const pins |
-| `width` | Like `[31:0]`, else `None` — with an enum-table fallback (`lane_state_e` → `[1:0]`) |
+| `width` | Like `[31:0]`, or `None` for one bit and for a typedef with a range other than `[N-1:0]` (a memory of such a typedef shows its count). The declared range where it covers all bits (`[31:2]`, `[0:7]`), else the node's `bit_width` as `[N-1:0]` (a `[1:0][7:0]` signal and a 16-bit struct both show `[15:0]`). For a model without `bit_width`, the first declared range, or the enum table (`lane_state_e` → `[1:0]`) |
 | `role` | `PinRole { Clk, Reset, Enable, Addr, Din, Dout, Write, Read, Sel, Inv }`. Tags a synthesized FF/latch pin from model facts (`Node.type_` clock name, `Node.reset`, `Node.enable`) or a MEMORY glyph pin from `Edge.mem_port`. `Sel` is a mux's select input (south wall); `Inv` marks a folded inverter drawn as a bubble, whose `path` stays the *un-inverted* operand so cross-probe still lands on it |
 | `bundle` | A whole-interface pin, drawn square instead of the directional triangle |
 | `dangling` | Nothing connects to this pin — shown **dimmed rather than pruned**. A dangling FF Q or gate output gets a name label, since no wire labels it. Always `false` from `cone_with`: in a cone an unwired pin means "beyond the frontier", not "floating in the design" |

@@ -169,7 +169,9 @@
         "symbol_key": { "type": "string", "description": "Stable per-symbol key; absorbs generate/param expansion." },
         "def_range": { "anyOf": [ { "$ref": "#/$defs/range" }, { "type": "null" } ] },
         "inst_range": { "anyOf": [ { "$ref": "#/$defs/range" }, { "type": "null" } ] },
+        "def_name": { "type": "string", "description": "Instance and Interface only: name of the module or interface definition, as declared in the source (#346). Absent on a generic `interface` port, which names none, and in models made before this field." },
         "type": { "type": ["string", "null"], "description": "Type string for signal nodes." },
+        "bit_width": { "type": "integer", "minimum": 1, "description": "Net, Port, Var and Memory: elaborated number of bits, or bits of one element for an unpacked array (#346). A Memory has it whatever `type` says. Any other signal has it only where `type` does not state it: multi-dimensional, struct, union, enum, `int`-like and typedef types, but not for one bit, nor for a typedef with a range other than [N-1:0]. A type without a fixed number of bits (string, real) never has it." },
         "dir": {
           "type": ["string", "null"],
           "enum": ["in", "out", "inout", null],

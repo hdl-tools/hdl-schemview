@@ -1379,3 +1379,125 @@ def test_port_connection_with_an_error_gets_no_node(tmp_path) -> None:
     )
     assert not [n for n in m["nodes"] if n["path"].startswith("m.$assign")]
     assert len(m["files"]) == 1
+
+
+def test_instances_carry_their_definition_name(tmp_path) -> None:
+    """#346: the name written after `module`, whatever file holds it, and for every way
+    to make an instance."""
+    m = _model_for(
+        "interface bus_if; logic v; modport rx(input v); endinterface\n"
+        "module leaf #(parameter W = 1)(input logic [W-1:0] a, bus_if.rx b); endmodule\n"
+        "module \\odd-name (interface i); endmodule\n"
+        "module m;\n"
+        "  bus_if bi();\n"
+        "  leaf #(8) one(.a('0), .b(bi));\n"
+        "  leaf arr[1:0](.a('0), .b(bi));\n"
+        "  for (genvar g = 0; g < 2; g++) begin : lane leaf #(g + 1) u(.a('0), .b(bi)); end\n"
+        "  \\odd-name odd(.i(bi));\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    names = {n["path"]: n["def_name"] for n in m["nodes"] if "def_name" in n}
+    assert names == {
+        "m": "m",
+        "m.bi": "bus_if",
+        "m.one": "leaf",
+        "m.one.b": "bus_if",
+        "m.arr[0]": "leaf",
+        "m.arr[0].b": "bus_if",
+        "m.arr[1]": "leaf",
+        "m.arr[1].b": "bus_if",
+        "m.lane[0].u": "leaf",
+        "m.lane[0].u.b": "bus_if",
+        "m.lane[1].u": "leaf",
+        "m.lane[1].u.b": "bus_if",
+        "m.odd": "odd-name",
+    }, "a generic interface port names no definition"
+
+
+@pytest.mark.parametrize(
+    ("decl", "width"),
+    [
+        # Stated by the type string, or one bit: nothing to add.
+        ("logic x", None),
+        ("bit_t x", None),
+        ("logic [31:2] x", None),
+        ("logic [0:7] x", None),
+        ("logic signed [7:0] x", None),
+        # More than the first range says.
+        ("logic [1:0][7:0] x", 16),
+        ("pair_t x", 8),
+        ("pair_t [1:0] x", 16),
+        ("struct packed { logic [6:0] a; logic b; } x", 8),
+        ("struct { logic [6:0] a; byte b [2]; } x", 23),
+        ("union packed { logic [7:0] a; pair_t b; } x", 8),
+        # No range written at all.
+        ("byte_t x", 8),
+        ("st_e x", 3),
+        ("enum { A, B } x", 32),
+        ("int x", 32),
+        ("byte x", 8),
+        # `[29:0]` would contradict the indexes the typedef declares.
+        ("addr_t x", None),
+        # A memory states its element, always: the box is labelled with a number.
+        ("logic [31:0] x [0:15]", 32),
+        ("logic x [4]", 1),
+        ("addr_t x [4]", 30),
+        ("pair_t x [4]", 8),
+        ("logic [1:0][7:0] x [4]", 16),
+        ("logic [7:0] x [4][2]", 16),
+        # Other arrays are like a single element.
+        ("logic [7:0] x [$]", None),
+        ("pair_t x [$]", 8),
+        ("byte_t x [$]", 8),
+        # Not a fixed number of bits.
+        ("string x", None),
+        ("string x [4]", None),
+        ("real x", None),
+        ("struct { string s; logic [6:0] a; } x", None),
+        ("event x", None),
+        ("class C; int i; endclass C x", None),
+    ],
+)
+def test_bit_width_where_the_type_string_does_not_state_it(tmp_path, decl: str, width) -> None:
+    m = _model_for(
+        "package p;\n"
+        "  typedef logic bit_t; typedef logic [7:0] byte_t; typedef logic [31:2] addr_t;\n"
+        "  typedef enum logic [2:0] { S0, S1 } st_e;\n"
+        "  typedef struct packed { logic [6:0] a; logic b; } pair_t;\n"
+        "endpackage\n"
+        f"module m; import p::*; {decl}; endmodule\n",
+        tmp_path,
+    )
+    x = next(n for n in m["nodes"] if n["path"] == "m.x")
+    assert x.get("bit_width") == width, x["type"]
+
+
+def test_bit_width_is_per_instance(tmp_path) -> None:
+    """One type string names two sizes here, so the width cannot be keyed by it."""
+    m = _model_for(
+        "interface bif; logic [1:0][3:0] v; modport c(input v); endinterface\n"
+        "module sub #(parameter type T = logic)(input T a, bif.c b); endmodule\n"
+        "module m; bif b();\n"
+        "  sub #(byte) u1(.a('0), .b(b)); sub #(logic [2:0]) u2(.a('0), .b(b)); endmodule\n",
+        tmp_path,
+    )
+    ports = {
+        (byid["path"], n["name"]): (n["type"], n["bit_width"])
+        for n in m["nodes"]
+        if n["kind"] == "Port" and (byid := m["nodes"][n["parent"]])
+    }
+    assert ports[("m.u1", "a")] == ("sub.T", 8)
+    assert ports[("m.u2", "a")] == ("sub.T", 3)
+    assert ports[("m.u1.b", "v")] == ("logic[1:0][3:0]", 8), "a modport pin has it too"
+
+
+def test_unpacked_array_port_has_the_width_of_its_memory(tmp_path) -> None:
+    """The memory behind the port has its width even where the type string states it."""
+    m = _model_for(
+        "module m(input logic [1:0][7:0] a [4], input logic [7:0] b [4]); endmodule\n", tmp_path
+    )
+    widths = {(n["kind"], n["name"]): n.get("bit_width") for n in m["nodes"] if n["type"]}
+    assert widths == {
+        ("Port", "a"): 16, ("Memory", "a"): 16, ("Port", "b"): None, ("Memory", "b"): 8,
+    }

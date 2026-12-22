@@ -420,6 +420,9 @@ class Elaborator:
         self.enums: dict[str, Optional[dict[str, Any]]] = {}
         # Enum types already recorded, since reading a type's members once per signal is slow.
         self._seen_enums: set[tuple[str, Any]] = set()
+        # Many signals share a type, and asking slang about one takes several calls. Not
+        # keyed by the type's string: one string can stand for two sizes.
+        self._bit_widths: dict[tuple[Any, str], Optional[int]] = {}
         self._file_ids: dict[str, int] = {}
         self.files: list[dict[str, Any]] = []
         # (instance node id, InstanceSymbol) collected for edge extraction.
@@ -764,6 +767,7 @@ class Elaborator:
             if defn is None:
                 defn = getattr(sym, "interfaceDef", None)
             if defn is not None:
+                node["def_name"] = defn.name
                 node["def_range"] = self._range_from_syntax(defn) or self._point_range(
                     defn.location
                 )
@@ -775,6 +779,11 @@ class Elaborator:
                 if t is not None:
                     node["type"] = str(t)
                     self._record_enum(str(t), t)
+                    if (t, kind) not in self._bit_widths:
+                        self._bit_widths[t, kind] = self._bit_width(t, kind)
+                    width = self._bit_widths[t, kind]
+                    if width is not None:
+                        node["bit_width"] = width
             if kind == "Port":
                 # Declared direction, so even unconnected pins land on the right
                 # side of the schematic (inputs left, outputs right).
@@ -839,6 +848,32 @@ class Elaborator:
             nid = self._add(mp, "Port", parent, path=mpath)
             self._modport_pin_ids.add(nid)
             self.modport_pins.append((nid, mpath, self.nodes[nid]["dir"] or "inout"))
+
+    @staticmethod
+    def _bit_width(t: Any, kind: str) -> Optional[int]:
+        """Bits of a signal of type `t`, or of one element when it is an unpacked array.
+        None where the type string says it (`logic[31:2]`), for a single bit, and for a
+        type without a fixed number of bits. A memory has it even where the type string
+        says it, because the box is labelled with the number (#346)."""
+        value = t.canonicalType.arrayElementType if t.isUnpackedArray else t
+        ct = value.canonicalType
+        # `True` asks for a type that bits can be assigned to, which rules out classes.
+        if not (ct.isBitstreamType(True) and ct.isFixedSize):
+            return None
+        width = int(ct.bitstreamWidth)
+        if kind == "Memory":
+            return width
+        if width == 1:
+            return None
+        if ct.isSimpleBitVector and not ct.isPredefinedInteger:
+            if not (t.isAlias or value.isAlias):
+                return None
+            # The name of a typedef hides its range. A width stands for `[width-1:0]`, so
+            # it must not be given for a typedef with other indexes.
+            rng = ct.fixedRange
+            if (rng.left, rng.right) != (width - 1, 0):
+                return None
+        return width
 
     def _record_enum(self, type_str: str, t: Any) -> None:
         """If `t` is (an alias of) an enum, record its value->name members once under

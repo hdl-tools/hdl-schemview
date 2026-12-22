@@ -103,6 +103,19 @@ structural equivalence.
 > manual `tr -d '\r'` step. If you have a pre-`.gitattributes` CRLF checkout, run
 > `git add --renormalize .` once.
 
+### When a golden may change
+
+The goldens record what the harness writes, so a change that is not meant to alter the model
+must leave all of them byte-identical, and a new pass that only some views need goes behind a
+flag. A fact that every model needs is written without a flag, as an optional field, and then
+the same change regenerates every golden: `picorv32_soc`, `hls_min`, `gen_loops` and
+`macro_calls`. The diff must show that field and nothing else, `schema_version` stays `1`, and
+a model without the field must still load. `def_name` and `bit_width` came in this way (#346).
+
+A new field also changes the layout of the load cache, so `ingest`'s `RKYV_FORMAT_VERSION`
+goes up. The wave-index cache holds only links between nodes and trace signals, and stays as
+it is unless node ids or the matcher change.
+
 ## `hls_min` — HLS C↔RTL provenance (#159, #222)
 
 A synthetic two-file stand-in for HLS output, exercising [ADR 0006](decisions/0006-hls-cpp-rtl-source-tracing.md):
@@ -152,8 +165,9 @@ uv run --project elaborate svxprobe-elaborate --top gen_loops \
 
 One small SystemVerilog file whose registers, next-state logic and a whole module come from
 macros. The cross-probe tests (`core/crates/xprobe/tests/crossprobe.rs`) click on its calls
-and their arguments. It has no traces. `elaborate/tests/test_macro_positions.py` checks that
-the harness still writes the committed golden, which is made from the repo root:
+and their arguments, and a schematic test reads the name of the module a macro makes (#346).
+It has no traces. `elaborate/tests/test_macro_positions.py` checks that the harness still
+writes the committed golden, which is made from the repo root:
 
 ```bash
 uv run --project elaborate svxprobe-elaborate --top macro_calls \

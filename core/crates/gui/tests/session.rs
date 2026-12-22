@@ -526,8 +526,8 @@ fn scope_signals_in_trace_agrees_with_probe_node() {
 }
 
 // Widths come from the schematic's own `pin_width`, so a picker row and a schematic pin
-// annotate one signal identically — including the enum fallback, where the range comes
-// from the model's normalized enum table rather than the declared type.
+// annotate one signal identically — including one whose type writes no range, such as an
+// enum, where the range comes from the model.
 #[test]
 fn scope_signals_reports_widths_like_schematic_pins() {
     let s = session();
@@ -539,7 +539,7 @@ fn scope_signals_reports_widths_like_schematic_pins() {
     assert_eq!(
         entry(&lane, "lane_state").width.as_deref(),
         Some("[1:0]"),
-        "`lane_state_e` has no packed range; its width is an enum-table fact"
+        "`lane_state_e` has no packed range; its width is an elaborated fact"
     );
 
     // A memory's row reports its *element* width, like the MEMORY glyph's pins (#112).
@@ -547,6 +547,10 @@ fn scope_signals_reports_widths_like_schematic_pins() {
     let ram = entry(&mem, "ram");
     assert_eq!(ram.kind, NodeKind::Memory);
     assert_eq!(ram.width.as_deref(), Some("[31:0]"));
+
+    // `integer i` writes no range; the elaborated design knows its size (#346).
+    let core = s.scope_signals("picorv32_soc.g_lane[0].core").unwrap();
+    assert_eq!(entry(&core, "i").width.as_deref(), Some("[31:0]"));
 }
 
 // A bare interface bundle is a tree scope (#97), so the picker must answer for it: its
