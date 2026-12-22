@@ -1,8 +1,12 @@
 //! The GUI session logic, exercised end-to-end on the fixture (no UI toolkit).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use svxprobe_gui::{ConeLimits, Projection, SchematicGraph, Session, SignalEntry, TraceStepReq};
+use svxprobe_gui::{
+    harness_bin, ConeLimits, Projection, SchematicGraph, Session, SignalEntry, TraceStepReq,
+    HARNESS_ENV,
+};
 use svxprobe_model::{Dir, NodeKind};
 
 fn names(sigs: &[SignalEntry]) -> Vec<&str> {
@@ -670,18 +674,34 @@ fn instance_bearing_generate_blocks_stay_navigable() {
     assert!(s.scope_graph("picorv32_soc.g_lane[0]").is_some());
 }
 
-#[test]
-fn elaborate_and_load_runs_the_harness() {
-    // Requires `svxprobe-elaborate` on PATH — the app's runtime contract for
-    // designlist loading (#93). Skip when absent (e.g. the Rust CI job carries
-    // no Python env); everything past the subprocess boundary is the same
-    // ingest/load path the other tests cover via Session::load.
-    let available = std::process::Command::new("svxprobe-elaborate")
+/// Set in CI, where a missing harness has to fail the tests below, not skip them.
+const REQUIRE_HARNESS_ENV: &str = "SVXPROBE_REQUIRE_HARNESS";
+
+/// Whether the harness the app would spawn runs here. Says so on the real stderr,
+/// because `eprintln!` in a passing test is captured and a skip would go unnoticed.
+fn harness_available(test: &str) -> bool {
+    let bin = harness_bin();
+    let runs = std::process::Command::new(&bin)
         .arg("--help")
         .output()
         .is_ok_and(|o| o.status.success());
-    if !available {
-        eprintln!("skipping: svxprobe-elaborate not on PATH");
+    let required = std::env::var_os(REQUIRE_HARNESS_ENV).is_some_and(|v| !v.is_empty());
+    assert!(
+        runs || !required,
+        "{REQUIRE_HARNESS_ENV} is set, but the harness {bin:?} does not run"
+    );
+    let note = if runs {
+        format!("{test}: running the harness {bin:?}\n")
+    } else {
+        format!("{test}: SKIPPED, no harness {bin:?} (put it on PATH or set {HARNESS_ENV})\n")
+    };
+    std::io::stderr().write_all(note.as_bytes()).unwrap();
+    runs
+}
+
+#[test]
+fn elaborate_and_load_runs_the_harness() {
+    if !harness_available("elaborate_and_load_runs_the_harness") {
         return;
     }
     let s = Session::elaborate_and_load(
@@ -708,4 +728,32 @@ fn elaborate_and_load_runs_the_harness() {
         &[],
     );
     assert!(err.is_err(), "unknown top should fail loudly");
+}
+
+// The two sides once disagreed here: the harness wrote -1 and the loader refused it (#331).
+#[test]
+fn elaborate_and_load_names_a_negative_enum_value() {
+    if !harness_available("elaborate_and_load_names_a_negative_enum_value") {
+        return;
+    }
+    let mut s = Session::elaborate_and_load(
+        &fixture("../neg_enum/neg_enum.f"),
+        "neg_enum",
+        &[],
+        &fixture("../neg_enum/traces/neg_enum.vcd"),
+        vec![],
+        repo_root(),
+        &[],
+    )
+    .unwrap();
+    let wave = s.probe_node("neg_enum.state", None).unwrap().wave;
+    let members = wave.enum_map.expect("the enum has a table");
+    let shown: Vec<&str> = s
+        .signal_values(wave.signal_ref)
+        .iter()
+        .map(|c| u64::from_str_radix(&c.value, 2).unwrap())
+        .map(|bits| members.iter().find(|m| m.value == bits).unwrap())
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(shown, ["IDLE", "BUSY", "ERR"]);
 }

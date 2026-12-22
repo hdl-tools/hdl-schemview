@@ -23,6 +23,7 @@ starting in Phase 1; Phase 0 only establishes the fixtures and the round-trip.
 | 2 | `ibex_soc/` | lowRISC Ibex (fetched, pinned) | No | `nightly.yml` only (`continue-on-error`) |
 | — | `hls_min/` | synthetic HLS provenance micro-fixture | **Yes**, via `cargo test` | `ci.yml` (Rust test job) |
 | — | `gen_loops/` | nested generate-loop micro-fixture | **Yes**, via `cargo test` | `ci.yml` (Rust test job) |
+| — | `neg_enum/` | negative enum value micro-fixture | **Yes**, via `cargo test` | `ci.yml` (Rust test job) |
 
 Tier 1 is small enough that the golden hierarchy is hand-verifiable and CI is
 fast and Verilator-free. Tier 2 stresses the elaboration/match path on a real
@@ -144,6 +145,19 @@ uv run --project elaborate svxprobe-elaborate --top gen_loops \
     fixtures/gen_loops/gen_loops.sv \
     --name-refs \
     -o fixtures/gen_loops/golden/hierarchy.json
+```
+
+## `neg_enum` — a negative enum value from RTL to trace (#331, #334)
+
+A module that drives itself through the states of an `enum int` with a `-1` member, its
+designlist, and the VCD of that run. A test in `core/crates/gui/tests/session.rs`
+elaborates the designlist with the harness, loads the result, and checks that every traced
+value has its state name. There is no golden, because the test reads what the harness
+writes at that moment. The trace comes from the pinned Verilator, run in a scratch directory:
+
+```bash
+verilator --binary --trace --timescale 1ns/1ns <repo>/fixtures/neg_enum/neg_enum.sv
+./obj_dir/Vneg_enum     # writes neg_enum.vcd
 ```
 
 ## Tier-2: `ibex_soc`

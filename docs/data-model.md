@@ -129,6 +129,11 @@ src_map_index, name_ref_index }`.
   canonical type string (matching `Node.type_`), where
   `EnumDef { width, members: Vec<EnumMember { name, value }> }`. Looked up via
   `Design::enum_for_type` and surfaced on `WaveLink.enum_map` for FSM state-name display.
+  `value` is the member's elaborated value as an unsigned bit pattern, which is what a
+  trace holds: `-1` in a 32-bit enum is `4294967295`. A member with x/z bits is left out.
+  The whole enum is omitted when a value is above 2^53 - 1, because the frontend could not
+  hold it exactly, or when the instances of a parameterized module give one type string
+  different values or types. Its signals then show plain values and no width label.
 - **`Document.source_map: Vec<SourceMapEntry { generated, source }>`** — the bidirectional
   line-region provenance map for HLS designs, with `FileEntry.language` tagging each source
   file (`"systemverilog"` / `"c"` / `"cpp"`; `None` ⇒ SV). Emitted only by `--hls-map`.

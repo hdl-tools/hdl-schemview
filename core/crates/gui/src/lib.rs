@@ -62,6 +62,13 @@ pub fn harness_missing_message() -> String {
     )
 }
 
+/// The harness executable to spawn: [`HARNESS_ENV`] when set, else [`HARNESS_BIN`].
+pub fn harness_bin() -> std::ffi::OsString {
+    std::env::var_os(HARNESS_ENV)
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| HARNESS_BIN.into())
+}
+
 /// Build the harness invocation shared by *every* elaboration path (#255).
 ///
 /// The single argv builder is the point: the desktop app's designlist load and
@@ -83,10 +90,7 @@ fn harness_command(
         !top.trim().is_empty(),
         "a top module name is required to elaborate a designlist"
     );
-    let bin = std::env::var_os(HARNESS_ENV)
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| HARNESS_BIN.into());
-    let mut cmd = std::process::Command::new(bin);
+    let mut cmd = std::process::Command::new(harness_bin());
     cmd.arg("--top").arg(top).arg("-f").arg(filelist);
     for dir in incdirs {
         cmd.arg("-I").arg(dir);
@@ -965,9 +969,8 @@ mod tests {
 
     // The one argv builder is what #255 is *for*: the app's designlist load and
     // the benchmark's `real` basis share it, so --gate-level/--name-refs cannot
-    // drift between them. `tests/session.rs` exercises the same flags but
-    // self-skips when the harness is absent — i.e. on CI — so this pure test is
-    // the only coverage that actually runs there. Assert verbatim.
+    // drift between them. `tests/session.rs` exercises the same flags but skips
+    // without a harness, so this pure test pins them everywhere. Assert verbatim.
     #[test]
     fn the_harness_argv_always_carries_gate_level_and_name_refs() {
         let cmd = harness_command("soc.f", "soc_top", &[], &[]).expect("valid");

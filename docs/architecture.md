@@ -233,8 +233,9 @@ only a box that anchors a wire needs the (quadratic) `boundary_of` pass.
   the harness's stderr line by line instead of withholding it until a multi-minute
   elaboration ends). Sharing them is what stops the app's designlist load and the
   benchmark model from drifting on `--gate-level` / `--name-refs`; the argv is pinned by
-  a unit test, because the integration test self-skips when the harness is absent — i.e.
-  on CI. `SVXPROBE_ELABORATE` overrides the `PATH` lookup.
+  a unit test. `SVXPROBE_ELABORATE` overrides the `PATH` lookup. The integration tests in
+  `gui/tests/session.rs` run the harness and load its output; without a harness they skip
+  and say so, unless `SVXPROBE_REQUIRE_HARNESS` is set, as in `ci.yml`, where they fail.
 
 ### `cli` — `svxprobe`
 

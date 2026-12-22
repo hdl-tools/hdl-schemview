@@ -159,4 +159,5 @@ Alongside those, depending on the opt-in flags above:
   symbol the elaboration resolved.
 
 An enum table (`enums`) is emitted whenever the design declares one; it backs the
-waveform pane's FSM state names.
+waveform pane's FSM state names. What is left out of it, and why, is in
+[`docs/data-model.md`](../docs/data-model.md).
