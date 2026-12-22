@@ -2128,6 +2128,7 @@ function gateSymbol(node: SchNode): string {
         Equality: "=",
         Equals: "=",
         CaseEquality: "≡",
+        WildcardEquality: "=?",
         Inequality: "≠",
         NotEquals: "≠",
       };

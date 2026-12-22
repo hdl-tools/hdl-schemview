@@ -1349,42 +1349,12 @@
     },
     {
       "id": 43,
-      "kind": "Mux",
-      "name": "mux",
-      "path": "macro_calls.$ff21.$mux43",
-      "parent": 21,
-      "children": [],
-      "symbol_key": "macro_calls.$ff21.$mux43",
-      "def_range": {
-        "file": 0,
-        "start": {
-          "line": 46,
-          "col": 3,
-          "offset": 1301
-        },
-        "end": {
-          "line": 46,
-          "col": 36,
-          "offset": 1334
-        }
-      },
-      "inst_range": null,
-      "type": null,
-      "dir": null,
-      "const": null,
-      "modport": null,
-      "drivers": [],
-      "loads": [],
-      "op": "Conditional"
-    },
-    {
-      "id": 44,
       "kind": "Not",
       "name": "not",
-      "path": "macro_calls.$ff21.$not44",
+      "path": "macro_calls.$ff21.$not43",
       "parent": 21,
       "children": [],
-      "symbol_key": "macro_calls.$ff21.$not44",
+      "symbol_key": "macro_calls.$ff21.$not43",
       "def_range": {
         "file": 0,
         "start": {
@@ -1406,6 +1376,36 @@
       "drivers": [],
       "loads": [],
       "op": "LogicalNot"
+    },
+    {
+      "id": 44,
+      "kind": "Mux",
+      "name": "mux",
+      "path": "macro_calls.$ff21.$mux44",
+      "parent": 21,
+      "children": [],
+      "symbol_key": "macro_calls.$ff21.$mux44",
+      "def_range": {
+        "file": 0,
+        "start": {
+          "line": 46,
+          "col": 3,
+          "offset": 1301
+        },
+        "end": {
+          "line": 46,
+          "col": 36,
+          "offset": 1334
+        }
+      },
+      "inst_range": null,
+      "type": null,
+      "dir": null,
+      "const": null,
+      "modport": null,
+      "drivers": [],
+      "loads": [],
+      "op": "Conditional"
     },
     {
       "id": 45,
@@ -1468,42 +1468,12 @@
     },
     {
       "id": 47,
-      "kind": "Mux",
-      "name": "mux",
-      "path": "macro_calls.$ff22.$mux47",
-      "parent": 22,
-      "children": [],
-      "symbol_key": "macro_calls.$ff22.$mux47",
-      "def_range": {
-        "file": 0,
-        "start": {
-          "line": 47,
-          "col": 3,
-          "offset": 1337
-        },
-        "end": {
-          "line": 47,
-          "col": 36,
-          "offset": 1370
-        }
-      },
-      "inst_range": null,
-      "type": null,
-      "dir": null,
-      "const": null,
-      "modport": null,
-      "drivers": [],
-      "loads": [],
-      "op": "Conditional"
-    },
-    {
-      "id": 48,
       "kind": "Not",
       "name": "not",
-      "path": "macro_calls.$ff22.$not48",
+      "path": "macro_calls.$ff22.$not47",
       "parent": 22,
       "children": [],
-      "symbol_key": "macro_calls.$ff22.$not48",
+      "symbol_key": "macro_calls.$ff22.$not47",
       "def_range": {
         "file": 0,
         "start": {
@@ -1525,6 +1495,36 @@
       "drivers": [],
       "loads": [],
       "op": "LogicalNot"
+    },
+    {
+      "id": 48,
+      "kind": "Mux",
+      "name": "mux",
+      "path": "macro_calls.$ff22.$mux48",
+      "parent": 22,
+      "children": [],
+      "symbol_key": "macro_calls.$ff22.$mux48",
+      "def_range": {
+        "file": 0,
+        "start": {
+          "line": 47,
+          "col": 3,
+          "offset": 1337
+        },
+        "end": {
+          "line": 47,
+          "col": 36,
+          "offset": 1370
+        }
+      },
+      "inst_range": null,
+      "type": null,
+      "dir": null,
+      "const": null,
+      "modport": null,
+      "drivers": [],
+      "loads": [],
+      "op": "Conditional"
     },
     {
       "id": 49,
@@ -1838,35 +1838,35 @@
     {
       "id": 31,
       "port": 43,
+      "endpoint": 4,
+      "dir": "in"
+    },
+    {
+      "id": 32,
+      "port": 44,
       "endpoint": 10,
       "dir": "out"
     },
     {
-      "id": 32,
-      "port": 43,
+      "id": 33,
+      "port": 44,
       "endpoint": 42,
       "dir": "in",
       "mux_port": "d0"
     },
     {
-      "id": 33,
-      "port": 43,
-      "endpoint": 44,
+      "id": 34,
+      "port": 44,
+      "endpoint": 43,
       "dir": "in",
       "mux_port": "sel"
     },
     {
-      "id": 34,
-      "port": 43,
+      "id": 35,
+      "port": 44,
       "endpoint": 45,
       "dir": "in",
       "mux_port": "d1"
-    },
-    {
-      "id": 35,
-      "port": 44,
-      "endpoint": 4,
-      "dir": "in"
     },
     {
       "id": 36,
@@ -1885,35 +1885,35 @@
     {
       "id": 38,
       "port": 47,
+      "endpoint": 4,
+      "dir": "in"
+    },
+    {
+      "id": 39,
+      "port": 48,
       "endpoint": 12,
       "dir": "out"
     },
     {
-      "id": 39,
-      "port": 47,
+      "id": 40,
+      "port": 48,
       "endpoint": 46,
       "dir": "in",
       "mux_port": "d0"
     },
     {
-      "id": 40,
-      "port": 47,
-      "endpoint": 48,
+      "id": 41,
+      "port": 48,
+      "endpoint": 47,
       "dir": "in",
       "mux_port": "sel"
     },
     {
-      "id": 41,
-      "port": 47,
+      "id": 42,
+      "port": 48,
       "endpoint": 49,
       "dir": "in",
       "mux_port": "d1"
-    },
-    {
-      "id": 42,
-      "port": 48,
-      "endpoint": 4,
-      "dir": "in"
     },
     {
       "id": 43,
