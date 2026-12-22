@@ -1,14 +1,10 @@
 //! Unnamed generate blocks (`genblkN`) in the matcher (#323). The committed fixture
 //! traces hold no such scope, so the gate never reaches these rules.
 
-use std::path::Path;
-
 mod common;
 
-use common::{link, model, to};
-use svxprobe_matcher::{run_match, MatchOptions, Rule};
-use svxprobe_model::WaveSignalRef;
-use svxprobe_wave::LoadedWave;
+use common::{link, model, to, vcd_links};
+use svxprobe_matcher::Rule;
 
 /// Header written by Verilator 5.040 for a `top` with an outer `cnt`, an unnamed
 /// `if` block declaring its own `cnt` and a memory, and an `if (E) if (F) begin`
@@ -47,20 +43,12 @@ const VERILATOR_MODEL: &[(&str, &str)] = &[
 
 #[test]
 fn a_verilator_vcd_matches_at_the_path_it_names() {
-    let vcd = Path::new(env!("CARGO_TARGET_TMPDIR")).join("genblk.vcd");
-    std::fs::write(&vcd, VERILATOR_VCD).unwrap();
-    let signals = LoadedWave::open(vcd.to_str().unwrap()).unwrap().signals();
-
     let mut design = model(VERILATOR_MODEL);
-    let opts = MatchOptions {
-        excluded_scopes: vec!["tb".into()],
-        anchor: None,
-    };
-    let report = run_match(&mut design, &signals, &opts);
+    let (links, report) = vcd_links(&mut design, "genblk.vcd", VERILATOR_VCD);
 
     assert_eq!(report.anchor, ["tb", "dut"]);
     assert_eq!(report.unmatched, 0, "{:?}", report.unmatched_samples);
-    assert_eq!(report.matched_direct, signals.len());
+    assert_eq!(report.matched_direct, links.len());
     // Only the level Verilator adds needed the rule.
     assert_eq!(report.rule_counts.get(&Rule::GenBlockFlatten), Some(&1));
     for (signal, node) in [
@@ -69,10 +57,7 @@ fn a_verilator_vcd_matches_at_the_path_it_names() {
         ("tb.dut.genblk1.mem.[1]", "top.genblk1.mem"),
         ("tb.dut.genblk2.genblk1.dn", "top.genblk2.dn"),
     ] {
-        let var = signals.iter().find(|s| s.full_name == signal).unwrap();
-        let id = design.wave_index.node_of(WaveSignalRef(var.var_ref.into()));
-        let path = id.map(|id| design.node(id).unwrap().path.as_str());
-        assert_eq!(path, Some(node), "{signal}");
+        assert_eq!(links[signal].as_deref(), Some(node), "{signal}");
     }
 }
 
@@ -205,9 +190,9 @@ fn an_interface_seen_from_inside_a_block_still_matches() {
         ("Var", "top.d"),
         ("GenBlock", "top.genblk1"),
         ("Instance", "top.genblk1.mem"),
-        ("Interface", "top.genblk1.mem.bus"),
+        ("->top.bus", "top.genblk1.mem.bus"),
         ("Instance", "top.genblk1.cpu"),
-        ("Interface", "top.genblk1.cpu.ibus"),
+        ("->top.genblk1.ibus", "top.genblk1.cpu.ibus"),
         ("Interface", "top.genblk1.ibus"),
         ("Var", "top.genblk1.ibus.d"),
     ];
@@ -232,25 +217,4 @@ fn an_interface_seen_from_inside_a_block_still_matches() {
 
     let (_, report) = link(nodes, &["genblk1.mem.bus.W"]);
     assert_eq!((report.excluded_parameter, report.unmatched), (1, 0));
-}
-
-/// The module and the interface both have a `clk`: the interface's is never the
-/// module's, and the clash does not cost the link either.
-#[test]
-fn an_interface_member_is_not_the_holders_own_signal() {
-    let nodes = &[
-        ("Instance", "top"),
-        ("Interface", "top.bus"),
-        ("Port", "top.bus.clk"),
-        ("GenBlock", "top.genblk1"),
-        ("Instance", "top.genblk1.a"),
-        ("Port", "top.genblk1.a.clk"),
-        ("Interface", "top.genblk1.a.bus"),
-        ("Instance", "top.genblk1.b"),
-        ("Port", "top.genblk1.b.clk"),
-        ("Interface", "top.genblk1.b.p"),
-    ];
-    let (got, _) = link(nodes, &["genblk1.a.bus.clk", "genblk1.b.p.clk"]);
-    // `b.p` views `bus` under another name, which only its connection can tell (#341).
-    assert_eq!(got, [to("top.bus.clk"), None]);
 }

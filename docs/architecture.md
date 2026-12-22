@@ -114,6 +114,20 @@ the committed fixture is a hard PR gate** — see [fixtures.md](fixtures.md).
   `unnamedblk1` gets no such links at all.
   These count as unmatched, so a design with many of them can fall below 95%. Only
   Verilator's naming is recognised: such locals in another simulator's trace stay unmatched.
+- **`interface.rs` follows interface ports** (`InterfaceAlias`, #341). A trace repeats an
+  interface's members under every port, by the port's name (`u.b.valid`). The model's edge from
+  that port says which interface instance it is, and the member is looked up there. This works
+  for ports with and without a modport, array ports, and any number of levels. A signal below a
+  port without such an edge is unmatched, never linked by name. So is one below two ports in a
+  row (`u.wi.b.v`) if a generate level that only the trace has comes before them.
+- **`names.rs` compares escaped identifiers** (#358). The model writes `\bus.valid `, a trace
+  `bus.valid`, so a path that the model does not have as written is looked up among its paths
+  without their escapes. If two of those have the same text, neither is linked. The exact path
+  wins, also one through an interface port. A one-bit name with an index (`\cnt[0] `) is lost
+  already in the trace reader, which takes it for a bit of `cnt`. Not covered:
+  escaped names in or around an unnamed procedural block, and across the generate levels that
+  `genblk.rs` pairs. Verilator 5.040 cuts the scope of an interface or interface port whose
+  escaped name has a dot (`\i.f ` becomes `f`), so nothing in it can match.
 
 ### `xprobe` — `svxprobe-xprobe`
 
