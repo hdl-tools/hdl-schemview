@@ -5,10 +5,10 @@
 //!
 //! * **Peak RSS** — attributable only if the process does exactly one thing, so
 //!   each invocation runs a single mode at a single basis and exits. This is the
-//!   axis #22 turns on ("too large to materialize") and #155's real payoff.
+//!   axis #22 turns on ("too large to materialize") and that of reading the archive in place (#237).
 //! * **The 1M point** — one shot instead of ~100 criterion samples.
-//! * **`access` vs `deserialize`** — `access_checked`/`access_unchecked` price
-//!   the rkyv steps a true zero-copy read-back (#155) would remove or keep.
+//! * **Opening the archive vs building the indices** — `access_checked` and
+//!   `access_unchecked` price the first, and the validation in it (#155).
 //! * **Scripted navigation** — sustained working set + per-op latency spread
 //!   over many scopes, not one op on one scope (#24's "working-set RSS under a
 //!   scripted navigation").
@@ -19,9 +19,8 @@
 //! ```
 //!
 //! Modes: `prepare` (materialize the JSON + build the rkyv cache — run first),
-//! `from_slice` (cold: parse + validate + index), `cache_hit` (warm: mmap +
-//! access + deserialize + index), `access_checked`, `access_unchecked`, `nav`,
-//! `match`.
+//! `from_slice` (cold: parse + validate + archive + index), `cache_hit` (warm:
+//! mmap + access + index), `access_checked`, `access_unchecked`, `nav`, `match`.
 //!
 //! The logic lives here rather than in `src/bin/scenario.rs` (#240) because a
 //! `[[bin]]` target cannot be imported: on an isolated machine there is no
@@ -178,6 +177,7 @@ fn finish(mut rec: Record, args: &ScenarioArgs, wall_s: f64) -> String {
     rec.num("wall_ms", wall_s * 1e3);
     rec.opt_mb("peak_rss_mb", mem::peak_rss_bytes());
     rec.opt_mb("end_rss_mb", mem::current_rss_bytes());
+    rec.opt_mb("end_own_mb", mem::own_bytes());
     rec.str("basis", &args.basis);
     rec.str("mode", &args.mode);
     rec.render()
@@ -305,31 +305,34 @@ fn run_prepare(args: &ScenarioArgs) -> Result<String, String> {
     Ok(finish(rec, args, wall))
 }
 
-/// Load the model JSON a measured mode operates on; `prepare` must have run.
-fn prepared_bytes(basis: &str) -> Result<(PathBuf, Vec<u8>), String> {
+/// The model JSON a measured mode operates on and its size; `prepare` must have run.
+/// Reading it here would add it to the memory of a mode that never does.
+fn prepared(basis: &str) -> Result<(PathBuf, f64), String> {
     let model = model_path(basis);
-    let bytes = std::fs::read(&model).map_err(|e| {
+    let len = std::fs::metadata(&model).map(|m| m.len()).map_err(|e| {
         format!(
             "reading {} ({e}) — run `--basis {basis} --mode prepare` first",
             model.display()
         )
     })?;
-    Ok((model, bytes))
+    Ok((model, len as f64 / 1e6))
 }
 
 // --- measured modes ---------------------------------------------------------
 
-/// Cold path: JSON parse + referential-integrity validation + index build.
+/// Cold path: JSON parse + referential-integrity validation + index build, as for a design
+/// just elaborated. The JSON is freed once parsed.
 fn run_from_slice(args: &ScenarioArgs) -> Result<String, String> {
-    let (_, bytes) = prepared_bytes(&args.basis)?;
+    let (model, json_mb) = prepared(&args.basis)?;
+    let bytes = std::fs::read(model).map_err(|e| format!("reading the model: {e}"))?;
     let t = Instant::now();
-    let design = svxprobe_ingest::from_slice(&bytes).map_err(|e| format!("from_slice: {e:#}"))?;
+    let design = svxprobe_ingest::from_vec(bytes).map_err(|e| format!("from_vec: {e:#}"))?;
     let wall = t.elapsed().as_secs_f64();
 
     let mut rec = Record::default();
     rec.int("nodes", design.nodes().len() as u64)
         .int("edges", design.edges().len() as u64)
-        .num("json_mb", bytes.len() as f64 / 1e6);
+        .num("json_mb", json_mb);
     let line = finish(rec, args, wall);
     // Keep the design alive across the RSS read above; dropping it earlier would
     // still show the peak (it is monotonic) but not the end-of-run resident set.
@@ -337,9 +340,9 @@ fn run_from_slice(args: &ScenarioArgs) -> Result<String, String> {
     Ok(line)
 }
 
-/// Warm path (#21): mmap + validating access + deserialize + index build.
+/// Warm path (#21): mmap + validating access + index build.
 fn run_cache_hit(args: &ScenarioArgs) -> Result<String, String> {
-    let (model, bytes) = prepared_bytes(&args.basis)?;
+    let (model, json_mb) = prepared(&args.basis)?;
     // A miss here would silently measure the JSON path instead; refuse rather
     // than report a mislabelled number.
     if svxprobe_ingest::access_cache_checked(&model).is_none() {
@@ -355,15 +358,15 @@ fn run_cache_hit(args: &ScenarioArgs) -> Result<String, String> {
     let mut rec = Record::default();
     rec.int("nodes", design.nodes().len() as u64)
         .int("edges", design.edges().len() as u64)
-        .num("json_mb", bytes.len() as f64 / 1e6);
+        .num("json_mb", json_mb);
     let line = finish(rec, args, wall);
     drop(design);
     Ok(line)
 }
 
-/// #155 probe: mmap + bytecheck validation + header check, no deserialize.
+/// #155 probe: mmap + bytecheck validation + header check, no indices.
 fn run_access(args: &ScenarioArgs, checked: bool) -> Result<String, String> {
-    let (model, _) = prepared_bytes(&args.basis)?;
+    let (model, _) = prepared(&args.basis)?;
     let t = Instant::now();
     let counts = if checked {
         svxprobe_ingest::access_cache_checked(&model)
@@ -390,9 +393,8 @@ fn run_access(args: &ScenarioArgs, checked: bool) -> Result<String, String> {
 fn nav_targets(design: &Design, count: usize) -> Vec<(String, NodeId)> {
     let instances: Vec<(String, NodeId)> = design
         .nodes()
-        .iter()
-        .filter(|n| n.kind == NodeKind::Instance)
-        .map(|n| (n.path.clone(), n.id))
+        .filter(|n| n.kind() == NodeKind::Instance)
+        .map(|n| (n.path().to_string(), n.id()))
         .collect();
     if instances.is_empty() {
         return Vec::new();
@@ -429,11 +431,12 @@ fn summarize(rec: &mut Record, name: &str, mut samples: Vec<f64>) {
 /// needs, since a fast query that only works because everything is resident is
 /// exactly what Phase B would change.
 fn run_nav(args: &ScenarioArgs) -> Result<String, String> {
-    let (model, _) = prepared_bytes(&args.basis)?;
+    let (model, _) = prepared(&args.basis)?;
     let t_load = Instant::now();
     let design = svxprobe_ingest::from_path(&model).map_err(|e| format!("from_path: {e:#}"))?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
     let rss_after_load = mem::current_rss_bytes();
+    let own_after_load = mem::own_bytes();
 
     let targets = nav_targets(&design, args.nav_scopes);
     if targets.is_empty() {
@@ -498,6 +501,7 @@ fn run_nav(args: &ScenarioArgs) -> Result<String, String> {
         .int("edges", design.edges().len() as u64)
         .num("load_ms", load_ms)
         .opt_mb("rss_after_load_mb", rss_after_load)
+        .opt_mb("own_after_load_mb", own_after_load)
         .int("nav_scopes", targets.len() as u64)
         .int("nav_iters", args.nav_iters as u64)
         .num("cone_ms", cone_ms)
@@ -519,13 +523,13 @@ fn run_nav(args: &ScenarioArgs) -> Result<String, String> {
 /// are synthesized from the design's own paths, so the hit rate is ~100% and the
 /// number reflects the join, not a miss-handling path.
 fn run_match_mode(args: &ScenarioArgs) -> Result<String, String> {
-    let (model, _) = prepared_bytes(&args.basis)?;
+    let (model, _) = prepared(&args.basis)?;
     let mut design = svxprobe_ingest::from_path(&model).map_err(|e| format!("from_path: {e:#}"))?;
     let want = args.signals.unwrap_or(20_000);
     let signals = signals_from_design(&design, want);
     let opts = MatchOptions {
         excluded_scopes: vec![],
-        anchor: Some(vec![design.doc.design.clone()]),
+        anchor: Some(vec![design.top().to_string()]),
     };
 
     let t = Instant::now();

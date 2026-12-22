@@ -11,7 +11,7 @@
 //! * [`cone`] — the fan-in/out of a net (its driving/loading boxes).
 
 use serde::{Deserialize, Serialize};
-use svxprobe_model::{Design, Dir, Edge, MemPort, MuxPort, Node, NodeId, NodeKind};
+use svxprobe_model::{Design, Dir, EdgeView, MemPort, MuxPort, NodeId, NodeKind, NodeView};
 
 /// Which border a port sits on (drives ELK port placement).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -290,8 +290,8 @@ fn boundary_side(dir: Dir) -> Side {
 fn child_boxes(design: &Design, scope: NodeId, projection: Projection) -> Vec<NodeId> {
     let mut out = Vec::new();
     if let Some(n) = design.node(scope) {
-        for &c in &n.children {
-            match design.node(c).map(|x| x.kind) {
+        for c in n.children().iter() {
+            match design.node(c).map(|x| x.kind()) {
                 Some(NodeKind::Instance)
                 | Some(NodeKind::Interface)
                 | Some(NodeKind::Ff)
@@ -326,9 +326,8 @@ fn gate_children(design: &Design, block: NodeId) -> Vec<NodeId> {
     design
         .node(block)
         .map(|n| {
-            n.children
+            n.children()
                 .iter()
-                .copied()
                 // A single-fanout `~operand` inverter is folded into a bubble on its
                 // consumer's pin (#157), so it is not drawn as its own box.
                 .filter(|&c| is_gate(design, c) && !is_foldable_not(design, c))
@@ -344,11 +343,11 @@ fn gate_children(design: &Design, block: NodeId) -> Vec<NodeId> {
 /// drillable interface scope (single source of truth, like [`module_of`]).
 pub fn is_bare_interface(design: &Design, id: NodeId) -> bool {
     design.node(id).is_some_and(|n| {
-        n.kind == NodeKind::Interface
-            && n.modport.is_none()
-            && n.children
+        n.kind() == NodeKind::Interface
+            && n.modport().is_none()
+            && n.children()
                 .iter()
-                .any(|&c| is_kind(design, c, NodeKind::Modport))
+                .any(|c| is_kind(design, c, NodeKind::Modport))
     })
 }
 
@@ -360,7 +359,7 @@ pub fn is_bare_interface(design: &Design, id: NodeId) -> bool {
 /// Public so the GUI reuses it, mirroring [`is_bare_interface`]/[`module_of`] as the
 /// single source of truth.
 pub fn is_navigable_scope(design: &Design, id: NodeId) -> bool {
-    match design.node(id).map(|n| n.kind) {
+    match design.node(id).map(|n| n.kind()) {
         Some(NodeKind::Instance) => true,
         Some(NodeKind::GenBlock) => genblk_is_navigable(design, id),
         _ => is_bare_interface(design, id),
@@ -383,9 +382,9 @@ fn genblk_is_navigable(design: &Design, id: NodeId) -> bool {
 /// `Instance` or bare `Interface`, descending through nested generate blocks?
 fn genblk_has_design_content(design: &Design, id: NodeId) -> bool {
     design.node(id).is_some_and(|n| {
-        n.children
+        n.children()
             .iter()
-            .any(|&c| match design.node(c).map(|k| k.kind) {
+            .any(|c| match design.node(c).map(|k| k.kind()) {
                 Some(NodeKind::Instance) => true,
                 Some(NodeKind::GenBlock) => genblk_has_design_content(design, c),
                 _ => is_bare_interface(design, c),
@@ -405,12 +404,12 @@ fn box_of(
         if boxes.contains(&cur) {
             return Some(cur);
         }
-        cur = design.node(cur)?.parent?;
+        cur = design.node(cur)?.parent()?;
     }
 }
 
 fn is_kind(design: &Design, id: NodeId, kind: NodeKind) -> bool {
-    design.node(id).map(|n| n.kind) == Some(kind)
+    design.node(id).map(|n| n.kind()) == Some(kind)
 }
 
 /// A process-level logic node (inferred register / combinational process /
@@ -420,7 +419,7 @@ fn is_kind(design: &Design, id: NodeId, kind: NodeKind) -> bool {
 /// pins fold in exactly like an FF's, so it belongs to this set.
 fn is_logic_box(design: &Design, id: NodeId) -> bool {
     matches!(
-        design.node(id).map(|n| n.kind),
+        design.node(id).map(|n| n.kind()),
         Some(NodeKind::Ff)
             | Some(NodeKind::Comb)
             | Some(NodeKind::Latch)
@@ -454,7 +453,7 @@ fn is_gate_kind(kind: NodeKind) -> bool {
 
 /// Whether `id` is a gate-level primitive node.
 fn is_gate(design: &Design, id: NodeId) -> bool {
-    design.node(id).is_some_and(|n| is_gate_kind(n.kind))
+    design.node(id).is_some_and(|n| is_gate_kind(n.kind()))
 }
 
 /// The single operand a `Not` primitive inverts (the node driving its `in` edge).
@@ -472,7 +471,7 @@ fn not_operand(design: &Design, not_id: NodeId) -> Option<NodeId> {
 /// output feeds exactly one gate input, i.e. `a & ~b`. A `~signal` that drives a
 /// scope signal directly (`assign y = ~a`) has an `out` edge and stays a Not box.
 fn is_foldable_not(design: &Design, id: NodeId) -> bool {
-    if design.node(id).map(|n| n.kind) != Some(NodeKind::Not) {
+    if design.node(id).map(|n| n.kind()) != Some(NodeKind::Not) {
         return false;
     }
     let incident = design.edges_of(id);
@@ -539,7 +538,7 @@ fn relative_to(path: &str, scope: &str) -> String {
 /// Append an edge's resolved bit-select to a net label (`core_trap` + `[0]` →
 /// `core_trap[0]`), so a vector fanned out per bit shows which bit each wire
 /// carries. Falls back to the bare label when the edge connects the whole signal.
-fn with_select(base: String, select: &Option<String>) -> String {
+fn with_select(base: String, select: Option<&str>) -> String {
     match select {
         Some(s) => format!("{base}{s}"),
         None => base,
@@ -553,15 +552,15 @@ fn with_select(base: String, select: &Option<String>) -> String {
 /// A model made before the harness emitted `def_name` gets the basename of the
 /// defining file instead (`…/picorv32.v` → `picorv32`), which is only right for a file
 /// named after its module.
-pub fn module_of(design: &Design, node: &Node) -> Option<String> {
-    if !matches!(node.kind, NodeKind::Instance | NodeKind::Interface) {
+pub fn module_of(design: &Design, node: NodeView<'_>) -> Option<String> {
+    if !matches!(node.kind(), NodeKind::Instance | NodeKind::Interface) {
         return None;
     }
-    if node.def_name.is_some() {
-        return node.def_name.clone();
+    if let Some(name) = node.def_name() {
+        return Some(name.to_string());
     }
-    let file = node.def_range?.file;
-    let path = &design.doc.files.iter().find(|f| f.id == file)?.path;
+    let file = node.def_range()?.file;
+    let path = design.file(file)?.path;
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
     Some(
         base.rsplit_once('.')
@@ -592,14 +591,14 @@ fn range_bits(range: &str) -> Option<u64> {
 
 /// Bits per word of a memory. For a model made before `bit_width`, only a plain vector
 /// type (`logic[7:0]$[0:15]`) states them.
-fn word_bits(memory: &Node) -> Option<u64> {
+fn word_bits(memory: NodeView<'_>) -> Option<u64> {
     let stated = || {
-        let word = memory.type_.as_deref()?.split("$[").next()?;
+        let word = memory.type_()?.split("$[").next()?;
         let (base, ranges) = word.split_at(word.find('[').unwrap_or(word.len()));
         matches!(base.split(' ').next()?, "logic" | "reg" | "bit")
             .then(|| ranges.split_inclusive(']').map(range_bits).product())?
     };
-    memory.bit_width.or_else(stated)
+    memory.bit_width().or_else(stated)
 }
 
 /// Bit-range of a signal, or of one element of an unpacked array; `None` for a scalar.
@@ -612,10 +611,10 @@ fn word_bits(memory: &Node) -> Option<u64> {
 /// Public so the GUI's waveform signal picker (#171) annotates its rows exactly as
 /// the schematic annotates pins — one width rule, no divergence. Same reason
 /// `is_bare_interface`/`module_of` are public.
-pub fn pin_width(design: &Design, node: &Node) -> Option<String> {
-    let type_ = node.type_.as_deref()?;
+pub fn pin_width(design: &Design, node: NodeView<'_>) -> Option<String> {
+    let type_ = node.type_()?;
     let declared = declared_range(type_);
-    match node.bit_width {
+    match node.bit_width() {
         Some(bits) if declared.and_then(range_bits) != Some(bits) => {
             (bits > 1).then(|| format!("[{}:0]", bits - 1))
         }
@@ -639,19 +638,19 @@ fn access_ports(design: &Design, iface: NodeId) -> (Vec<(NodeId, String, Side)>,
     let Some(n) = design.node(iface) else {
         return (Vec::new(), None);
     };
-    let inside: std::collections::HashSet<NodeId> = n.children.iter().copied().collect();
+    let inside: std::collections::HashSet<NodeId> = n.children().iter().collect();
     // The modport view (name) an edge endpoint accesses the bundle through: the
     // consumer's modport-qualified interface port, or one of its member pins.
     let view_of = |id: NodeId| -> Option<&str> {
         let x = design.node(id)?;
-        if x.kind == NodeKind::Interface {
-            return x.modport.as_deref();
+        if x.kind() == NodeKind::Interface {
+            return x.modport();
         }
-        let p = design.node(x.parent?)?;
-        if p.kind != NodeKind::Interface {
+        let p = design.node(x.parent()?)?;
+        if p.kind() != NodeKind::Interface {
             return None;
         }
-        p.modport.as_deref()
+        p.modport()
     };
     let mut used: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let (mut raw_in, mut raw_out) = (0usize, 0usize);
@@ -660,11 +659,11 @@ fn access_ports(design: &Design, iface: NodeId) -> (Vec<(NodeId, String, Side)>,
     // port/endpoint dual-listing so a raw port's tap is counted once.
     let mut cand: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     cand.extend(design.edge_indices_of(iface).iter().copied());
-    for &c in &n.children {
+    for c in n.children().iter() {
         cand.extend(design.edge_indices_of(c).iter().copied());
     }
     for &ci in &cand {
-        let e = &design.edges()[ci as usize];
+        let e = design.edge(ci);
         // A connection *into* the bundle: its endpoint is the instance, one of
         // its members, or a modport view — from a port outside the interface.
         if (e.endpoint != iface && !inside.contains(&e.endpoint))
@@ -696,9 +695,9 @@ fn access_ports(design: &Design, iface: NodeId) -> (Vec<(NodeId, String, Side)>,
             },
         }
     }
-    let side_of_view = |mp: &svxprobe_model::Node| -> Side {
-        let ms = mp.members.as_deref().unwrap_or_default();
-        let outs = ms.iter().filter(|m| m.dir == Dir::Out).count();
+    let side_of_view = |mp: NodeView<'_>| -> Side {
+        let ms = mp.members();
+        let outs = ms.clone().filter(|m| m.dir == Dir::Out).count();
         if outs * 2 > ms.len() {
             Side::West
         } else {
@@ -706,11 +705,11 @@ fn access_ports(design: &Design, iface: NodeId) -> (Vec<(NodeId, String, Side)>,
         }
     };
     let views = n
-        .children
+        .children()
         .iter()
-        .filter_map(|&c| design.node(c))
-        .filter(|c| c.kind == NodeKind::Modport && used.contains(c.name.as_str()))
-        .map(|c| (c.id, c.name.clone(), side_of_view(c)))
+        .filter_map(|c| design.node(c))
+        .filter(|c| c.kind() == NodeKind::Modport && used.contains(c.name()))
+        .map(|c| (c.id(), c.name().to_string(), side_of_view(c)))
         .collect();
     let raw = (raw_in + raw_out > 0).then_some(if raw_out >= raw_in {
         Side::West
@@ -728,12 +727,11 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
     // A modport-qualified interface port carries directional member pins; the
     // bundle is the consumer's boundary to the outside, so its pin sides are
     // mirrored like the scope's own boundary pins (see `boundary_side`).
-    let mirror = n.kind == NodeKind::Interface && n.modport.is_some();
+    let mirror = n.kind() == NodeKind::Interface && n.modport().is_some();
     // Generate blocks have no ports; instances expose their Port children.
     let mut ports: Vec<SchPort> = n
-        .children
+        .children()
         .iter()
-        .copied()
         .filter(|&c| is_kind(design, c, NodeKind::Port))
         .map(|pid| {
             let node = design.node(pid);
@@ -744,11 +742,11 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
                 .edges_of(pid)
                 .iter()
                 .any(|e| e.port == pid || !within_box(design, e.port, bx))
-                && node.is_some_and(|n| n.const_value.is_none());
+                && node.is_some_and(|n| n.const_value().is_none());
             // Prefer the port's declared direction so even unconnected pins land
             // on the correct side; fall back to an incident edge, then West.
             let side = node
-                .and_then(|n| n.dir)
+                .and_then(|n| n.dir())
                 .or_else(|| {
                     design
                         .edges_of(pid)
@@ -761,9 +759,9 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
             SchPort {
                 more: None,
                 id: pid,
-                name: node.map(|n| n.name.clone()).unwrap_or_default(),
+                name: node.map(|n| n.name().to_string()).unwrap_or_default(),
                 side,
-                path: node.map(|n| n.path.clone()).unwrap_or_default(),
+                path: node.map(|n| n.path().to_string()).unwrap_or_default(),
                 width: node.and_then(|n| pin_width(design, n)),
                 role: None,
                 bundle: false,
@@ -776,7 +774,7 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
     // (#96): one per consuming modport view — carried by the `Modport` node,
     // so wires and cross-probes anchor on the view — plus one raw port, named
     // after the interface type, fanning out to direct member taps.
-    if n.kind == NodeKind::Interface && n.modport.is_none() {
+    if n.kind() == NodeKind::Interface && n.modport().is_none() {
         let (views, raw) = access_ports(design, bx);
         for (vid, name, side) in views {
             ports.push(SchPort {
@@ -784,7 +782,10 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
                 id: vid,
                 name,
                 side,
-                path: design.node(vid).map(|x| x.path.clone()).unwrap_or_default(),
+                path: design
+                    .node(vid)
+                    .map(|x| x.path().to_string())
+                    .unwrap_or_default(),
                 width: None,
                 role: None,
                 bundle: true,
@@ -796,9 +797,9 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
             ports.push(SchPort {
                 more: None,
                 id: RAW_PORT_BASE + bx,
-                name: module_of(design, n).unwrap_or_else(|| n.name.clone()),
+                name: module_of(design, n).unwrap_or_else(|| n.name().to_string()),
                 side,
-                path: n.path.clone(),
+                path: n.path().to_string(),
                 width: None,
                 role: None,
                 bundle: true,
@@ -811,10 +812,10 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
     // consuming instance (#106) — the modport connection sits in the port row;
     // its members stay on the drilled view's bundle box. The pin id/path are
     // the interface-port node's own, so wires and cross-probes anchor to it.
-    for &c in &n.children {
+    for c in n.children().iter() {
         let Some(cn) = design.node(c) else { continue };
-        if cn.kind != NodeKind::Interface
-            || cn.modport.is_none()
+        if cn.kind() != NodeKind::Interface
+            || cn.modport().is_none()
             || !design.edges_of(c).iter().any(|e| e.port == c)
         {
             continue;
@@ -822,28 +823,28 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
         // Side from the members' direction majority: a mostly-input view reads
         // like an input bundle (fall back west, like scalar pins).
         let (ins, outs) = cn
-            .children
+            .children()
             .iter()
-            .filter(|&&m| is_kind(design, m, NodeKind::Port))
-            .fold((0, 0), |(i, o), &m| {
-                match design.node(m).and_then(|x| x.dir) {
+            .filter(|&m| is_kind(design, m, NodeKind::Port))
+            .fold((0, 0), |(i, o), m| {
+                match design.node(m).and_then(|x| x.dir()) {
                     Some(Dir::Out) => (i, o + 1),
                     Some(_) => (i + 1, o),
                     None => (i, o),
                 }
             });
         let side = if outs > ins { Side::East } else { Side::West };
-        let view = cn.modport.as_deref().unwrap_or_default();
+        let view = cn.modport().unwrap_or_default();
         let name = match module_of(design, cn) {
-            Some(t) => format!("{} ({t}.{view})", cn.name),
-            None => format!("{} ({view})", cn.name),
+            Some(t) => format!("{} ({t}.{view})", cn.name()),
+            None => format!("{} ({view})", cn.name()),
         };
         ports.push(SchPort {
             more: None,
             id: c,
             name,
             side,
-            path: cn.path.clone(),
+            path: cn.path().to_string(),
             width: None,
             role: None,
             bundle: true,
@@ -851,18 +852,18 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
             constant: None,
         });
     }
-    let label = relative_to(&n.path, scope);
+    let label = relative_to(n.path(), scope);
     Some(SchNode {
         parent: None,
         id: bx,
-        kind: n.kind,
+        kind: n.kind(),
         label,
-        path: n.path.clone(),
+        path: n.path().to_string(),
         // A module instance always has an interior (its module body), so it is
         // always drillable — even a leaf with no child boxes (drilling renders its
         // I/O frame). A bare interface bundle drills into its modport views (#97).
         // Other box kinds are drillable only if they contain boxes.
-        expandable: n.kind == NodeKind::Instance
+        expandable: n.kind() == NodeKind::Instance
             || is_bare_interface(design, bx)
             // Drillability is structural (does it contain boxes), independent of
             // the gate/process projection, so always ask at the process level.
@@ -870,7 +871,7 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
         ports,
         module: module_of(design, n),
         constant: None,
-        modport: n.modport.clone(),
+        modport: n.modport().map(str::to_string),
         mem_depth: None,
         mem_width: None,
         init_source: None,
@@ -926,9 +927,9 @@ fn make_ff_box(design: &Design, ff: NodeId, scope: &str, pins: &mut PinAlloc) ->
             // Role from the model facts on the FF node (#59): `reset` names the
             // async-reset signal's canonical path, `type_` the clock signal's
             // name — both emitted by the harness, never guessed from pin names.
-            let role = if e.dir != Dir::Out && sig.map(|s| s.path.as_str()) == n.reset.as_deref() {
+            let role = if e.dir != Dir::Out && sig.map(|s| s.path()) == n.reset() {
                 Some(PinRole::Reset)
-            } else if e.dir != Dir::Out && sig.map(|s| s.name.as_str()) == n.type_.as_deref() {
+            } else if e.dir != Dir::Out && sig.map(|s| s.name()) == n.type_() {
                 Some(PinRole::Clk)
             } else {
                 None
@@ -936,9 +937,9 @@ fn make_ff_box(design: &Design, ff: NodeId, scope: &str, pins: &mut PinAlloc) ->
             SchPort {
                 more: None,
                 id: pins.pin(ff, e.endpoint),
-                name: sig.map(|s| s.name.clone()).unwrap_or_default(),
+                name: sig.map(|s| s.name().to_string()).unwrap_or_default(),
                 side: side_of(e.dir),
-                path: sig.map(|s| s.path.clone()).unwrap_or_default(),
+                path: sig.map(|s| s.path().to_string()).unwrap_or_default(),
                 width: sig.and_then(|s| pin_width(design, s)),
                 role,
                 bundle: false,
@@ -951,12 +952,12 @@ fn make_ff_box(design: &Design, ff: NodeId, scope: &str, pins: &mut PinAlloc) ->
         parent: None,
         id: ff,
         kind: NodeKind::Ff,
-        label: if n.name.is_empty() {
+        label: if n.name().is_empty() {
             "FF".into()
         } else {
-            relative_to(&n.path, scope)
+            relative_to(n.path(), scope)
         },
-        path: n.path.clone(),
+        path: n.path().to_string(),
         expandable: false,
         ports,
         module: None,
@@ -984,16 +985,16 @@ fn make_logic_box(design: &Design, bx: NodeId, pins: &mut PinAlloc) -> Option<Sc
             let sig = design.node(e.endpoint);
             // A latch's `enable` model fact (#59) names the gating signal's
             // canonical path; tag the matching input pin.
-            let role = (n.kind == NodeKind::Latch
+            let role = (n.kind() == NodeKind::Latch
                 && e.dir != Dir::Out
-                && sig.map(|s| s.path.as_str()) == n.enable.as_deref())
+                && sig.map(|s| s.path()) == n.enable())
             .then_some(PinRole::Enable);
             SchPort {
                 more: None,
                 id: pins.pin(bx, e.endpoint),
-                name: sig.map(|s| s.name.clone()).unwrap_or_default(),
+                name: sig.map(|s| s.name().to_string()).unwrap_or_default(),
                 side: side_of(e.dir),
-                path: sig.map(|s| s.path.clone()).unwrap_or_default(),
+                path: sig.map(|s| s.path().to_string()).unwrap_or_default(),
                 width: sig.and_then(|s| pin_width(design, s)),
                 role,
                 bundle: false,
@@ -1002,7 +1003,7 @@ fn make_logic_box(design: &Design, bx: NodeId, pins: &mut PinAlloc) -> Option<Sc
             }
         })
         .collect();
-    let label = match n.kind {
+    let label = match n.kind() {
         NodeKind::Assign => "assign",
         NodeKind::Latch => "latch",
         _ => "comb",
@@ -1010,9 +1011,9 @@ fn make_logic_box(design: &Design, bx: NodeId, pins: &mut PinAlloc) -> Option<Sc
     Some(SchNode {
         parent: None,
         id: bx,
-        kind: n.kind,
+        kind: n.kind(),
         label: label.into(),
-        path: n.path.clone(),
+        path: n.path().to_string(),
         expandable: false,
         ports,
         module: None,
@@ -1056,9 +1057,9 @@ fn make_memory_box(
             SchPort {
                 more: None,
                 id: pins.pin(mem, e.endpoint),
-                name: sig.map(|s| s.name.clone()).unwrap_or_default(),
+                name: sig.map(|s| s.name().to_string()).unwrap_or_default(),
                 side: side_of(e.dir),
-                path: sig.map(|s| s.path.clone()).unwrap_or_default(),
+                path: sig.map(|s| s.path().to_string()).unwrap_or_default(),
                 width: sig.and_then(|s| pin_width(design, s)),
                 role,
                 bundle: false,
@@ -1071,16 +1072,16 @@ fn make_memory_box(
         parent: None,
         id: mem,
         kind: NodeKind::Memory,
-        label: relative_to(&n.path, scope),
-        path: n.path.clone(),
+        label: relative_to(n.path(), scope),
+        path: n.path().to_string(),
         expandable: false,
         ports,
         module: None,
         constant: None,
         modport: None,
-        mem_depth: n.mem_depth,
+        mem_depth: n.mem_depth(),
         mem_width: word_bits(n),
-        init_source: n.init_source.clone(),
+        init_source: n.init_source().map(str::to_string),
     })
 }
 
@@ -1118,9 +1119,9 @@ fn make_gate_box(design: &Design, gate: NodeId, pins: &mut PinAlloc) -> Option<S
             SchPort {
                 more: None,
                 id: pins.pin(gate, endpoint),
-                name: sig.map(|s| s.name.clone()).unwrap_or_default(),
+                name: sig.map(|s| s.name().to_string()).unwrap_or_default(),
                 side: Side::West,
-                path: sig.map(|s| s.path.clone()).unwrap_or_default(),
+                path: sig.map(|s| s.path().to_string()).unwrap_or_default(),
                 width: sig.and_then(|s| pin_width(design, s)),
                 role,
                 bundle: false,
@@ -1130,8 +1131,8 @@ fn make_gate_box(design: &Design, gate: NodeId, pins: &mut PinAlloc) -> Option<S
                 // describes the net it drives (#298), not this operand, so the two
                 // features stay independent by construction rather than by luck.
                 constant: sig
-                    .filter(|s| matches!(s.kind, NodeKind::Const | NodeKind::Param))
-                    .and_then(|s| s.const_value.clone()),
+                    .filter(|s| matches!(s.kind(), NodeKind::Const | NodeKind::Param))
+                    .and_then(|s| s.const_value().map(str::to_string)),
             }
         })
         .collect();
@@ -1143,7 +1144,7 @@ fn make_gate_box(design: &Design, gate: NodeId, pins: &mut PinAlloc) -> Option<S
         id: pins.pin(gate, gate),
         name: String::new(),
         side: Side::East,
-        path: n.path.clone(),
+        path: n.path().to_string(),
         width: None,
         role: None,
         bundle: false,
@@ -1153,9 +1154,9 @@ fn make_gate_box(design: &Design, gate: NodeId, pins: &mut PinAlloc) -> Option<S
     Some(SchNode {
         parent: None,
         id: gate,
-        kind: n.kind,
+        kind: n.kind(),
         label: gate_label(n),
-        path: n.path.clone(),
+        path: n.path().to_string(),
         expandable: false,
         ports,
         module: None,
@@ -1171,8 +1172,8 @@ fn make_gate_box(design: &Design, gate: NodeId, pins: &mut PinAlloc) -> Option<S
 /// keeps its exact operator (`op`, e.g. `LessThan`) — the coarse kind can't tell
 /// `<` from `==`; the bitwise/reduction gates are named by their kind (`and`,
 /// `mux`, …). The frontend draws the real IEEE glyph over this fallback (PR5).
-fn gate_label(n: &Node) -> String {
-    n.op.clone().unwrap_or_else(|| n.name.clone())
+fn gate_label(n: NodeView<'_>) -> String {
+    n.op().unwrap_or(n.name()).to_string()
 }
 
 /// A boundary I/O pin for one of the scope's own ports. Rendered as a frame pin
@@ -1181,20 +1182,20 @@ fn gate_label(n: &Node) -> String {
 /// layered layout places inputs on the left and outputs on the right.
 fn make_boundary_pin(design: &Design, port: NodeId) -> Option<SchNode> {
     let n = design.node(port)?;
-    let side = boundary_side(n.dir.unwrap_or(Dir::In));
+    let side = boundary_side(n.dir().unwrap_or(Dir::In));
     Some(SchNode {
         parent: None,
         id: port,
         kind: NodeKind::Port,
-        label: n.name.clone(),
-        path: n.path.clone(),
+        label: n.name().to_string(),
+        path: n.path().to_string(),
         expandable: false,
         ports: vec![SchPort {
             more: None,
             id: port,
-            name: n.name.clone(),
+            name: n.name().to_string(),
             side,
-            path: n.path.clone(),
+            path: n.path().to_string(),
             width: pin_width(design, n),
             role: None,
             bundle: false,
@@ -1229,15 +1230,13 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
         };
     };
     let views: Vec<NodeId> = ifnode
-        .children
+        .children()
         .iter()
-        .copied()
         .filter(|&c| is_kind(design, c, NodeKind::Modport))
         .collect();
     let own_ports: Vec<NodeId> = ifnode
-        .children
+        .children()
         .iter()
-        .copied()
         .filter(|&c| is_kind(design, c, NodeKind::Port))
         .collect();
 
@@ -1253,7 +1252,7 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
     let key_of = |sig: NodeId| -> NodeId {
         design
             .node(sig)
-            .and_then(|n| design.nodes_at_path(&n.path).first().copied())
+            .and_then(|n| design.nodes_at_path(n.path()).first().copied())
             .unwrap_or(sig)
     };
 
@@ -1264,14 +1263,14 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
         Default::default();
     for &mp in &views {
         let Some(mn) = design.node(mp) else { continue };
-        let members = mn.members.as_deref().unwrap_or_default();
+        let members = mn.members();
         let mut ports = Vec::with_capacity(members.len());
         for m in members {
             // The member's own signal node in the bundle (path lookup, not a
             // guess); skip a member that doesn't resolve rather than fabricate a
             // colliding synthetic pin. The pin id is per (view, signal) so the
             // two views that share a member keep distinct pins.
-            let Some(sig) = design.modport_member_nodes(mp, &m.name).first().copied() else {
+            let Some(sig) = design.modport_member_nodes(mp, m.name).first().copied() else {
                 continue;
             };
             let signode = design.node(sig);
@@ -1279,9 +1278,9 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
             ports.push(SchPort {
                 more: None,
                 id: pin,
-                name: m.name.clone(),
+                name: m.name.to_string(),
                 side: side_of(m.dir),
-                path: signode.map(|s| s.path.clone()).unwrap_or_default(),
+                path: signode.map(|s| s.path().to_string()).unwrap_or_default(),
                 width: signode.and_then(|s| pin_width(design, s)),
                 role: None,
                 bundle: false,
@@ -1303,8 +1302,8 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
             parent: None,
             id: mp,
             kind: NodeKind::Modport,
-            label: relative_to(&mn.path, scope_path),
-            path: mn.path.clone(),
+            label: relative_to(mn.path(), scope_path),
+            path: mn.path().to_string(),
             expandable: false,
             ports,
             module: None,
@@ -1326,7 +1325,7 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
         nodes.extend(make_boundary_pin(design, p));
         let key = key_of(p);
         own_keys.insert(key);
-        match design.node(p).and_then(|n| n.dir) {
+        match design.node(p).and_then(|n| n.dir()) {
             Some(Dir::Out) => loads.entry(key).or_default().push(p),
             Some(Dir::In) => drivers.entry(key).or_default().push(p),
             _ => {
@@ -1344,8 +1343,8 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
     for (&sig, ds) in &drivers {
         let Some(ls) = loads.get(&sig) else { continue };
         let signode = design.node(sig);
-        let net = signode.map(|n| relative_to(&n.path, scope_path));
-        let net_path = signode.map(|n| n.path.clone());
+        let net = signode.map(|n| relative_to(n.path(), scope_path));
+        let net_path = signode.map(|n| n.path().to_string());
         // Whatever node supplies `net`/`net_path` supplies the tie (#298), so the
         // interface interior is not the one view that hides it.
         let tie = net_tie(design, sig);
@@ -1376,8 +1375,8 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
     //    left-to-right.
     for &mp in &views {
         let Some(mn) = design.node(mp) else { continue };
-        let members = mn.members.as_deref().unwrap_or_default();
-        let outs = members.iter().filter(|m| m.dir == Dir::Out).count();
+        let members = mn.members();
+        let outs = members.clone().filter(|m| m.dir == Dir::Out).count();
         let side = if outs * 2 > members.len() {
             Side::East
         } else {
@@ -1388,15 +1387,15 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
             parent: None,
             id: fid,
             kind: NodeKind::Port,
-            label: mn.name.clone(),
-            path: mn.path.clone(),
+            label: mn.name().to_string(),
+            path: mn.path().to_string(),
             expandable: false,
             ports: vec![SchPort {
                 more: None,
                 id: fid,
-                name: mn.name.clone(),
+                name: mn.name().to_string(),
                 side,
-                path: mn.path.clone(),
+                path: mn.path().to_string(),
                 width: None,
                 role: None,
                 bundle: true,
@@ -1419,8 +1418,8 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
                 id: next_edge,
                 source: fid,
                 target: pin,
-                net: signode.map(|n| relative_to(&n.path, scope_path)),
-                net_path: signode.map(|n| n.path.clone()),
+                net: signode.map(|n| relative_to(n.path(), scope_path)),
+                net_path: signode.map(|n| n.path().to_string()),
                 constant: net_tie(design, sig),
             });
             next_edge += 1;
@@ -1481,9 +1480,8 @@ impl ScopeAnchors {
         let own_ports: Vec<NodeId> = design
             .node(scope)
             .map(|n| {
-                n.children
+                n.children()
                     .iter()
-                    .copied()
                     .filter(|&c| is_kind(design, c, NodeKind::Port))
                     .collect()
             })
@@ -1493,9 +1491,9 @@ impl ScopeAnchors {
         if let Some(scope_node) = design.node(scope) {
             for &p in &own_ports {
                 boundary_of.insert(p, p);
-                let ppath = design.node(p).map(|n| n.path.as_str());
-                for &sib in &scope_node.children {
-                    if sib != p && design.node(sib).map(|n| n.path.as_str()) == ppath {
+                let ppath = design.node(p).map(|n| n.path());
+                for sib in scope_node.children().iter() {
+                    if sib != p && design.node(sib).map(|n| n.path()) == ppath {
                         boundary_of.insert(sib, p);
                     }
                 }
@@ -1511,10 +1509,10 @@ impl ScopeAnchors {
             std::collections::BTreeMap::new();
         for &b in &boxes {
             let Some(bn) = design.node(b) else { continue };
-            if bn.kind != NodeKind::Interface || bn.modport.is_none() {
+            if bn.kind() != NodeKind::Interface || bn.modport().is_none() {
                 continue;
             }
-            for &pid in &bn.children {
+            for pid in bn.children().iter() {
                 if !is_kind(design, pid, NodeKind::Port) {
                     continue;
                 }
@@ -1537,11 +1535,11 @@ impl ScopeAnchors {
             std::collections::HashMap::new();
         for &b in &boxes {
             let Some(bn) = design.node(b) else { continue };
-            if bn.kind != NodeKind::Interface || bn.modport.is_some() {
+            if bn.kind() != NodeKind::Interface || bn.modport().is_some() {
                 continue;
             }
             iface_owner.insert(b, b);
-            for &c in &bn.children {
+            for c in bn.children().iter() {
                 // Port children stay real pins with their own edges (e.g. clk).
                 if !is_kind(design, c, NodeKind::Port) {
                     iface_owner.insert(c, b);
@@ -1583,12 +1581,12 @@ impl ScopeAnchors {
     fn pin_in_box(&self, design: &Design, node: NodeId, b: NodeId) -> NodeId {
         let bundle_pin = |id: NodeId| {
             design.node(id).and_then(|n| {
-                (n.kind == NodeKind::Interface && n.modport.is_some() && n.parent == Some(b))
+                (n.kind() == NodeKind::Interface && n.modport().is_some() && n.parent() == Some(b))
                     .then_some(id)
             })
         };
         if is_kind(design, node, NodeKind::Port)
-            && design.node(node).and_then(|n| n.parent) == Some(b)
+            && design.node(node).and_then(|n| n.parent()) == Some(b)
         {
             node
         } else if let Some(owner) = self.iface_owner.get(&node) {
@@ -1596,8 +1594,8 @@ impl ScopeAnchors {
         } else if let Some(p) = bundle_pin(node).or_else(|| {
             design
                 .node(node)
-                .filter(|n| n.kind == NodeKind::Port)
-                .and_then(|n| n.parent)
+                .filter(|n| n.kind() == NodeKind::Port)
+                .and_then(|n| n.parent())
                 .and_then(bundle_pin)
         }) {
             p
@@ -1633,13 +1631,12 @@ impl ScopeAnchors {
         }
         let view = design
             .node(far_pin)
-            .filter(|x| x.kind == NodeKind::Interface)?
-            .modport
-            .as_deref()?;
-        design.node(b)?.children.iter().copied().find(|&c| {
+            .filter(|x| x.kind() == NodeKind::Interface)?
+            .modport()?;
+        design.node(b)?.children().iter().find(|&c| {
             design
                 .node(c)
-                .is_some_and(|m| m.kind == NodeKind::Modport && m.name == view)
+                .is_some_and(|m| m.kind() == NodeKind::Modport && m.name() == view)
         })
     }
 }
@@ -1683,7 +1680,7 @@ pub fn scope_graph_with(
     let mut pins = PinAlloc::new();
     let mut nodes: Vec<SchNode> = Vec::new();
     for &b in &anchors.boxes {
-        let node = match design.node(b).map(|n| n.kind) {
+        let node = match design.node(b).map(|n| n.kind()) {
             Some(NodeKind::Ff) => make_ff_box(design, b, scope_path, &mut pins),
             Some(NodeKind::Comb) | Some(NodeKind::Latch) | Some(NodeKind::Assign) => {
                 make_logic_box(design, b, &mut pins)
@@ -1721,7 +1718,7 @@ pub fn scope_graph_with(
         let mut seed: std::collections::HashSet<NodeId> = anchors.box_set.clone();
         for &b in &anchors.boxes {
             if let Some(bn) = design.node(b) {
-                seed.extend(bn.children.iter().copied());
+                seed.extend(bn.children().iter());
             }
         }
         seed.extend(anchors.boundary_of.keys().copied());
@@ -1733,7 +1730,7 @@ pub fn scope_graph_with(
     let mut edges = Vec::new();
     let mut seen: std::collections::HashSet<(NodeId, NodeId)> = std::collections::HashSet::new();
     for &i in &cand {
-        let e = &design.edges()[i as usize];
+        let e = design.edge(i);
         // Logic boxes and gate primitives wire through the scope-level signals
         // (and gate-to-gate links) they read and assign; that is done by the
         // signal-join pass below. Here we draw only the structural (instance)
@@ -1754,8 +1751,8 @@ pub fn scope_graph_with(
             if sb != tb && seen.insert((src.min(tgt), src.max(tgt))) {
                 let endpoint = design.node(e.endpoint);
                 let net =
-                    endpoint.map(|n| with_select(relative_to(&n.path, scope_path), &e.select));
-                let net_path = endpoint.map(|n| n.path.clone());
+                    endpoint.map(|n| with_select(relative_to(n.path(), scope_path), e.select));
+                let net_path = endpoint.map(|n| n.path().to_string());
                 edges.push(SchEdge {
                     id: i,
                     source: src,
@@ -1791,7 +1788,7 @@ pub fn scope_graph_with(
         // Same scope-local candidate set as the structural pass (ascending edge
         // order preserved) — not a full scan.
         for &i in &cand {
-            let e = &design.edges()[i as usize];
+            let e = design.edge(i);
             // Join a boundary signal under its boundary pin so a port and its
             // backing net share a bucket; other signals key on the signal node.
             let key = anchors.boundary_pin(e.endpoint).unwrap_or(e.endpoint);
@@ -1802,7 +1799,7 @@ pub fn scope_graph_with(
                 && is_kind(design, e.endpoint, NodeKind::Port)
                 && design
                     .node(e.endpoint)
-                    .and_then(|n| n.parent)
+                    .and_then(|n| n.parent())
                     .is_some_and(|b| anchors.box_set.contains(&b))
             {
                 if e.dir != Dir::Out {
@@ -1813,7 +1810,7 @@ pub fn scope_graph_with(
                 }
             }
             if is_logic_box(design, e.port) && anchors.box_set.contains(&e.port) {
-                let anchor = (pins.pin(e.port, e.endpoint), e.select.clone());
+                let anchor = (pins.pin(e.port, e.endpoint), e.select.map(str::to_string));
                 if e.dir != Dir::In {
                     drivers.entry(key).or_default().push(anchor.clone());
                 }
@@ -1842,7 +1839,7 @@ pub fn scope_graph_with(
                     loads
                         .entry(key)
                         .or_default()
-                        .push((pins.pin(e.port, endpoint), e.select.clone()));
+                        .push((pins.pin(e.port, endpoint), e.select.map(str::to_string)));
                 }
                 continue;
             }
@@ -1858,14 +1855,14 @@ pub fn scope_graph_with(
             let Some(pn) = design.node(e.port) else {
                 continue;
             };
-            if pn.kind != NodeKind::Port {
+            if pn.kind() != NodeKind::Port {
                 continue;
             }
-            let Some(parent) = pn.parent else { continue };
+            let Some(parent) = pn.parent() else { continue };
             if !anchors.box_set.contains(&parent) || !is_kind(design, parent, NodeKind::Instance) {
                 continue;
             }
-            let anchor = (e.port, e.select.clone());
+            let anchor = (e.port, e.select.map(str::to_string));
             match e.dir {
                 Dir::Out => drivers.entry(key).or_default().push(anchor),
                 Dir::In => loads.entry(key).or_default().push(anchor),
@@ -1880,15 +1877,15 @@ pub fn scope_graph_with(
         // Shared by the scope's own ports and by modport member pins keyed on
         // the underlying member node — the same key the logic edges above use
         // for bundle signals — so the two stay symmetric by construction.
-        let mut fold_anchor = |key: NodeId, pin: NodeId| match design.node(pin).and_then(|n| n.dir)
-        {
-            Some(Dir::Out) => loads.entry(key).or_default().push((pin, None)),
-            Some(Dir::In) => drivers.entry(key).or_default().push((pin, None)),
-            _ => {
-                drivers.entry(key).or_default().push((pin, None));
-                loads.entry(key).or_default().push((pin, None));
-            }
-        };
+        let mut fold_anchor =
+            |key: NodeId, pin: NodeId| match design.node(pin).and_then(|n| n.dir()) {
+                Some(Dir::Out) => loads.entry(key).or_default().push((pin, None)),
+                Some(Dir::In) => drivers.entry(key).or_default().push((pin, None)),
+                _ => {
+                    drivers.entry(key).or_default().push((pin, None));
+                    loads.entry(key).or_default().push((pin, None));
+                }
+            };
         for &p in &anchors.own_ports {
             fold_anchor(p, p);
         }
@@ -1932,9 +1929,15 @@ pub fn scope_graph_with(
                         node.ports.push(SchPort {
                             more: None,
                             id: pid,
-                            name: design.node(b).map(|n| n.name.clone()).unwrap_or_default(),
+                            name: design
+                                .node(b)
+                                .map(|n| n.name().to_string())
+                                .unwrap_or_default(),
                             side: Side::East,
-                            path: design.node(b).map(|n| n.path.clone()).unwrap_or_default(),
+                            path: design
+                                .node(b)
+                                .map(|n| n.path().to_string())
+                                .unwrap_or_default(),
                             width: None,
                             role: Some(PinRole::Dout),
                             bundle: false,
@@ -1974,11 +1977,14 @@ pub fn scope_graph_with(
     // the consumer and routes other wires around them.
     for &b in &anchors.boxes {
         let Some(bn) = design.node(b) else { continue };
-        for &pid in &bn.children {
+        for pid in bn.children().iter() {
             if !is_kind(design, pid, NodeKind::Port) {
                 continue;
             }
-            if let Some(lit) = design.node(pid).and_then(|n| n.const_value.clone()) {
+            if let Some(lit) = design
+                .node(pid)
+                .and_then(|n| n.const_value().map(str::to_string))
+            {
                 nodes.push(make_const_node(&lit, pid));
                 edges.push(SchEdge {
                     id: next_edge,
@@ -2030,8 +2036,8 @@ pub fn scope_graph_with(
             if p.side == Side::East && !wired.contains(&p.id) {
                 p.dangling = true;
                 if let Some(net) = driven_net {
-                    p.name = net.name.clone();
-                    p.path = net.path.clone();
+                    p.name = net.name().to_string();
+                    p.path = net.path().to_string();
                 }
             }
         }
@@ -2058,7 +2064,7 @@ pub fn expand_with(
     instance: NodeId,
     projection: Projection,
 ) -> Option<SchematicGraph> {
-    let path = design.node(instance)?.path.clone();
+    let path = design.node(instance)?.path().to_string();
     scope_graph_with(design, &path, projection)
 }
 
@@ -2070,7 +2076,7 @@ pub fn expand_with(
 /// disagreeing about the value.
 #[derive(Clone, Copy)]
 struct JoinNet<'a> {
-    node: Option<&'a Node>,
+    node: Option<NodeView<'a>>,
     tie: Option<&'a str>,
 }
 
@@ -2092,8 +2098,8 @@ fn join_signal(
     next_edge: &mut u32,
     out: &mut Vec<SchEdge>,
 ) {
-    let label = net.node.map(|n| relative_to(&n.path, scope_path));
-    let net_path = net.node.map(|n| n.path.clone());
+    let label = net.node.map(|n| relative_to(n.path(), scope_path));
+    let net_path = net.node.map(|n| n.path().to_string());
     for &(dpin, ref dsel) in drivers {
         for &(lpin, ref lsel) in loads {
             // No self-loop (a box reading and writing the same signal); a
@@ -2107,8 +2113,8 @@ fn join_signal(
             {
                 continue;
             }
-            let select = dsel.clone().or_else(|| lsel.clone());
-            let wire_net = label.clone().map(|b| with_select(b, &select));
+            let select = dsel.as_deref().or(lsel.as_deref());
+            let wire_net = label.clone().map(|b| with_select(b, select));
             out.push(SchEdge {
                 id: *next_edge,
                 source: dpin,
@@ -2241,7 +2247,7 @@ pub struct TraceStep {
 /// Dir::Out` as *"this box drives `e.endpoint`"*. So the test has to flip
 /// depending on which side `sig` sits on. The legacy [`cone`] omits that flip,
 /// which is why it reports a net's fan-in when asked for fan-out.
-fn follows(e: &Edge, sig: NodeId, dir: Dir) -> bool {
+fn follows(e: EdgeView<'_>, sig: NodeId, dir: Dir) -> bool {
     let near_is_port = e.port == sig;
     match dir {
         // Fan-out: something reads the signal.
@@ -2265,7 +2271,7 @@ fn follows(e: &Edge, sig: NodeId, dir: Dir) -> bool {
 }
 
 /// Whether the box end of `e` drives `sig` (rather than reading it).
-fn edge_drives(e: &Edge, sig: NodeId) -> bool {
+fn edge_drives(e: EdgeView<'_>, sig: NodeId) -> bool {
     if e.port == sig {
         e.dir != Dir::Out
     } else {
@@ -2297,7 +2303,7 @@ fn seed_signals(design: &Design, seed: NodeId, dir: Dir) -> Vec<NodeId> {
         // from a gate followed its operands and drew their neighbourhood (#286).
         // `Edge.dir` is relative to `e.port`, so which end the seed stands on
         // decides the test; `Inout` keeps both.
-        let drives = |e: &Edge| {
+        let drives = |e: EdgeView<'_>| {
             if e.port == seed {
                 e.dir == Dir::Out
             } else {
@@ -2308,8 +2314,8 @@ fn seed_signals(design: &Design, seed: NodeId, dir: Dir) -> Vec<NodeId> {
             .edges_of(seed)
             .iter()
             .filter(|e| match dir {
-                Dir::Out => drives(e),
-                Dir::In => !drives(e),
+                Dir::Out => drives(**e),
+                Dir::In => !drives(**e),
                 Dir::Inout => true,
             })
             .map(|e| if e.port == seed { e.endpoint } else { e.port })
@@ -2318,7 +2324,7 @@ fn seed_signals(design: &Design, seed: NodeId, dir: Dir) -> Vec<NodeId> {
         out.dedup();
         return out;
     }
-    let mut out = design.nodes_at_path(&n.path).to_vec();
+    let mut out = design.nodes_at_path(n.path()).to_vec();
     if out.is_empty() {
         out.push(seed);
     }
@@ -2336,14 +2342,14 @@ fn seed_signals(design: &Design, seed: NodeId, dir: Dir) -> Vec<NodeId> {
 /// deliberately: it contains everything, so drawing it would wrap every trace in
 /// one outer box that says nothing.
 fn containing_instance(design: &Design, node: NodeId) -> Option<NodeId> {
-    let mut cur = design.node(node)?.parent?;
+    let mut cur = design.node(node)?.parent()?;
     loop {
         let n = design.node(cur)?;
-        if n.kind == NodeKind::Instance {
+        if n.kind() == NodeKind::Instance {
             // A top-level instance is the design itself, not a container.
-            return n.parent.map(|_| cur);
+            return n.parent().map(|_| cur);
         }
-        cur = n.parent?;
+        cur = n.parent()?;
     }
 }
 
@@ -2364,7 +2370,7 @@ fn containing_instance(design: &Design, node: NodeId) -> Option<NodeId> {
 fn signal_group(design: &Design, sig: NodeId) -> Vec<NodeId> {
     let is_signal = |id: NodeId| {
         matches!(
-            design.node(id).map(|n| n.kind),
+            design.node(id).map(|n| n.kind()),
             Some(NodeKind::Port | NodeKind::Net | NodeKind::Var)
         )
     };
@@ -2372,7 +2378,7 @@ fn signal_group(design: &Design, sig: NodeId) -> Vec<NodeId> {
         return vec![sig];
     };
     let mut out: Vec<NodeId> = design
-        .nodes_at_path(&n.path)
+        .nodes_at_path(n.path())
         .iter()
         .copied()
         .filter(|&m| is_signal(m))
@@ -2431,10 +2437,10 @@ fn group_of(
 ///   is the third, net-level case, and it must not restate either of the others.
 fn net_tie(design: &Design, sig: NodeId) -> Option<String> {
     let group = signal_group(design, sig);
-    let mut driver: Option<(&Edge, NodeId)> = None;
+    let mut driver: Option<(EdgeView<'_>, NodeId)> = None;
     for &m in &group {
         for &i in design.edge_indices_of(m) {
-            let e = &design.edges()[i as usize];
+            let e = design.edge(i);
             let other = if e.port == m { e.endpoint } else { e.port };
             // An edge *inside* the group is the port/net crossing, not a driver —
             // and skipping it also makes each remaining edge visited once across
@@ -2452,8 +2458,8 @@ fn net_tie(design: &Design, sig: NodeId) -> Option<String> {
         return None;
     }
     let n = design.node(other)?;
-    matches!(n.kind, NodeKind::Assign | NodeKind::Comb)
-        .then(|| n.const_value.clone())
+    matches!(n.kind(), NodeKind::Assign | NodeKind::Comb)
+        .then(|| n.const_value().map(str::to_string))
         .flatten()
 }
 
@@ -2490,12 +2496,12 @@ fn cone_box_of(
         };
         // The scope a dissolved gate would belong to: past its own block and
         // any generate wrappers, both of which `child_boxes` sees through.
-        let mut scope = design.node(bx).and_then(|n| n.parent);
+        let mut scope = design.node(bx).and_then(|n| n.parent());
         while matches!(
-            scope.and_then(|s| design.node(s)).map(|n| n.kind),
+            scope.and_then(|s| design.node(s)).map(|n| n.kind()),
             Some(NodeKind::Comb | NodeKind::Latch | NodeKind::Assign | NodeKind::GenBlock)
         ) {
-            scope = scope.and_then(|s| design.node(s)).and_then(|n| n.parent);
+            scope = scope.and_then(|s| design.node(s)).and_then(|n| n.parent());
         }
         if let Some(s) = scope {
             if cache.box_set(design, s, projection).contains(&bx) {
@@ -2507,7 +2513,7 @@ fn cone_box_of(
     }
     let mut cur = node;
     loop {
-        let parent = design.node(cur)?.parent?;
+        let parent = design.node(cur)?.parent()?;
         if cache.box_set(design, parent, projection).contains(&cur) {
             return Some((cur, parent));
         }
@@ -2563,7 +2569,7 @@ fn cone_box_node(
     scope_path: &str,
     pins: &mut PinAlloc,
 ) -> Option<SchNode> {
-    let kind = design.node(bx)?.kind;
+    let kind = design.node(bx)?.kind();
     match kind {
         NodeKind::Ff => make_ff_box(design, bx, scope_path, pins),
         NodeKind::Comb | NodeKind::Latch | NodeKind::Assign => make_logic_box(design, bx, pins),
@@ -2579,14 +2585,14 @@ fn cone_box_node(
 /// The gates leave out the variable index of a select, a branch that is a bare signal
 /// and the arguments of a call. A signal pair is left to them only when they carry both
 /// ends: that they do not carry one is all the model says, so the wire is drawn then.
-fn left_out_by_gates(design: &Design, block: NodeId, e: &Edge) -> Vec<NodeId> {
-    let end = |x: &Edge| (x.endpoint, x.dir == Dir::Out);
+fn left_out_by_gates(design: &Design, block: NodeId, e: EdgeView<'_>) -> Vec<NodeId> {
+    let end = |x: EdgeView<'_>| (x.endpoint, x.dir == Dir::Out);
     let carried: std::collections::HashSet<(NodeId, bool)> = design
         .node(block)
         .into_iter()
-        .flat_map(|n| &n.children)
-        .filter(|&&c| is_gate(design, c))
-        .flat_map(|&g| design.edges_of(g).into_iter().filter(move |x| x.port == g))
+        .flat_map(|n| n.children().iter())
+        .filter(|&c| is_gate(design, c))
+        .flat_map(|g| design.edges_of(g).into_iter().filter(move |x| x.port == g))
         .map(end)
         .collect();
     let near = end(e);
@@ -2607,7 +2613,7 @@ fn within_box(design: &Design, id: NodeId, bx: NodeId) -> bool {
         if cur == bx {
             return true;
         }
-        match design.node(cur).and_then(|n| n.parent) {
+        match design.node(cur).and_then(|n| n.parent()) {
             Some(p) => cur = p,
             None => return false,
         }
@@ -2629,10 +2635,10 @@ fn cone_pin_for(
     projection: Projection,
     bx: NodeId,
     inner: NodeId,
-    e: &Edge,
+    e: EdgeView<'_>,
     pins: &mut PinAlloc,
 ) -> NodeId {
-    let kind = design.node(bx).map(|n| n.kind);
+    let kind = design.node(bx).map(|n| n.kind());
     match kind {
         // `make_box` keys these on real model ids — a child `Port`, a `Modport`
         // view, or the synthesized `RAW_PORT_BASE + bx` raw access port — so the
@@ -2654,7 +2660,7 @@ fn cone_pin_for(
             // `anchored` test below (#286).
             let mut cands: Vec<NodeId> = vec![inner, e.port, e.endpoint];
             if let Some(n) = design.node(inner) {
-                cands.extend(design.nodes_at_path(&n.path).iter().copied());
+                cands.extend(design.nodes_at_path(n.path()).iter().copied());
             }
             let anchors = cache.anchors(design, scope, projection);
             for cand in cands {
@@ -2688,15 +2694,15 @@ fn make_signal_stub(design: &Design, sig: NodeId, side: Side) -> Option<SchNode>
     Some(SchNode {
         parent: None,
         id: sig,
-        kind: n.kind,
-        label: n.name.clone(),
-        path: n.path.clone(),
+        kind: n.kind(),
+        label: n.name().to_string(),
+        path: n.path().to_string(),
         expandable: false,
         ports: vec![SchPort {
             id: sig,
-            name: n.name.clone(),
+            name: n.name().to_string(),
             side,
-            path: n.path.clone(),
+            path: n.path().to_string(),
             width: pin_width(design, n),
             role: None,
             bundle: false,
@@ -2741,7 +2747,7 @@ fn free_net_anchor(
     // and standing it up drew a box that view never shows, which
     // `cone_with_agrees_with_the_scope_graph_on_what_is_a_box` caught.
     if !matches!(
-        design.node(node).map(|n| n.kind),
+        design.node(node).map(|n| n.kind()),
         Some(NodeKind::Port | NodeKind::Net | NodeKind::Var)
     ) {
         return None;
@@ -2768,15 +2774,15 @@ fn cone_root(design: &Design, seed: NodeId) -> String {
     loop {
         if is_navigable_scope(design, cur) {
             if let Some(n) = design.node(cur) {
-                return n.path.clone();
+                return n.path().to_string();
             }
         }
-        match design.node(cur).and_then(|n| n.parent) {
+        match design.node(cur).and_then(|n| n.parent()) {
             Some(p) => cur = p,
             None => {
                 return design
                     .node(seed)
-                    .map(|n| n.path.clone())
+                    .map(|n| n.path().to_string())
                     .unwrap_or_default()
             }
         }
@@ -2913,7 +2919,7 @@ pub fn trace_graph(
                 if !emitted.contains(&bx) && !stubs.contains(&bx) {
                     let scope_path = design
                         .node(scope)
-                        .map(|n| n.path.clone())
+                        .map(|n| n.path().to_string())
                         .unwrap_or_else(|| root.clone());
                     if let Some(node) = cone_box_node(design, bx, &scope_path, &mut pins) {
                         emitted_pins.extend(node.ports.iter().map(|p| p.id));
@@ -2993,9 +2999,9 @@ pub fn trace_graph(
                 // very pin that was clicked — the answer detached from the
                 // question (#286). Such an edge is wired only to something already
                 // on canvas, so it adds no boxes and grows nothing.
-                let mut cands: Vec<(NodeId, NodeId, &Edge, bool)> = Vec::new();
+                let mut cands: Vec<(NodeId, NodeId, EdgeView<'_>, bool)> = Vec::new();
                 for &i in &idx {
-                    let e = &design.edges()[i as usize];
+                    let e = design.edge(i);
                     let near = if in_group(e.port) { e.port } else { e.endpoint };
                     let other = if e.port == near { e.endpoint } else { e.port };
                     let followed = follows(e, near, step.dir);
@@ -3065,7 +3071,7 @@ pub fn trace_graph(
                             }
                             let scope_path = design
                                 .node(scope)
-                                .map(|n| n.path.clone())
+                                .map(|n| n.path().to_string())
                                 .unwrap_or_else(|| root.clone());
                             let Some(node) = cone_box_node(design, bx, &scope_path, &mut pins)
                             else {
@@ -3149,9 +3155,9 @@ pub fn trace_graph(
                     }
                     sig_pins.push(pin);
                     if edge_drives(e, near) {
-                        drivers.push((pin, e.select.clone()));
+                        drivers.push((pin, e.select.map(str::to_string)));
                     } else {
-                        loads.push((pin, e.select.clone()));
+                        loads.push((pin, e.select.map(str::to_string)));
                     }
                     // A box seed exposes one pin per operand, so there is no single
                     // node the whole "signal" converges on and the drivers x loads
@@ -3180,8 +3186,8 @@ pub fn trace_graph(
                                     tie: tie.as_deref(),
                                 },
                                 &root,
-                                &[(dp, e.select.clone())],
-                                &[(lp, e.select.clone())],
+                                &[(dp, e.select.map(str::to_string))],
+                                &[(lp, e.select.map(str::to_string))],
                                 &mut seen_pairs,
                                 &mut next_edge,
                                 &mut edges,
@@ -3208,7 +3214,7 @@ pub fn trace_graph(
                     // growth stays proportional to what was traced.
                     if other != bx
                         && matches!(
-                            design.node(bx).map(|n| n.kind),
+                            design.node(bx).map(|n| n.kind()),
                             Some(NodeKind::Instance | NodeKind::Interface)
                         )
                     {
@@ -3391,8 +3397,8 @@ pub fn trace_graph(
             // the interface has no logic inside that would bring its box in (#330).
             let interface = design
                 .node(n.id)
-                .filter(|x| x.kind == NodeKind::Port)
-                .and_then(|x| x.parent)
+                .filter(|x| x.kind() == NodeKind::Port)
+                .and_then(|x| x.parent())
                 .filter(|&p| is_kind(design, p, NodeKind::Interface));
             let mut cur = interface.or_else(|| containing_instance(design, n.id));
             while let Some(c) = cur {
@@ -3405,9 +3411,9 @@ pub fn trace_graph(
         for c in want {
             let scope_path = design
                 .node(c)
-                .and_then(|n| n.parent)
+                .and_then(|n| n.parent())
                 .and_then(|p| design.node(p))
-                .map(|n| n.path.clone())
+                .map(|n| n.path().to_string())
                 .unwrap_or_else(|| root.clone());
             if let Some(node) = cone_box_node(design, c, &scope_path, &mut pins) {
                 emitted_pins.extend(node.ports.iter().map(|p| p.id));
@@ -3570,7 +3576,7 @@ pub fn cone(design: &Design, start: NodeId, dir: Dir, depth: usize) -> Schematic
     for _ in 0..depth.max(1) {
         let mut next = Vec::new();
         for &node in &frontier {
-            for e in incident_edges(design, node) {
+            for e in design.edges_of(node) {
                 // Direction filter: downstream follows 'out' from the node side.
                 let keep = match dir {
                     Dir::Out => e.dir == Dir::Out,
@@ -3582,8 +3588,8 @@ pub fn cone(design: &Design, start: NodeId, dir: Dir, depth: usize) -> Schematic
                 }
                 let endpoint = design.node(e.endpoint);
                 let net =
-                    endpoint.map(|n| with_select(last_segment(&n.path).to_string(), &e.select));
-                let net_path = endpoint.map(|n| n.path.clone());
+                    endpoint.map(|n| with_select(last_segment(n.path()).to_string(), e.select));
+                let net_path = endpoint.map(|n| n.path().to_string());
                 edges.push(SchEdge {
                     id: e.id,
                     source: e.port,
@@ -3614,7 +3620,7 @@ pub fn cone(design: &Design, start: NodeId, dir: Dir, depth: usize) -> Schematic
         .collect();
     let root = design
         .node(start)
-        .map(|n| n.path.clone())
+        .map(|n| n.path().to_string())
         .unwrap_or_default();
     SchematicGraph {
         root,
@@ -3624,18 +3630,14 @@ pub fn cone(design: &Design, start: NodeId, dir: Dir, depth: usize) -> Schematic
     }
 }
 
-fn incident_edges(design: &Design, node: NodeId) -> Vec<Edge> {
-    design.edges_of(node).into_iter().cloned().collect()
-}
-
 /// The nearest enclosing Instance for a node (the box it belongs to).
 fn nearest_instance(design: &Design, node: NodeId) -> Option<NodeId> {
     let mut cur = node;
     loop {
         let n = design.node(cur)?;
-        if n.kind == NodeKind::Instance {
+        if n.kind() == NodeKind::Instance {
             return Some(cur);
         }
-        cur = n.parent?;
+        cur = n.parent()?;
     }
 }

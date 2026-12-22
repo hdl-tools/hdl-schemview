@@ -92,11 +92,11 @@ impl<'d> GenblkFallback<'d> {
             .map(flatten)
             .collect();
         for node in design.nodes() {
-            let flat = flatten(&node.path);
+            let flat = flatten(node.path());
             if wanted.contains(&flat) {
                 let paths = fallback.by_flat.entry(flat).or_default();
-                if !paths.contains(&node.path.as_str()) {
-                    paths.push(&node.path);
+                if !paths.contains(&node.path()) {
+                    paths.push(node.path());
                 }
             }
         }

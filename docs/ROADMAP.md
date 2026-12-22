@@ -350,6 +350,10 @@ return to the indicated loop-back point rather than proceeding.
 > - **rkyv load cache (#21)** ✅ — ADR 0003 Phase A. `ingest` caches the parsed
 >   `Document` in `.schemview_data/` and mmaps it on repeat launches; measured **3.8×**
 >   faster warm load at 100K (570 ms → 150 ms).
+> - **The cache read in place (#237)** ✅ — a design is its rkyv archive, with no owned copy
+>   beside it. At 1M nodes a warm load takes 332–363 ms instead of 597–623 ms and leaves
+>   85 MB of the app's own memory instead of 671 MB. A designlist load has no cache to map
+>   and takes 0.5 s and 77 MB more than before.
 > - **`wave_index` cache (#153)** ✅ — persists the matcher's resolved `(NodeId,
 >   var_ref)` pairs, one for every linked signal (#321), so a warm launch also skips the matcher pass that dominated
 >   per-launch cost once the parse was cached.
@@ -374,12 +378,7 @@ return to the indicated loop-back point rather than proceeding.
 >   rather than hidden. The legacy `cone` is kept uncapped and unchanged, because it is
 >   the baseline that measurement is against.
 >
-> **Open and gated on this data:** **#22** (Phase B — redb/SQLite demand-loading) and
-> **#237** (true zero-copy rkyv read-back, which absorbed #155). For #237 the split is
-> already measured: `access_unchecked` 0.29 ms vs `cache_hit` 1,414 ms at 1M, but 294 ms
-> of that gap is bytecheck *validation* a zero-copy path still needs
-> ([ADR 0011](decisions/0011-rkyv-cache-validation-policy.md) keeps it), and most of the
-> rest was **index build**, not `deserialize`. Its main payoff is resident memory.
+> **Open and gated on this data:** **#22** (Phase B — redb/SQLite demand-loading).
 >
 > **Index build, since that run:** `conn_index` went flat in #238 and `path_index` in
 > #304, which together remove most of that term. Numbers in `benchmarking.md` §Findings.

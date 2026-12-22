@@ -1,21 +1,23 @@
 # Scalability benchmarking — the runbook for #22 and #237
 
-> How to produce the numbers that decide **#22** (Phase B: redb/SQLite demand-loading)
-> and **#237** (true zero-copy rkyv read-back), and what to hand back for evaluation.
-> #237 absorbed **#155**, so older notes, code comments and `collect` output that say #155
-> mean the same work.
+> How to produce the numbers that decide **#22** (Phase B: redb/SQLite demand-loading),
+> and what to hand back for evaluation. They also decided **#237** (reading the rkyv cache
+> in place), which is [done](#the-cache-read-in-place-2026-12-22-237). #237 absorbed
+> **#155**, so older notes, code comments and `collect` output that say #155 mean the same
+> work.
 > Runs fully **offline**.
 
 ## What each issue needs from a run
 
 Neither issue can be settled by latency alone. #22's premise is a design *too large to
-materialize*; #237's payoff is *not making the owned copy*. Both are memory questions,
-so every scenario reports **peak RSS** next to wall time.
+materialize*; #237's payoff was *not making the owned copy*. Both are memory questions,
+so every scenario reports **peak RSS** next to wall time, and the memory that is the
+process's **own**: the rest is mapped files, which the system can drop and read again.
 
 | Issue | The question | The numbers that answer it |
 | --- | --- | --- |
 | **#22** | Does the eager, fully-resident load path survive 1M nodes — and if not, is the fix a storage swap or an algorithmic one? | `from_slice`/`cache_hit` wall + **peak RSS** at 100K and 1M; scripted-navigation working set; `cone()` under the high-fan-out clock; matcher wall + RSS vs signal count; cache build time (the Phase-A analogue of "DB build time") |
-| **#237** | Is skipping `rkyv::deserialize` worth an `effort: large`? | The split of a warm load into `access_unchecked` → `access_checked` → `cache_hit`: validation cost, deserialize cost, and the **RSS gap** between an archive-only read and an owned `Document` |
+| **#237** (done) | Is skipping `rkyv::deserialize` worth an `effort: large`? | The split of a warm load into `access_unchecked` → `access_checked` → `cache_hit`: what validation costs, and what the rest does |
 
 ADR 0003 (`docs/decisions/0003-storage-backend-for-parse-scalability.md`) allows a
 **third outcome** for #22 — streaming / level-of-detail / fan-out caps instead of a
@@ -229,10 +231,10 @@ Three layers, because no single tool covers all the axes:
    | mode | measures |
    | --- | --- |
    | `prepare` | materializes the model JSON into a scratch dir and times `build_cache` — the one-time cost any Phase-B store must beat. Run first; the others need it. |
-   | `from_slice` | cold path: JSON parse + referential-integrity validation + index build. The scenario itself keeps the JSON in memory, which the app's own cold load no longer does (#336, §Findings) |
-   | `cache_hit` | warm path (#21): mmap + validating access + **deserialize** + index build |
-   | `access_checked` | mmap + bytecheck validation only — no deserialize (#237) |
-   | `access_unchecked` | same without validation, to price validation separately (#237) |
+   | `from_slice` | what a designlist load does with the harness's output: JSON parse + referential-integrity validation + archive in memory + index build |
+   | `cache_hit` | warm path (#21): mmap + validating access + index build |
+   | `access_checked` | mmap + bytecheck validation only — no indices |
+   | `access_unchecked` | same without validation, to price validation separately |
    | `nav` | load, then walk 32 scopes × 3 iterations (`scope_graph`/`expand`/`nodes_at_path`/`nodes_at_source`) plus one high-fan-out cone on the hottest net — measured **twice**, as the uncapped legacy `cone()` (`cone_ms`/`cone_nodes`, ADR 0003's baseline) and as #244's capped `cone_with()` (`cone_with_ms`/`cone_with_nodes`/`cone_with_truncated`), so the fan-out cliff and the level-of-detail answer to it sit on one row; reports the latency spread **and** the sustained working set |
    | `match` | matcher wall + RSS at 1K / 10K / 100K signals, with the DUT anchor given (`matcher/run_match_auto_anchor` in criterion covers the detection) |
 
@@ -283,7 +285,7 @@ hdl-schemview --bench-scenario --basis golden --mode cache_hit
 cargo run --bin svxprobe -- cache <model.json>
 ```
 
-Peak/end RSS comes from `core/crates/scale-bench/src/mem.rs`, which is **dependency-free by
+Peak/end RSS and own memory come from `core/crates/scale-bench/src/mem.rs`, which is **dependency-free by
 design** — a hand-declared `K32GetProcessMemoryInfo` on Windows, `/proc/self/status` on Linux,
 plus `GlobalMemoryStatusEx` / `/proc/meminfo` for the machine RAM the environment table
 reports (#240). The benchmark has to build `--offline` from the existing lockfile, so it
@@ -300,10 +302,11 @@ collector, which is the shape a lean packaged build can ask for.
 - **A failure is a result.** If the 1M basis is killed by the OS, the collector records
   the row with its exit code and carries on. "1M does not fit in 16 GB" is exactly the
   datapoint #22 is gated on.
-- **`access_*` vs `cache_hit` is the #237 verdict.** `cache_hit − access_checked` is
-  deserialize + index build; the `load/index_build` criterion row splits that further.
-  The **RSS** column matters at least as much as the time column: an archive-only read
-  keeps only the mmap, while `cache_hit` also holds the owned `Document`.
+- **`cache_hit − access_checked` is the index build.** It was also the deserialize until
+  #237. Criterion's `load/index_build` starts from an owned `Document`, so it includes
+  archiving that.
+- **Read own memory, not only RSS.** After a warm load most of the resident set is the
+  mapped cache.
 - **Synthetic ≠ real for query cost.** The generator is uniform by construction, so its
   per-scope `scope_graph`/`expand` cost is far lower than a real design's at comparable
   node counts. Compare like with like: use the synthetic bases for *scaling shape*
@@ -332,6 +335,9 @@ for **#22**: its premise is a design *too large to materialize*, and 1M does not
 16 GB desktop. The rkyv cache (#21) is worth **3.8×** at 100K and 2.9× at 1M.
 
 ### Where warm-load time goes (#237)
+
+This is the run that #237 was decided on, before the cache was read in place. What came of
+it is [below](#the-cache-read-in-place-2026-12-22-237).
 
 | basis | `access_unchecked` | `access_checked` | `cache_hit` | ⇒ validate | ⇒ deserialize + index |
 |---|--:|--:|--:|--:|--:|
@@ -453,13 +459,12 @@ Two things these rows do not show:
   holds for one trace as it is on disk. A new or changed trace is matched afresh, and a design
   opened from a filelist has no cache, so it is matched on every load and every trace swap.
 
-### What this means for the two open issues
+### What this means for #22 and #237
 
 - **#22** — trigger unmet at 1M. Keep open, but re-arm it on a design that actually exceeds
   RAM; the measured bottleneck is algorithmic (`cone()` fan-out), not storage.
-- **#237** (absorbed #155) — worth doing, worth scoping honestly: budget against
-  `deserialize` alone. Validation stays (ADR 0011), and the index-build term has since
-  shrunk on its own (#238, #304, below). The stronger argument is resident memory.
+- **#237** (absorbed #155) — [done](#the-cache-read-in-place-2026-12-22-237). As expected
+  here, the time saved is that of `deserialize` alone, and memory was the stronger argument.
 
 ### Index build, attributed (2026-08-16, #238)
 
@@ -577,7 +582,7 @@ was finished; it is now freed as soon as it is parsed.
 Two or more runs each, agreeing within 20 MB. Wall time did not change beyond the noise: both
 versions took 2.9–3.5 s for `svxprobe cache` and for an uncached load, with the same CPU time.
 The last row feeds a finished JSON buffer to the ingest step and does not run the harness. The
-`from_slice` scenario still reports 1,050 MB, because it holds the JSON itself. So does
+`from_slice` scenario reported 1,050 MB, because it held the JSON itself until #237. So did
 `cache_hit` (1,315 MB here), although a warm load in the app never reads the JSON: a plain
 warm `svxprobe ingest` peaked at 939 MB. To repeat the first row, delete the `.schemview_data/`
 directory beside the model and read the peak RSS of `svxprobe ingest <model.json>`.
@@ -597,6 +602,44 @@ generated 483 MB VCD (three runs each):
 
 These peaks include the pages of the VCD itself, which is memory-mapped while it is read. GHW
 was not timed.
+
+### The cache read in place (2026-12-22, #237)
+
+A design is now read from the rkyv archive itself, with no owned `Document` beside it. On a
+warm load the archive is the mapped cache file. For a design elaborated from a designlist it
+is in memory. Before and after on one 4-core Linux cloud VM, 1M nodes, two or three runs
+each, one process per run. Both versions were measured with the scenarios as they are now.
+
+| at 1M nodes | before | after |
+| --- | --: | --: |
+| **warm load** (`cache_hit`), wall | 597–623 ms | 332–363 ms |
+| own memory after it | 671 MB | **85 MB** |
+| resident set after it (rest: the mapped cache) | 674 MB | 517 MB |
+| peak RSS | 1,007 MB | 517 MB |
+| own memory after scripted navigation | 747 MB | 167 MB |
+| **designlist load** (`from_slice`), wall | 2.1–2.2 s | 2.6–2.8 s |
+| own memory after it | 684–686 MB | 763 MB |
+| peak RSS | 966 MB | 1,251 MB |
+| **cache build** (`prepare`), wall | 2.6 s | 2.7 s |
+| peak RSS | 1,082 MB | 983 MB |
+| cache file | 332 MB | 429 MB |
+
+- **A warm load is the gain.** `scope_graph`, `expand`, lookups, `cone_with` and the matcher
+  stay within the noise of before.
+- **A designlist load pays for it.** It holds the parsed document and the archive for a
+  moment, and keeps the archive. The step it adds is small beside the elaboration, which is
+  not part of these rows.
+- **The cache file is larger** because its offsets have 64 bits. With the default 32 an
+  archive ends at 2 GB, about 6 million nodes, and a design is now nothing but its archive.
+  The fields of a node that nothing reads (`symbol_key`, `drivers`, `loads`) are left out in
+  turn, which saves 72 MB of the 501 it would have been.
+- **On a network drive the cache is read into memory**, for the reason in
+  [ADR 0003](decisions/0003-storage-backend-for-parse-scalability.md). An earlier prototype,
+  with 32-bit offsets, put that at 391 MiB of own memory and 615–707 ms.
+
+**Older `cache_hit` rows say too much.** The scenario used to read the JSON just for its
+size and kept it: 376 MB at 1M, in every peak and end RSS above. It no longer does, and
+`from_slice` now frees the JSON as the app does.
 
 ## Handing the results over
 

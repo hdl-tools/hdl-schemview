@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub use source::Source;
 pub use startup::{StartupArgs, StartupError};
 use svxprobe_matcher::MatchOptions;
-use svxprobe_model::{Design, Dir, EnumMember, NameRef, NodeId, NodeKind};
+use svxprobe_model::{Design, Dir, EnumMember, NameRefView, NodeId, NodeKind, NodeView, Range};
 use svxprobe_schematic::{
     is_navigable_scope, module_of, pin_width, scope_graph, scope_graph_with, trace_graph, TraceStep,
 };
@@ -424,32 +424,27 @@ fn is_tree_scope(design: &Design, id: NodeId) -> bool {
 /// unnamed GenBlock children and stay visible.
 fn is_gen_array_container(design: &Design, id: NodeId) -> bool {
     design.node(id).is_some_and(|n| {
-        n.kind == NodeKind::GenBlock
-            && !n.name.is_empty()
-            && n.children.iter().any(|&c| {
+        n.kind() == NodeKind::GenBlock
+            && !n.name().is_empty()
+            && n.children().iter().any(|c| {
                 design
                     .node(c)
-                    .is_some_and(|k| k.kind == NodeKind::GenBlock && k.name.is_empty())
+                    .is_some_and(|k| k.kind() == NodeKind::GenBlock && k.name().is_empty())
             })
     })
 }
 
 /// The tree children of a scope: its structural-scope children, with each
 /// generate-array container replaced by its iteration scopes.
-fn tree_children(design: &Design, children: &[NodeId]) -> Vec<NodeId> {
+fn tree_children(design: &Design, node: NodeView<'_>) -> Vec<NodeId> {
     let mut out = Vec::new();
-    for &c in children {
+    for c in node.children().iter() {
         if !is_tree_scope(design, c) {
             continue;
         }
         if is_gen_array_container(design, c) {
             if let Some(cn) = design.node(c) {
-                out.extend(
-                    cn.children
-                        .iter()
-                        .copied()
-                        .filter(|&g| is_tree_scope(design, g)),
-                );
+                out.extend(cn.children().iter().filter(|&g| is_tree_scope(design, g)));
             }
         } else {
             out.push(c);
@@ -562,7 +557,7 @@ impl Session {
         // belt-and-braces against a *different* design coming back than the one
         // asked for; keep it, and surface whatever the harness said on stderr.
         anyhow::ensure!(
-            design.doc.design == top,
+            design.top() == top,
             "elaboration produced no design for top '{top}' — check the top module name \
              and the filelist. Harness output: {log}"
         );
@@ -596,8 +591,8 @@ impl Session {
             (Some(wave), None) => CrossProbe::build(design, wave, &opts),
         };
         let source = |path: &str| Arc::new(Source::new(src_root.as_ref(), path));
-        let files = &cross.design().doc.files;
-        let sources = files.iter().map(|f| (f.id, source(&f.path))).collect();
+        let files = cross.design().files();
+        let sources = files.map(|f| (f.id, source(f.path))).collect();
         Ok(Self {
             cross,
             wave,
@@ -646,7 +641,7 @@ impl Session {
     }
 
     pub fn design_top(&self) -> String {
-        self.cross.design().doc.design.clone()
+        self.cross.design().top().to_string()
     }
 
     pub fn scope_graph(&self, scope: &str) -> Option<SchematicGraph> {
@@ -707,18 +702,18 @@ impl Session {
             let Some(rn) = design.node(root) else {
                 continue;
             };
-            for &c in &rn.children {
+            for c in rn.children().iter() {
                 let Some(n) = design.node(c) else { continue };
-                if !is_signal_kind(n.kind) {
+                if !is_signal_kind(n.kind()) {
                     continue;
                 }
                 // Every port is two nodes at one path — the `Port` and its backing
                 // `Var` (the dual-node pattern `ingest` whitelists). One signal, one
                 // row: dedupe on the canonical path, which is what identifies it.
-                if !seen.insert(n.path.as_str()) {
+                if !seen.insert(n.path()) {
                     continue;
                 }
-                if let Some(e) = self.signal_entry(&n.path) {
+                if let Some(e) = self.signal_entry(n.path()) {
                     out.push(e);
                 }
             }
@@ -737,9 +732,9 @@ impl Session {
         let design = self.cross.design();
         let n = design.node(r.selection.anchor)?;
         Some(SignalEntry {
-            path: n.path.clone(),
-            name: n.name.clone(),
-            kind: n.kind,
+            path: n.path().to_string(),
+            name: n.name().to_string(),
+            kind: n.kind(),
             width: pin_width(design, n),
             in_trace: matches!(self.cross.to_wave(&r.selection), WaveTarget::Linked { .. }),
         })
@@ -748,7 +743,7 @@ impl Session {
     fn tree_node(&self, id: NodeId, depth: usize) -> Option<TreeNode> {
         let design = self.cross.design();
         let n = design.node(id)?;
-        let kids = tree_children(design, &n.children);
+        let kids = tree_children(design, n);
         let children = if depth > 0 {
             kids.iter()
                 .filter_map(|&c| self.tree_node(c, depth - 1))
@@ -757,8 +752,8 @@ impl Session {
             Vec::new()
         };
         Some(TreeNode {
-            label: n.path.rsplit('.').next().unwrap_or(&n.path).to_string(),
-            path: n.path.clone(),
+            label: n.path().rsplit('.').next().unwrap_or(n.path()).to_string(),
+            path: n.path().to_string(),
             module: module_of(design, n),
             expandable: !kids.is_empty(),
             children,
@@ -824,13 +819,11 @@ impl Session {
     pub fn source_files(&self) -> Vec<SourceFile> {
         self.cross
             .design()
-            .doc
-            .files
-            .iter()
+            .files()
             .map(|f| SourceFile {
                 id: f.id,
-                path: f.path.clone(),
-                language: f.language.clone(),
+                path: f.path.to_string(),
+                language: f.language.map(str::to_string),
             })
             .collect()
     }
@@ -843,8 +836,8 @@ impl Session {
     pub fn name_refs(&self, file: u32) -> Result<Vec<NameRefDto>> {
         let source = self.source(file)?;
         let text = source.text()?;
-        let refs = self.cross.design().name_refs_in_file(file).into_iter();
-        let dto = |r: &NameRef| {
+        let refs = self.cross.design().name_refs_in_file(file);
+        let dto = |r: NameRefView<'_>| {
             let (col, len) = text.columns(r.line, r.col, r.len)?;
             Some(NameRefDto {
                 line: r.line,
@@ -915,8 +908,8 @@ impl Session {
         let n = self.cross.design().node(id);
         NodeRef {
             id,
-            path: n.map(|n| n.path.clone()).unwrap_or_default(),
-            kind: n.map(|n| format!("{:?}", n.kind)).unwrap_or_default(),
+            path: n.map(|n| n.path().to_string()).unwrap_or_default(),
+            kind: n.map(|n| format!("{:?}", n.kind())).unwrap_or_default(),
         }
     }
 
@@ -937,51 +930,30 @@ impl Session {
     /// map (#159). A pure lookup off the model spine — `None` when the design carries no
     /// provenance or the RTL span isn't covered.
     fn mapped_source_loc(&self, rtl: &SourceLoc) -> Option<SourceLoc> {
-        let r = *self
+        let r = self
             .cross
             .design()
             .mapped_from_gen(rtl.file, rtl.offset as usize)?;
-        let path = self
-            .cross
-            .design()
-            .doc
-            .files
-            .iter()
-            .find(|f| f.id == r.file)
-            .map(|f| f.path.clone())
-            .unwrap_or_default();
-        Some(SourceLoc {
+        Some(self.source_loc_of(r))
+    }
+
+    fn source_loc_of(&self, r: Range) -> SourceLoc {
+        let file = self.cross.design().file(r.file);
+        SourceLoc {
             file: r.file,
-            path,
+            path: file.map(|f| f.path.to_string()).unwrap_or_default(),
             line: r.start.line,
             end_line: r.end.line,
             col: r.start.col,
             offset: r.start.offset,
             end_offset: r.end.offset,
-        })
+        }
     }
 
     fn source_loc(&self, sel: &Selection) -> Option<SourceLoc> {
         let st = self.cross.to_source(sel);
         let r = st.def.or(st.inst)?;
-        let path = self
-            .cross
-            .design()
-            .doc
-            .files
-            .iter()
-            .find(|f| f.id == r.file)
-            .map(|f| f.path.clone())
-            .unwrap_or_default();
-        Some(SourceLoc {
-            file: r.file,
-            path,
-            line: r.start.line,
-            end_line: r.end.line,
-            col: r.start.col,
-            offset: r.start.offset,
-            end_offset: r.end.offset,
-        })
+        Some(self.source_loc_of(r))
     }
 
     fn wave_link(&self, sel: &Selection) -> WaveLink {
@@ -1010,8 +982,8 @@ impl Session {
     /// The enum members for a node's declared type, when that type is an enum.
     fn enum_members(&self, node: NodeId) -> Option<Vec<EnumMember>> {
         let design = self.cross.design();
-        let type_ = design.node(node)?.type_.as_deref()?;
-        design.enum_for_type(type_).map(|e| e.members.clone())
+        let type_ = design.node(node)?.type_()?;
+        design.enum_for_type(type_).map(|e| e.members)
     }
 }
 

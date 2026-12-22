@@ -176,17 +176,17 @@ fn ingest(path: &str) -> Result<()> {
     let design = svxprobe_ingest::from_path(path)?;
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
     for n in design.nodes() {
-        *by_kind.entry(format!("{:?}", n.kind)).or_default() += 1;
+        *by_kind.entry(format!("{:?}", n.kind())).or_default() += 1;
     }
-    pln!("design:       {}", design.doc.design);
-    pln!("files:        {}", design.doc.files.len());
+    pln!("design:       {}", design.top());
+    pln!("files:        {}", design.files().len());
     pln!("nodes:        {}", design.nodes().len());
     pln!("unique paths: {}", design.path_count());
     for (k, v) in &by_kind {
         pln!("  {k:<10} {v}");
     }
-    if let Some(top) = design.nodes().iter().find(|n| n.kind == NodeKind::Instance) {
-        if let Some(r) = top.def_range {
+    if let Some(top) = design.nodes().find(|n| n.kind() == NodeKind::Instance) {
+        if let Some(r) = top.def_range() {
             let hits = design.nodes_at_source(r.file, r.start.offset as usize);
             pln!("src_index @ top def: {} node(s)", hits.len());
         }
@@ -359,12 +359,7 @@ fn graph_cmd(args: GraphArgs) -> Result<()> {
     }
     pln!("wires:  {}", graph.edges.len());
     for e in &graph.edges {
-        let p = |id| {
-            design
-                .node(id)
-                .map(|n: &svxprobe_model::Node| n.path.as_str())
-                .unwrap_or("?")
-        };
+        let p = |id| design.node(id).map(|n| n.path()).unwrap_or("?");
         pln!("  {} -> {}", p(e.source), p(e.target));
     }
     Ok(())
@@ -433,21 +428,15 @@ fn print_resolution(cp: &CrossProbe, r: &Resolution) {
     let node = d.node(anchor.anchor);
     pln!(
         "selection: {}  [{:?}]",
-        node.map(|n| n.path.as_str()).unwrap_or("?"),
-        node.map(|n| n.kind),
+        node.map(|n| n.path()).unwrap_or("?"),
+        node.map(|n| n.kind()),
     );
 
     // Source projection.
     let src = cp.to_source(anchor);
     match src.def.or(src.inst) {
         Some(rng) => {
-            let file = d
-                .doc
-                .files
-                .iter()
-                .find(|f| f.id == rng.file)
-                .map(|f| f.path.as_str())
-                .unwrap_or("?");
+            let file = d.file(rng.file).map(|f| f.path).unwrap_or("?");
             pln!(
                 "  source:  {}:{}:{}  (offset {})",
                 file,
@@ -469,10 +458,7 @@ fn print_resolution(cp: &CrossProbe, r: &Resolution) {
     if !r.alternatives.is_empty() {
         pln!("alternatives (picker):");
         for &alt in &r.alternatives {
-            pln!(
-                "  - {}",
-                d.node(alt).map(|n| n.path.as_str()).unwrap_or("?")
-            );
+            pln!("  - {}", d.node(alt).map(|n| n.path()).unwrap_or("?"));
         }
     }
 }
@@ -513,18 +499,16 @@ fn parse_offset(design: &Design, spec: &str) -> Result<(u32, usize)> {
 /// Find a file in the model by exact path, basename, or suffix.
 fn file_entry(design: &Design, name: &str) -> Result<(u32, String)> {
     design
-        .doc
-        .files
-        .iter()
+        .files()
         .find(|f| {
             f.path == name
                 || f.path.ends_with(&format!("/{name}"))
-                || Path::new(&f.path)
+                || Path::new(f.path)
                     .file_name()
                     .map(|b| b == name)
                     .unwrap_or(false)
         })
-        .map(|f| (f.id, f.path.clone()))
+        .map(|f| (f.id, f.path.to_string()))
         .with_context(|| format!("no source file matching '{name}' in the model"))
 }
 

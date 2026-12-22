@@ -81,7 +81,7 @@ jobs:
         # case, which would fail here on a cold registry cache.
         run: ./target/release/collect --online --out "$GITHUB_WORKSPACE/scale-bench-metrics.md"
       # The metrics file is the artifact worth keeping — the numbers that gate
-      # the #22 (redb-vs-SQLite) and #155 (zero-copy) decisions.
+      # the #22 (redb-vs-SQLite) decision.
       - name: Upload metrics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

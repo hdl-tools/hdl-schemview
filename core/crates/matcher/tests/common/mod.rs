@@ -82,7 +82,7 @@ pub fn links(design: &Design, names: &[&str]) -> Vec<Option<String>> {
     (0..names.len() as u64)
         .map(|i| {
             let id = design.wave_index.node_of(WaveSignalRef(i))?;
-            Some(design.node(id)?.path.clone())
+            Some(design.node(id)?.path().to_string())
         })
         .collect()
 }
@@ -127,7 +127,7 @@ pub fn vcd_links(
             let id = design.wave_index.node_of(WaveSignalRef(s.var_ref.into()));
             (
                 s.full_name,
-                id.map(|id| design.node(id).unwrap().path.clone()),
+                id.map(|id| design.node(id).unwrap().path().to_string()),
             )
         })
         .collect();

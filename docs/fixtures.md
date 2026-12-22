@@ -113,7 +113,8 @@ the same change regenerates every golden: `picorv32_soc`, `hls_min`, `gen_loops`
 `macro_calls`. The diff must show that field and nothing else, `schema_version` stays `1`, and
 a model without the field must still load. `def_name` and `bit_width` came in this way (#346).
 
-A new field also changes the layout of the load cache, so `ingest`'s `RKYV_FORMAT_VERSION`
+A new field needs an accessor ([data-model.md](data-model.md#design-and-document)), and
+changes the layout of the load cache, so `ingest`'s `RKYV_FORMAT_VERSION`
 goes up. The wave-index cache holds only links between nodes and trace signals, and stays as
 it is unless node ids or the matcher change.
 

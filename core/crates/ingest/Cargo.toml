@@ -11,3 +11,6 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 rkyv = { workspace = true }
 memmap2 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

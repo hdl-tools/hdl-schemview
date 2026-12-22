@@ -12,7 +12,7 @@ fn golden() -> PathBuf {
 #[test]
 fn ingests_committed_golden() {
     let design = svxprobe_ingest::from_path(golden()).expect("ingest golden");
-    assert_eq!(design.doc.design, "picorv32_soc");
+    assert_eq!(design.top(), "picorv32_soc");
 
     // The generate wrapper expands to two lanes; both must be present.
     assert!(!design.nodes_at_path("picorv32_soc.g_lane[0]").is_empty());
@@ -30,8 +30,8 @@ fn ingests_committed_golden() {
         .is_empty());
 
     // Source reverse index is populated.
-    let top = &design.nodes()[0];
-    let r = top.def_range.expect("top has a def_range");
+    let top = design.node(0).expect("a top node");
+    let r = top.def_range().expect("top has a def_range");
     assert!(!design
         .nodes_at_source(r.file, r.start.offset as usize)
         .is_empty());
@@ -46,21 +46,20 @@ fn golden_edges_carry_bit_select() {
         .nodes_at_path("picorv32_soc.core_trap")
         .iter()
         .copied()
-        .find(|&id| design.node(id).is_some_and(|n| n.kind == NodeKind::Var))
+        .find(|&id| design.node(id).is_some_and(|n| n.kind() == NodeKind::Var))
         .expect("core_trap var node");
 
     let selects: std::collections::HashSet<Option<&str>> = design
         .edges()
-        .iter()
         .filter(|e| e.endpoint == ct)
-        .map(|e| e.select.as_deref())
+        .map(|e| e.select)
         .collect();
 
     assert!(selects.contains(&Some("[0]")), "missing [0]: {selects:?}");
     assert!(selects.contains(&Some("[1]")), "missing [1]: {selects:?}");
     // A non-indexed connection deserializes to None.
     assert!(
-        design.edges().iter().any(|e| e.select.is_none()),
+        design.edges().any(|e| e.select.is_none()),
         "expected some scalar edges with no select"
     );
 }

@@ -51,6 +51,10 @@ spans), `wave_index` (trace signal → node, and the signal a node shows), and t
 `gen_map_index` / `src_map_index` (HLS C↔RTL provenance) and `name_ref_index`
 (identifier occurrences).
 
+`Design` holds the document as an rkyv archive and hands out views into it (`NodeView`,
+`EdgeView`, `FileView`, `NameRefView`), which are as cheap to copy as a reference and return
+plain Rust types. `store.rs` has the memory behind them and all of the crate's `unsafe` code.
+
 `name_ref_index` is deliberately **not** merged into `src_index`: a usage span is finer
 than the declaration enclosing it, so merging would change every narrowest-covering-node
 result. Shapes are in [data-model.md](data-model.md).
@@ -66,21 +70,26 @@ Two on-disk caches live under `<model dir>/.schemview_data/`:
 
 | Cache | File | Header (staleness key) | Effect |
 | --- | --- | --- | --- |
-| Load cache | `<model>.rkyv` | `RKYV_FORMAT_VERSION` + `schema_version` + source `len`/`mtime_ns` | A fresh hit mmaps, bytecheck-validates and deserializes an owned `Document`, skipping the JSON parse (~3.8× faster load at 100K nodes) |
+| Load cache | `<model>.rkyv` | `RKYV_FORMAT_VERSION` + `schema_version` + source `len`/`mtime_ns` | A fresh hit mmaps and bytecheck-validates the archive, and the `Design` reads it in place, skipping the JSON parse. Bump the version for any change to the archived types |
 | Wave-index cache | `<model>.<trace>.waveidx.rkyv` | `WAVE_INDEX_FORMAT_VERSION` + both files' `len`/`mtime_ns` + a `MatchOptions` hash | A warm launch skips the matcher pass entirely. Bump the version when the matcher links signals differently, not only when the layout changes |
 
 Any miss, staleness or corruption falls back to the JSON path and rewrites the cache.
-Each write goes to a temporary file of its own, which is then renamed: two windows may load
+Each write goes to a new temporary file with a random name, then renamed: two windows may load
 the same files at once, and neither waits for the other.
-`build_cache` / `svxprobe cache` pre-warm it. The load cache is Option A of
-[ADR 0003](decisions/0003-storage-backend-for-parse-scalability.md) — an owned
-deserialize, *not* zero-copy.
+`build_cache` / `svxprobe cache` pre-warm it.
+
+A design keeps its load cache mapped for as long as it is open (#237). The rename is what
+makes that safe: the mapping stays on the file it was made from. That holds on a local disk
+only, so on a network drive, or one whose kind can't be told, `local.rs` has the file read
+into memory. Windows can refuse to replace a mapped file. The load then goes on without a
+cache, and a later one writes it. Why, and what is left:
+[ADR 0003](decisions/0003-storage-backend-for-parse-scalability.md).
 
 `access_cache_checked` / `access_cache_unchecked` are **benchmark-only measurement
 hooks**, not load paths: they stop after the mmap and header check (with and without
 bytecheck) and return archived `(nodes, edges)` counts, never a `Design`. They exist so
-`scale-bench` can price the `deserialize` step that a true zero-copy read-back would
-remove, separately from the validation it would keep. The `unchecked` one is `unsafe`.
+`scale-bench` can tell the validation in a warm load from the index build. The `unchecked`
+one is `unsafe`.
 
 ### `wave` — `svxprobe-wave`
 

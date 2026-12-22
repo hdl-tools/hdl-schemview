@@ -24,7 +24,7 @@ unchecked load path, no header change, no `RKYV_FORMAT_VERSION` bump.
 
 Two consequences:
 
-- **#237 is unblocked, with the smaller budget:** a zero-copy read would save deserialize
+- **#237 is unblocked, with the smaller budget** (since built, see ADR 0003): a zero-copy read would save deserialize
   only, never validation. Its stronger argument is resident memory, not load time.
 - **The 294 ms below is machine-dependent.** It came from a different machine and is ~8x
   this one. It was not re-measured there, so if bytecheck ever dominates a real load,

@@ -166,11 +166,11 @@ fn scope_node<'d>(design: &'d Design, path: &str) -> Option<&'d str> {
     nodes
         .find(|n| {
             matches!(
-                n.kind,
+                n.kind(),
                 NodeKind::Instance | NodeKind::GenBlock | NodeKind::Interface
             )
         })
-        .map(|n| n.path.as_str())
+        .map(|n| n.path())
 }
 
 /// Trace path → the model path of the local it stands for.
@@ -200,7 +200,7 @@ pub(crate) fn pair_locals<'d>(
 
     // A design with such a name of its own: its block, or a struct, would look like
     // Verilator's.
-    if design.nodes().iter().any(|node| in_block(&node.path)) {
+    if design.nodes().any(|node| in_block(node.path())) {
         return HashMap::new();
     }
 
@@ -208,23 +208,23 @@ pub(crate) fn pair_locals<'d>(
     let mut modelled: HashMap<Key<'d>, Vec<&'d str>> = HashMap::new();
     for node in design.nodes() {
         if !matches!(
-            node.kind,
+            node.kind(),
             NodeKind::Var | NodeKind::Memory | NodeKind::Param
         ) {
             continue;
         }
-        let Some(scope) = node.parent.and_then(|id| design.node(id)) else {
+        let Some(scope) = node.parent().and_then(|id| design.node(id)) else {
             continue;
         };
-        let scope = scope.path.as_str();
-        let below = node.path.strip_prefix(scope);
+        let scope = scope.path();
+        let below = node.path().strip_prefix(scope);
         let Some(below) = below.and_then(|p| p.strip_prefix('.')) else {
             continue;
         };
         // The scope's own signals are in no block.
-        if below.contains('.') && scopes.contains(scope) && !taken.contains(&node.id) {
+        if below.contains('.') && scopes.contains(scope) && !taken.contains(&node.id()) {
             let key = (scope, labels(below, is_model_block));
-            modelled.entry(key).or_default().push(&node.path);
+            modelled.entry(key).or_default().push(node.path());
         }
     }
 

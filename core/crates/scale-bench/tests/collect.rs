@@ -40,7 +40,7 @@ fn record(json: &str) -> Record {
 
 fn load_row(basis: &str, mode: &str, wall_ms: &str) -> Record {
     record(&format!(
-        r#"{{"nodes":100001,"edges":120000,"json_mb":57.1234,"wall_ms":{wall_ms},"peak_rss_mb":512.5000,"end_rss_mb":480.2500,"basis":"{basis}","mode":"{mode}"}}"#
+        r#"{{"nodes":100001,"edges":120000,"json_mb":57.1234,"wall_ms":{wall_ms},"peak_rss_mb":512.5000,"end_rss_mb":480.2500,"end_own_mb":90.7500,"basis":"{basis}","mode":"{mode}"}}"#
     ))
 }
 
@@ -75,10 +75,10 @@ fn sections_appear_in_the_documented_order() {
 fn column_headers_match_the_python_renderer_verbatim() {
     let text = rendered(&[], &Notes::default());
     for header in [
-        "| basis | mode | nodes | edges | json MB | cache MB | wall ms | peak RSS MB | end RSS MB | note |",
-        "|---|---|--:|--:|--:|--:|--:|--:|--:|---|",
-        "| basis | from_slice ms | cache_hit ms | access_checked ms | access_unchecked ms | validate ms | deserialize+index ms | cache_hit peak RSS MB | access peak RSS MB |",
-        "| basis | load ms | RSS after load MB | peak RSS MB | scope_graph p50/p95 us | expand p50/p95 us | path p95 us | source p95 us | cone ms | cone nodes | cone_with ms | cone_with boxes | truncated | hot fanout |",
+        "| basis | mode | nodes | edges | json MB | cache MB | wall ms | peak RSS MB | end RSS MB | of which own MB | note |",
+        "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|---|",
+        "| basis | from_slice ms | cache_hit ms | access_checked ms | access_unchecked ms | validate ms | index ms | cache_hit peak RSS MB | access peak RSS MB |",
+        "| basis | load ms | RSS after load MB | of which own MB | peak RSS MB | scope_graph p50/p95 us | expand p50/p95 us | path p95 us | source p95 us | cone ms | cone nodes | cone_with ms | cone_with boxes | truncated | hot fanout |",
         "| basis | signals | wall ms | peak RSS MB | hit % | note |",
         "|---|--:|--:|--:|--:|---|",
     ] {
@@ -100,7 +100,7 @@ fn counts_stay_ungrouped_while_measurements_get_two_decimals() {
         .expect("the load row is rendered");
     assert_eq!(
         row,
-        "| 100K | from_slice | 100001 | 120000 | 57.12 | - | 1,432.00 | 512.50 | 480.25 |  |"
+        "| 100K | from_slice | 100001 | 120000 | 57.12 | - | 1,432.00 | 512.50 | 480.25 | 90.75 |  |"
     );
 }
 
@@ -137,7 +137,7 @@ fn derived_columns_are_the_two_documented_subtractions() {
         .lines()
         .find(|l| l.starts_with("| 100K | 570.00 |"))
         .expect("the derived row is rendered");
-    // validate = access_checked - access_unchecked; deserialize+index =
+    // validate = access_checked - access_unchecked; index =
     // cache_hit - access_checked.
     assert!(row.contains("| 30.00 | 110.00 |"), "unexpected row: {row}");
 }
@@ -180,7 +180,7 @@ fn a_failed_load_row_carries_the_reason_and_the_exit_code() {
     let text = rendered(std::slice::from_ref(&rec), &Notes::default());
     assert!(
         text.contains(
-            "| 1M | cache_hit | - | - | - | - | 4,200.00 | - | - | **FAILED** - killed |"
+            "| 1M | cache_hit | - | - | - | - | 4,200.00 | - | - | - | **FAILED** - killed |"
         ),
         "unexpected load row:\n{text}"
     );
@@ -200,7 +200,7 @@ fn a_failed_nav_row_keeps_the_tables_arity() {
         .expect("the nav failure row is rendered");
     assert_eq!(
         row,
-        "| 1M | **FAILED** - out of memory | | | | | | | | | | | | |"
+        "| 1M | **FAILED** - out of memory | | | | | | | | | | | | | |"
     );
 }
 

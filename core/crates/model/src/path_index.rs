@@ -4,7 +4,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
-use crate::{Node, NodeId};
+use crate::{ArchivedNode, NodeId};
 
 /// One open-addressing slot: where a path's group lies in [`PathIndex::values`], and
 /// enough of the path's hash to reject almost every mismatch without touching a node.
@@ -20,7 +20,7 @@ struct Slot {
 ///
 /// Was a `HashMap<String, Vec<NodeId>>`, the largest term in index build: it cloned
 /// every path and allocated a `Vec` per path. This stores no strings at all. Paths
-/// stay in `Document::nodes`, and a slot finds its path through its group's first
+/// stay in the document's nodes, and a slot finds its path through its group's first
 /// node; the groups themselves are one flat array.
 ///
 /// Because paths are resolved through the nodes, every lookup must be given the same
@@ -44,7 +44,7 @@ pub(crate) struct PathIndex {
 impl PathIndex {
     /// Build from the node list, relying on the model-wide invariant that a node's id
     /// is its position (ingest rejects a document that breaks it).
-    pub(crate) fn build(nodes: &[Node]) -> Self {
+    pub(crate) fn build(nodes: &[ArchivedNode]) -> Self {
         let hasher = RandomState::new();
         let capacity = (nodes.len() * 2).next_power_of_two();
 
@@ -63,7 +63,7 @@ impl PathIndex {
                     firsts.push(i as NodeId);
                 }
                 let first = firsts[slot.start as usize] as usize;
-                if slot.tag == tag && nodes[first].path == node.path {
+                if slot.tag == tag && nodes[first].path.as_str() == node.path.as_str() {
                     slot.len += 1;
                     break slot.start;
                 }
@@ -99,7 +99,7 @@ impl PathIndex {
 
     /// Ids of the nodes at exactly `path`, ascending; empty when there are none.
     /// `nodes` must be the slice this index was built from.
-    pub(crate) fn get(&self, nodes: &[Node], path: &str) -> &[NodeId] {
+    pub(crate) fn get(&self, nodes: &[ArchivedNode], path: &str) -> &[NodeId] {
         let (tag, mut at) = locate(&self.hasher, path, self.slots.len());
         loop {
             let slot = self.slots[at];
@@ -109,7 +109,7 @@ impl PathIndex {
             if slot.tag == tag {
                 let start = slot.start as usize;
                 let group = &self.values[start..start + slot.len as usize];
-                if nodes[group[0] as usize].path == path {
+                if nodes[group[0] as usize].path.as_str() == path {
                     return group;
                 }
             }

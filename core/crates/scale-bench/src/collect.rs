@@ -235,7 +235,7 @@ fn bases_in_order(records: &[Record]) -> Vec<&str> {
 /// than locale-dependent so a run in another locale stays comparable to the
 /// numbers already published in `docs/benchmarking.md` §Findings.
 ///
-/// The sign leads: the derived `validate` / `deserialize+index` columns are
+/// The sign leads: the derived `validate` / `index` columns are
 /// subtractions and can legitimately come out negative on a noisy run.
 pub fn thousands(value: f64) -> String {
     let negative = value.is_sign_negative() && value != 0.0;
@@ -705,16 +705,16 @@ pub fn render(env: &EnvFacts, records: &[Record], notes: &Notes) -> String {
     out.push(String::new());
     out.push(
         "| basis | mode | nodes | edges | json MB | cache MB | wall ms \
-         | peak RSS MB | end RSS MB | note |"
+         | peak RSS MB | end RSS MB | of which own MB | note |"
             .into(),
     );
-    out.push("|---|---|--:|--:|--:|--:|--:|--:|--:|---|".into());
+    out.push("|---|---|--:|--:|--:|--:|--:|--:|--:|--:|---|".into());
     for r in records
         .iter()
         .filter(|r| scenario::LOAD_MODES.contains(&r.mode()))
     {
         out.push(format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             r.basis(),
             r.mode(),
             r.cell("nodes"),
@@ -724,6 +724,7 @@ pub fn render(env: &EnvFacts, records: &[Record], notes: &Notes) -> String {
             r.cell("wall_ms"),
             r.cell("peak_rss_mb"),
             r.cell("end_rss_mb"),
+            r.cell("end_own_mb"),
             note_for(r),
         ));
     }
@@ -732,15 +733,15 @@ pub fn render(env: &EnvFacts, records: &[Record], notes: &Notes) -> String {
     out.push("### Derived: where warm-load time goes (#155)".into());
     out.push(String::new());
     out.push(
-        "`cache_hit` = mmap + validating access + **deserialize** + index build. \
-         `access_checked` stops after validation; `access_unchecked` skips validation too. \
-         A true zero-copy read-back removes the deserialize step but still needs the indices."
+        "`cache_hit` = mmap + validating access + index build. `access_checked` stops after \
+         validation; `access_unchecked` skips validation too. The rest of the resident set \
+         beside a process's own memory is mapped files, which the system can drop and read again."
             .into(),
     );
     out.push(String::new());
     out.push(
         "| basis | from_slice ms | cache_hit ms | access_checked ms | access_unchecked ms \
-         | validate ms | deserialize+index ms | cache_hit peak RSS MB | access peak RSS MB |"
+         | validate ms | index ms | cache_hit peak RSS MB | access peak RSS MB |"
             .into(),
     );
     out.push("|---|--:|--:|--:|--:|--:|--:|--:|--:|".into());
@@ -769,28 +770,29 @@ pub fn render(env: &EnvFacts, records: &[Record], notes: &Notes) -> String {
     // `cone_with` is #244's capped rebuild on the same seed, so the cliff and the
     // level-of-detail answer to it read off one row.
     out.push(
-        "| basis | load ms | RSS after load MB | peak RSS MB | scope_graph p50/p95 us \
+        "| basis | load ms | RSS after load MB | of which own MB | peak RSS MB | scope_graph p50/p95 us \
          | expand p50/p95 us | path p95 us | source p95 us | cone ms | cone nodes \
          | cone_with ms | cone_with boxes | truncated | hot fanout |"
             .into(),
     );
-    out.push("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|".into());
+    out.push("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|".into());
     for r in records.iter().filter(|r| r.mode() == "nav") {
         if !r.ok() {
             // The error takes the `load ms` column and the rest stay empty, so
             // the row keeps the table's arity.
             out.push(format!(
-                "| {} | **FAILED** - {} | | | | | | | | | | | | |",
+                "| {} | **FAILED** - {} | | | | | | | | | | | | | |",
                 r.basis(),
                 r.error()
             ));
             continue;
         }
         out.push(format!(
-            "| {} | {} | {} | {} | {} / {} | {} / {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} / {} | {} / {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             r.basis(),
             r.cell("load_ms"),
             r.cell("rss_after_load_mb"),
+            r.cell("own_after_load_mb"),
             r.cell("peak_rss_mb"),
             r.cell("scope_graph_p50_us"),
             r.cell("scope_graph_p95_us"),
