@@ -104,13 +104,14 @@ rustPlatform.buildRustPackage {
   '';
 
   # Bake the harness in, so `nix shell .#hdl-schemview-app` can elaborate RTL
-  # rather than only open a pre-built hierarchy.json. `--set` on the env var
+  # rather than only open a pre-built hierarchy.json. `--set-default` on the env var
   # rather than `--prefix PATH`: HARNESS_ENV is the app's documented first-choice
   # lookup (core/crates/gui/src/lib.rs), it is one store path instead of a whole
   # bin/, and it does not leak a python env into every subprocess the app spawns.
-  # The user can still override it, and the PATH rung keeps working.
+  # `-default` so the user can still override it; setting it empty falls through to
+  # the PATH lookup.
   preFixup = ''
-    gappsWrapperArgs+=(--set SVXPROBE_ELABORATE "${svxprobe-elaborate}/bin/svxprobe-elaborate")
+    gappsWrapperArgs+=(--set-default SVXPROBE_ELABORATE "${svxprobe-elaborate}/bin/svxprobe-elaborate")
   '';
 
   desktopItems = [
