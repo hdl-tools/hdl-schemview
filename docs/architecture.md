@@ -67,7 +67,7 @@ Two on-disk caches live under `<model dir>/.schemview_data/`:
 | Cache | File | Header (staleness key) | Effect |
 | --- | --- | --- | --- |
 | Load cache | `<model>.rkyv` | `RKYV_FORMAT_VERSION` + `schema_version` + source `len`/`mtime_ns` | A fresh hit mmaps, bytecheck-validates and deserializes an owned `Document`, skipping the JSON parse (~3.8× faster load at 100K nodes) |
-| Wave-index cache | `<model>.<trace>.waveidx.rkyv` | `WAVE_INDEX_FORMAT_VERSION` + both files' `len`/`mtime_ns` + a `MatchOptions` hash | A warm launch skips the matcher pass entirely |
+| Wave-index cache | `<model>.<trace>.waveidx.rkyv` | `WAVE_INDEX_FORMAT_VERSION` + both files' `len`/`mtime_ns` + a `MatchOptions` hash | A warm launch skips the matcher pass entirely. Bump the version when the matcher links signals differently, not only when the layout changes |
 
 Any miss, staleness or corruption falls back to the JSON path and rewrites the cache.
 `build_cache` / `svxprobe cache` pre-warm it. The load cache is Option A of
@@ -89,6 +89,15 @@ per-signal.
 
 The canonical-path matcher that links model nodes to trace signals. **A ≥95% hit-rate on
 the committed fixture is a hard PR gate** — see [fixtures.md](fixtures.md).
+
+- **A path is looked up as the trace wrote it first.** The model and the pinned Verilator
+  both keep unnamed generate levels (`genblkN`), so most need no rule at all.
+- **`genblk.rs` pairs the rest** (`GenBlockFlatten`): traces of a simulator that drops the
+  level, and the extra level Verilator adds for the inner block of `if (A) if (B) begin`.
+  It links only when exactly one model path differs in those levels alone, and never to a
+  node that another trace signal names exactly. One case stays wrong, because the names
+  coincide: in `if (A) if (B) begin … if (C) begin`, Verilator's path for a signal of the
+  middle block is the model's path for a same-named signal of the innermost one.
 
 ### `xprobe` — `svxprobe-xprobe`
 
