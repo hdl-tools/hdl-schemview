@@ -10,8 +10,10 @@ canvas 2D. TS is strict (`strict`, `noUnusedLocals`, `noUnusedParameters`); ther
 ESLint or Prettier, so match the surrounding style by hand.
 
 Vitest's default environment is `node` (DOM-free). The suites that need a DOM
-(`tree.test.ts`, `srcoffset.test.ts`) opt into `happy-dom` with a per-file
-`// @vitest-environment` docblock, so every other suite stays fast.
+(`tree.test.ts`, `srcoffset.test.ts`, `main.test.ts`) opt into `happy-dom` with a per-file
+`// @vitest-environment` docblock, so every other suite stays fast. `main.test.ts` boots the
+real `main.ts` against `index.html` with only `api` faked, for wiring that no pure module
+holds.
 
 ## Layout and tabs
 
@@ -335,6 +337,14 @@ offset is no longer the column. `srcoffset.ts` `lineColumn(lineDiv, node, offset
 sums the text length of the tokens before the caret's (skipping the `.ln` gutter) to
 recover the true column, keeping `lineStarts[line] + column` — the offset the source
 cross-probe resolves through — correct.
+
+**Source state is per design.** File numbers are reused between designs, so once the
+backend has swapped designs, `load()` calls `resetDesignState`: it empties `state.source`,
+both panes and their click contexts, the pickers, the selection and the trace steps. It also
+bumps `designGen`, which a source fetch or source right-click checks after each `await`, so
+an answer that belongs to the replaced design is dropped. A **failed** load resets nothing:
+the backend replaces its session only on success, so the old design is still the one being
+queried.
 
 **Highlighting is by line number, not byte offset.** `SourceLoc` carries `line` and
 `end_line`, and `highlightLineRange` lights `line..=end_line`, so Show-in-source lands on

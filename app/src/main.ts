@@ -425,6 +425,31 @@ function syncLoadMode() {
     $(id).classList.toggle("hidden", !filelist);
 }
 
+// Bumped when a new design replaces the loaded one, so a source fetch or probe still in
+// flight for the old design can't land in the new one (#325). Same token pattern as
+// traceGen / schemGen.
+let designGen = 0;
+
+// Drop what describes the design just replaced (#325). File numbers and node ids are
+// reused between designs, so anything kept here would silently pair old text with the new
+// model. Called only once the backend has swapped designs: a failed load leaves the old
+// session serving, and the panes must keep matching it.
+function resetDesignState() {
+  designGen++;
+  state.source.clear();
+  state.sourceView = null;
+  for (const pane of [RTL_PANE, CSRC_PANE]) {
+    $(pane.hostId).innerHTML = "";
+    pane.setCtx(null);
+  }
+  $("csrc-file").innerHTML = "";
+  $("picker").style.display = "none";
+  closeContextMenu();
+  state.selected = null;
+  traceSteps = [];
+  traceGen++; // supersede a trace fetch still in flight
+}
+
 async function load() {
   const model = (($("model") as HTMLInputElement).value || "").trim();
   const trace = (($("trace") as HTMLInputElement).value || "").trim();
@@ -477,6 +502,7 @@ async function load() {
       // Capture the load so a waveform pop-out can load its own session (#170).
       state.loaded = { mode: "model", model, trace, excluded, srcRoot };
     }
+    resetDesignState();
     log("info", `loaded ${top}`);
     state.stack = [];
     viewCache.clear();
@@ -3384,6 +3410,7 @@ async function appendResolved(resp: ProbeResponse) {
 // list any ambiguous alternatives. Waveform display is now an explicit, additive
 // action (the menu's "Append to waveform"), so it is no longer touched here.
 async function showInSource(resp: ProbeResponse) {
+  const gen = designGen;
   // Route each location to the pane matching its file language (#159): the RTL node's
   // location → the Source pane, its mapped C/C++ counterpart → the C source pane. The
   // backend puts the RTL loc in `source` and its C counterpart in `mapped_source`, but
@@ -3399,6 +3426,7 @@ async function showInSource(resp: ProbeResponse) {
     } catch (e) {
       log("warn", `source unavailable: ${e}`);
     }
+    if (gen !== designGen) return; // a load overtook this jump
   }
   if (c) {
     revealCTab();
@@ -3408,6 +3436,7 @@ async function showInSource(resp: ProbeResponse) {
     } catch (e) {
       log("warn", `C source unavailable: ${e}`);
     }
+    if (gen !== designGen) return;
     if (!rtl) activateTab("csrc-pane"); // a C-only probe → show the C pane
   }
   renderPicker(resp);
@@ -3420,7 +3449,7 @@ interface SourcePane {
   /** Whether to overlay model-driven name coloring (#225). The C/C++ pane is lexical
    *  only — the model never parses C, so it carries no name refs (ADR 0006). */
   semantic: boolean;
-  setCtx: (ctx: { file: number; lineStarts: number[] }) => void;
+  setCtx: (ctx: { file: number; lineStarts: number[] } | null) => void;
 }
 const RTL_PANE: SourcePane = {
   hostId: "source",
@@ -3435,11 +3464,14 @@ const CSRC_PANE: SourcePane = {
 
 // Render a source file's lines into `pane`, highlighting `line..=endLine`. File ids are
 // unique design-wide, so the `state.source` cache holds both RTL and C files with no
-// collision; only the host + click-context differ between the two panes.
+// collision; only the host + click-context differ between the two panes. They are *not*
+// unique across designs, so a render whose fetch a load overtook is dropped (#325).
 async function renderSourceInto(pane: SourcePane, file: number, line: number, endLine?: number) {
+  const gen = designGen;
   let cached = state.source.get(file);
   if (!cached) {
     const text = await api.sourceText(file);
+    if (gen !== designGen) return;
     const lines = text.split(/\r\n|\r|\n/);
     // Byte offset of each line start, read from the RAW text (a CRLF terminator counts
     // as its true two bytes). Only the source-click path (`offsetAt`) uses these now —
@@ -3457,6 +3489,7 @@ async function renderSourceInto(pane: SourcePane, file: number, line: number, en
   // --name-refs. A failure degrades to lexical rendering — never blocks the source.
   if (pane.semantic && cached.nameRefs === undefined) {
     cached.nameRefs = await api.nameRefs(file).catch(() => []);
+    if (gen !== designGen) return;
   }
   const { lines, lineStarts } = cached;
   pane.setCtx({ file, lineStarts });
@@ -4441,15 +4474,18 @@ async function onSourceContextMenu(ev: MouseEvent) {
   ev.preventDefault();
   const offset = sourceOffsetAt(sourceCtx, ev.clientX, ev.clientY);
   if (offset == null || !sourceCtx) return;
+  const gen = designGen;
   const resp = await api.probeSource(sourceCtx.file, offset, context());
   if (!resp) return; // nothing resolvable at this position
+  const waveItem = await appendWaveItem(resp);
+  if (gen !== designGen) return; // probed at an offset in the replaced design's text
   openContextMenu(ev.clientX, ev.clientY, [
     {
       label: "Show in schematic",
       enabled: true,
       onClick: () => void publish(crossProbeSelection(resp, ["schematic"])),
     },
-    await appendWaveItem(resp),
+    waveItem,
   ]);
 }
 
@@ -4462,8 +4498,9 @@ async function onCSourceClick(ev: MouseEvent) {
   if (!window.getSelection()?.isCollapsed) return;
   const offset = sourceOffsetAt(csrcCtx, ev.clientX, ev.clientY);
   if (offset == null || !csrcCtx) return;
+  const gen = designGen;
   const resp = await api.probeSource(csrcCtx.file, offset, context());
-  if (resp) await showInSource(resp);
+  if (resp && gen === designGen) await showInSource(resp);
 }
 
 // Right-click a C line: same cross-probe menu as the RTL pane (Show in schematic /
@@ -4472,15 +4509,18 @@ async function onCSourceContextMenu(ev: MouseEvent) {
   ev.preventDefault();
   const offset = sourceOffsetAt(csrcCtx, ev.clientX, ev.clientY);
   if (offset == null || !csrcCtx) return;
+  const gen = designGen;
   const resp = await api.probeSource(csrcCtx.file, offset, context());
   if (!resp) return;
+  const waveItem = await appendWaveItem(resp);
+  if (gen !== designGen) return;
   openContextMenu(ev.clientX, ev.clientY, [
     {
       label: "Show in schematic",
       enabled: true,
       onClick: () => void publish(crossProbeSelection(resp, ["schematic"])),
     },
-    await appendWaveItem(resp),
+    waveItem,
   ]);
 }
 
@@ -4524,7 +4564,11 @@ async function initCSources(sid?: string) {
       sel.appendChild(opt);
     }
   }
-  if (cSources.length === 0) return; // pure-RTL design: no C pane
+  if (cSources.length === 0) {
+    // Pure-RTL design: no C pane. Don't leave the user on it with its tab gone (#325).
+    if ($("csrc-pane").classList.contains("active")) hideTab("csrc-pane", "source-pane");
+    return;
+  }
   revealCTab();
   try {
     await renderSourceInto(CSRC_PANE, cSources[0].id, 1);
