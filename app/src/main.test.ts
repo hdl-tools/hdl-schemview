@@ -539,6 +539,7 @@ describe("loading another trace under the lanes (#343)", () => {
     useSignals();
     await load();
     for (const path of ["top.bus.valid", "top.bus", "top.state"]) await pick(path);
+    await frame(); // draws the values
   });
 
   it("keeps a signal added meanwhile", async () => {
@@ -1171,8 +1172,10 @@ describe("acting while a load or a trace swap runs (#337)", () => {
       swap.resolve();
     };
   };
-  const swapped = () =>
-    vi.waitFor(() => expect($("status-log").textContent).toContain("loaded trace"));
+  const swapped = async () => {
+    await vi.waitFor(() => expect($("status-log").textContent).toContain("loaded trace"));
+    await frame(); // draws the values
+  };
 
   describe("with a lane", () => {
     beforeEach(async () => {
