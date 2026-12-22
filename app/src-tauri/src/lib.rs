@@ -257,21 +257,6 @@ async fn scope_graph(
     })
 }
 
-/// `async` for the same reason as `scope_graph` (#266).
-#[tauri::command]
-async fn expand_node(
-    state: State<'_, AppState>,
-    session_id: Option<String>,
-    node: u32,
-    projection: Option<Projection>,
-) -> CmdResult<SchematicGraph> {
-    let projection = projection.unwrap_or_default();
-    with_session(&state, session_id, |s| {
-        s.expand_with(node, projection)
-            .ok_or_else(|| "not expandable".into())
-    })
-}
-
 #[tauri::command]
 fn hierarchy_tree(
     state: State<AppState>,
@@ -298,17 +283,6 @@ fn scope_signals(
         s.scope_signals(&scope)
             .ok_or_else(|| format!("scope not found: {scope}"))
     })
-}
-
-#[tauri::command]
-fn cone(
-    state: State<AppState>,
-    session_id: Option<String>,
-    net: u32,
-    dir: String,
-    depth: usize,
-) -> CmdResult<SchematicGraph> {
-    with_session(&state, session_id, |s| Ok(s.cone(net, &dir, depth)))
 }
 
 /// The schematic trace mode's graph (#244 PR2): the accumulated fan-in/out of an
@@ -503,10 +477,8 @@ pub fn run() {
             load_trace,
             unload_design,
             scope_graph,
-            expand_node,
             hierarchy_tree,
             scope_signals,
-            cone,
             trace_graph,
             probe_signal,
             probe_node,

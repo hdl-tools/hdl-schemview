@@ -232,7 +232,7 @@ A `Hierarchy | Trace` segmented control in the schematic `.tab-aux`, wired from 
   most a quarter of the glyph's width — so an assign's 16px-wide square does not have its
   body clicks swallowed. Right-click cross-probes by **`SchPort.path`**, not by pin id:
   a synthesized logic-box pin id comes from `PinAlloc` at `1 << 30` and is not a node id,
-  so `crossProbe` would resolve nothing and silently do nothing (`probeHandler` is the
+  so `crossProbe` would resolve nothing and silently do nothing (`stampProbe` is the
   one place that rule lives).
 - `drawPinAffordances` draws the ◀/▶ expand button and the `+N` badge from `SchPort.more`,
   as **one helper called from each pin loop** rather than a copy per box shape (the loops

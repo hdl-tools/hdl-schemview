@@ -105,10 +105,10 @@ Four jobs:
 | `checks` | on a `v*` **tag** push only | All of `ci.yml`, called as a workflow |
 | `release` | on a `v*` **tag** push only | `needs: [checks, build, bundle]`, so a red check, a red test suite or one failed OS leg blocks it — no partial releases |
 
-**`bundle` skips pull requests**, because macOS bills at 10× minutes on a private repo. A
+**`bundle` skips pull requests**, because three full builds take a lot of runner time. A
 packaging change is proven by dispatching the workflow on its branch instead;
-`workflow_dispatch` takes a **`bundle_os`** input narrowing the matrix to one OS (~5 billed
-minutes instead of ~49). It applies to dispatch only, so pushes and tags always build all
+`workflow_dispatch` takes a **`bundle_os`** input narrowing the matrix to one OS.
+It applies to dispatch only, so pushes and tags always build all
 three.
 
 The Linux legs run on **`ubuntu-22.04`, not `ubuntu-latest`** — that runner sets the glibc

@@ -338,10 +338,8 @@ to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.
 | `load_trace` | `trace` | `()` — swaps the trace, reusing the ingested design |
 | `unload_design` | — | `()` — drops the session; idempotent |
 | `scope_graph` | `scope, projection?` | `SchematicGraph` |
-| `expand_node` | `node` (id), `projection?` | `SchematicGraph` |
 | `hierarchy_tree` | `scope, depth` | `TreeNode` (lazy; `expandable` beyond `depth`) |
 | `scope_signals` | `scope` | `SignalEntry[]` |
-| `cone` | `net` (id), `dir, depth` | `SchematicGraph` |
 | `trace_graph` | `steps: [{path, dir, depth?, fanout?}], limits?, projection?` | `SchematicGraph` |
 | `probe_node` | `path, context?` | `ProbeResponse \| null` |
 | `probe_signal` | `fullName, context?` | `ProbeResponse \| null` |
