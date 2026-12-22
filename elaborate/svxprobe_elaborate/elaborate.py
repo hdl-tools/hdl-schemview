@@ -24,7 +24,7 @@ from itertools import combinations
 from typing import Any, Callable, Iterator, NamedTuple, Optional
 
 import pyslang
-from pyslang import Bag, SourceLocation, SourceManager, SourceRange
+from pyslang import Bag, Diags, SourceLocation, SourceManager, SourceRange
 from pyslang.analysis import AnalysisManager
 from pyslang.ast import (
     ArgumentDirection,
@@ -70,13 +70,15 @@ def _lang_of(path: str) -> str:
 
 
 def _line_starts(data: bytes) -> list[int]:
-    """Byte offset of the start of each line (0-based line index → offset). LF-based,
-    matching the golden's offset basis (RTL/goldens are pinned LF via .gitattributes)."""
-    starts = [0]
-    for i, b in enumerate(data):
-        if b == 0x0A:  # '\n'
-            starts.append(i + 1)
-    return starts
+    """Byte offset of the start of each line (0-based line index → offset). Lines end
+    where slang ends them, so that line numbers mean the same in all of the model."""
+    return [0, *(m.end() for m in re.finditer(rb"\r\n|\n\r|\r|\n", data))]
+
+
+def _as_utf8(data: bytes) -> str:
+    """`data` with a ``?`` for each byte that is not UTF-8, so that offsets stay."""
+    return re.sub("[\udc80-\udcff]", "?", data.decode("utf-8", "surrogateescape"))
+
 
 # slang SymbolKind name -> Node-model kind. Anything not in this map is not a
 # spine node (parameters, genvars, modports, procedural blocks, imports, ...);
@@ -402,16 +404,9 @@ class Elaborator:
         opts = CompilationOptions()
         if top:
             opts.topModules = {top}
-        # Share one SourceManager so `\`include` directives resolve against the
-        # user-supplied include dirs (needed for real cores).
-        self.sm = SourceManager()
-        # pyslang's addUserDirectories takes one path per call, not a list.
-        for inc in include_dirs or []:
-            self.sm.addUserDirectories(inc)
+        tree, self.sm = parse_sources(files, include_dirs, defines)
         self.comp = Compilation(Bag([opts]))
-        self.comp.addSyntaxTree(
-            SyntaxTree.fromFiles(files, self.sm, Bag([preprocessor_options(defines)]))
-        )
+        self.comp.addSyntaxTree(tree)
         self._unnamed_blocks = _UnnamedBlocks()
         self.nodes: list[dict[str, Any]] = []
         # Normalized enum table: canonical type string -> {width, members}. Filled as
@@ -540,7 +535,7 @@ class Elaborator:
         if path not in self._file_bytes:
             try:
                 with open(path, "rb") as fh:
-                    self._file_bytes[path] = fh.read()
+                    self._file_bytes[path] = _as_utf8(fh.read()).encode()
             except OSError:
                 self._file_bytes[path] = b""
         want = text.encode()
@@ -556,11 +551,8 @@ class Elaborator:
         for token in (syntax.getFirstToken(), syntax.getLastToken()):
             if not self.sm.isMacroArgLoc(token.location):
                 continue
-            try:
-                if self._is_pasted(token.location, token.rawText):
-                    return True
-            except UnicodeDecodeError:
-                pass  # a string literal that is not UTF-8; pasting makes no strings
+            if self._is_pasted(token.location, token.rawText):
+                return True
         return False
 
     def _file_range(self, sr: Any, syntax: Any = None) -> dict[str, Any]:
@@ -3046,6 +3038,36 @@ def preprocessor_options(defines: Optional[list[str]]) -> PreprocessorOptions:
     opts = PreprocessorOptions()
     opts.predefines = list({d.partition("=")[0]: d for d in defines or []}.values())
     return opts
+
+
+def parse_sources(
+    files: list[str], include_dirs: Optional[list[str]], defines: Optional[list[str]]
+) -> tuple[SyntaxTree, SourceManager]:
+    """Parse `files` and what they include.
+
+    slang takes a Latin-1 ``é`` for the start of a longer character and skips what
+    follows, which can be the end of a comment or a string: the code after it is then
+    lost. So files with such bytes are parsed again without them.
+    """
+    replaced: dict[str, str] = {}
+    while True:
+        # One SourceManager, so that `\`include` directives resolve against the
+        # user-supplied include dirs (needed for real cores).
+        sm = SourceManager()
+        # pyslang's addUserDirectories takes one path per call, not a list.
+        for inc in include_dirs or []:
+            sm.addUserDirectories(inc)
+        for path, text in replaced.items():
+            sm.assignText(path, text)
+        tree = SyntaxTree.fromFiles(files, sm, Bag([preprocessor_options(defines)]))
+        invalid = [d.location for d in tree.diagnostics if d.code == Diags.InvalidUTF8Seq]
+        paths = {str(sm.getFullPath(sm.getFullyOriginalLoc(loc).buffer)) for loc in invalid}
+        paths -= replaced.keys()
+        if not paths:
+            return tree, sm
+        for path in paths:
+            with open(path, "rb") as fh:
+                replaced[path] = _as_utf8(fh.read())
 
 
 def split_defines(value: str) -> list[str]:

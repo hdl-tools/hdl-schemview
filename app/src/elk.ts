@@ -886,9 +886,8 @@ export interface TrunkGroup {
   box: number; // the consumer box node id
   side: SchPort["side"]; // the consumer wall the member pins sit on
   /// Trunk label: the bundle *instance's* label (e.g. `bus`), not its interface
-  /// type — type names repeat across instances, and the renderer merges wire
-  /// labels by text, so a type-named label would collapse two different
-  /// bundles' trunks onto one (wrongly-targeted) label.
+  /// type — type names repeat across instances, so two different bundles'
+  /// trunks would read the same.
   name: string;
   path: string; // bundle port model path (the interface instance)
   edges: SchEdge[]; // >= 2 member taps, in graph order
@@ -1015,6 +1014,73 @@ export function fitZoom(
 ): number {
   if (baseW <= 0 || baseH <= 0 || paneW <= 0 || paneH <= 0) return 1;
   return Math.min(maxZoom, paneW / baseW, paneH / baseH);
+}
+
+// --- keeping a traced pin in place (#347) ----------------------------------
+
+/// A pin of a laid-out graph, in drawing coordinates, with the signal it carries.
+export interface PinPoint extends Pt {
+  path: string;
+}
+
+/// Every pin that carries a signal, keyed by its box, wall and signal path. The
+/// pin id is no key: a trace mints those anew on each call, so the same id is
+/// another pin in the next drawing.
+export function pinPoints(laid: any, graph: SchematicGraph): Map<string, PinPoint> {
+  const portById = new Map(graph.nodes.flatMap((n) => n.ports).map((p) => [portId(p.id), p]));
+  const pins = new Map<string, PinPoint>();
+  const walk = (box: any, dx: number, dy: number) => {
+    for (const c of box.children ?? []) {
+      const x = dx + (c.x ?? 0);
+      const y = dy + (c.y ?? 0);
+      for (const q of c.ports ?? []) {
+        const p = portById.get(q.id);
+        if (!p?.path) continue;
+        pins.set(`${c.id} ${p.side} ${p.path}`, {
+          x: x + (q.x ?? 0),
+          y: y + (q.y ?? 0),
+          path: p.path,
+        });
+      }
+      walk(c, x, y);
+    }
+  };
+  walk(laid, 0, 0);
+  return pins;
+}
+
+/// Key of the pin closest to `at`, of those `among` accepts.
+export function nearestPin(
+  pins: Map<string, PinPoint>,
+  at: Pt,
+  among: (key: string, pin: PinPoint) => boolean = () => true,
+): string | undefined {
+  let best: string | undefined;
+  let bestDist = Infinity;
+  for (const [key, p] of pins) {
+    const dist = Math.hypot(p.x - at.x, p.y - at.y);
+    if (dist < bestDist && among(key, p)) [bestDist, best] = [dist, key];
+  }
+  return best;
+}
+
+/// How to show a drawing `size` long with its point `offset` at the start of a
+/// pane `pane` long; all in pixels, along one axis. Scrolling alone can't do that
+/// past the drawing's ends, so `lead` and `trail` are the empty room to add there.
+/// `lead` also takes up the fraction, because a scroll position is a whole pixel.
+/// A pane that would show nothing but room is brought back to the drawing.
+export function paneAxis(
+  offset: number,
+  size: number,
+  pane: number,
+): { scroll: number; lead: number; trail: number } {
+  if (offset <= -pane || offset >= size) {
+    offset = Math.min(Math.max(offset, 0), Math.max(size - pane, 0));
+  }
+  const scroll = Math.max(Math.ceil(offset), 0);
+  const lead = scroll - offset;
+  const trail = scroll > 0 ? Math.max(scroll + pane - lead - size, 0) : 0;
+  return { scroll, lead, trail };
 }
 
 // --- wire-label placement --------------------------------------------------

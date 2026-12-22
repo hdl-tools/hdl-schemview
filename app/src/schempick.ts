@@ -41,7 +41,10 @@ export function isTextEntryTag(tagName: string, isContentEditable: boolean): boo
 // Returns a new array; never mutates the input.
 export function pushTraceStep(steps: TraceStep[], step: TraceStep): TraceStep[] {
   const same = (a: TraceStep, b: TraceStep) =>
-    a.path === b.path && a.dir === b.dir && (a.depth ?? 1) === (b.depth ?? 1);
+    a.path === b.path &&
+    a.dir === b.dir &&
+    (a.depth ?? 1) === (b.depth ?? 1) &&
+    a.fanout === b.fanout;
   if (steps.some((s) => same(s, step))) return steps;
   return [...steps, step];
 }

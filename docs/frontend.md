@@ -126,11 +126,17 @@ rather than leaving a hard-tied net reading like a live one. `tieSuffix` is the 
 name and value are joined: `toElk` appends it so ELK reserves width for the whole string
 (routing around a name-only estimate would run wires through the value), and the renderer
 splits it back off the same way to put the value in a dimmed monospace `.tie` tspan. Both
-halves stay one `<text>`, so the existing label pipeline — dedupe by text, `labelGeometry`,
-`chooseLabelSegment`, click-to-cross-probe — is untouched, and the tie shows in hierarchy and
-trace views alike because it is a model fact, not a mode. A trunk's label is a bundle name,
-not a net, so it never takes one. Wire labels still have no collision avoidance; longer text
-does not change that.
+halves stay one `<text>`, so the existing label pipeline — one label per net and text,
+`labelGeometry`, `chooseLabelSegment`, click-to-cross-probe — is untouched, and the tie shows
+in hierarchy and trace views alike because it is a model fact, not a mode. A trunk's label is
+a bundle name, not a net, so it never takes one. Wire labels still have no collision
+avoidance; longer text does not change that.
+
+**One label per net and text (#355).** The wires of a net share one label, which moves to
+whichever of them is on screen. Wires belong together when net path *and* text agree. Text
+alone would join two nets of the same name, which a trace across instances can draw side by
+side (both lanes' `trap`), and the label would select only one of them. The path alone would
+join the bits of one net (`core_trap[0]`, `core_trap[1]`).
 
 **Interface trunk wires.** The backend emits one `SchEdge` per member tap — that is the
 cross-probe truth — and the frontend collapses each (raw port, consumer box, wall) group
@@ -194,8 +200,21 @@ A `Hierarchy | Trace` segmented control in the schematic `.tab-aux`, wired from 
   since a restored mode with no steps is an empty canvas.
 - `renderTrace` sends the whole step list to `api.traceGraph` on every change (the backend
   re-derives rather than merges, so there is nothing to keep in sync) behind a `traceGen`
-  staleness token, and **keeps the zoom instead of re-fitting** so a growing trace doesn't
-  yank the canvas.
+  staleness token. Only the first drawing of a trace is fitted to the pane.
+- **An expansion keeps the clicked pin where it is on screen (#347)**, and the zoom with it.
+  The layout moves every box, so restoring the scroll position would not do. `pinPoints`
+  lists the pins of a drawing by box, wall and signal path, because pin ids are new on every
+  call, and `renderTrace` scrolls by how far the pin moved between the two drawings. Without
+  a clicked pin (the palette, a cross-probe, a rewind) it holds the pin nearest to the pane's
+  centre, and if the pin is no longer drawn, the nearest one that is.
+- Scrolling can't hold a pin near the drawing's edge, or in a drawing smaller than the pane,
+  so `placeView` adds empty `room` around the drawing (`paneAxis` has the arithmetic). New
+  boxes can therefore land outside the pane; the zoom-reset button shows the whole trace.
+  It removes the room, as do the other zoom buttons and keys, which would otherwise zoom into
+  empty space. `captureView` counts from the drawing's corner, not the room's: use it
+  rather than `scrollLeft` to convert between the pane and the drawing.
+- The step list and `#trace-banner` sit above the canvas, so a change in their height would
+  push the drawing. `holdCanvas` makes such a change and takes the drawing back.
 - `startTrace(path, dir)` **replaces** the list in hierarchy mode and **extends** it in
   trace mode — "Trace from here" means *this* signal, not this signal plus someone else's
   earlier walk.
@@ -205,7 +224,8 @@ A `Hierarchy | Trace` segmented control in the schematic `.tab-aux`, wired from 
 - The breadcrumb doubles as the trace bar — same bar, same click-to-rewind, with a
   `Trace:` lead-in so the two are not confusable. `#trace-banner` surfaces
   `SchematicGraph.truncated` at pane level: a cap may drop connections, but never
-  invisibly.
+  invisibly. The "nothing further to add" note borrows the banner for a few seconds, then
+  the cap notice returns.
 - **Every pin is a target, even where no pin is drawn.** Gates, muxes and assigns connect
   wires straight to the glyph, so `pinHit` puts an invisible circle where the wire lands
   (#286, #295). Its radius is derived from the laid geometry — half the pin gap, and at
@@ -365,17 +385,18 @@ which is why adding the C pane needed no `main.ts` change.
    pref. **RTL pane only** — the C pane is lexical-only per ADR 0006.
 
 > **Invariant (unit-tested in both modules):** a line's tokens concatenate back to the
-> original line **exactly**. This is what keeps the byte-offset cross-probe correct.
+> original line **exactly**. This is what makes a click land where it was made.
 
 Because a rendered line is now a run of token nodes rather than one text node, a caret
 offset is no longer the column. `srcoffset.ts` `lineColumn(lineDiv, node, offsetInNode)`
 sums the text length of the tokens before the caret's (skipping the `.ln` gutter) to
-recover the true column, keeping `lineStarts[line] + column` — the offset the source
-cross-probe resolves through — correct.
+recover the true column. `sourcePositionAt` sends that, with the line, to `probe_source`,
+which turns it into a byte offset: the frontend cannot, because it has the decoded text and
+not the file's bytes (#344). `splitLines` ends a line exactly where the backend and slang do.
 
 **Source state is per design.** File numbers are reused between designs, so once the
 backend has swapped designs, `load()` calls `resetDesignState`: it empties `state.source`,
-both panes and their click contexts, the pickers, the selection and the trace steps. It also
+both panes and the files they show, the pickers, the selection and the trace steps. It also
 bumps `designGen`, which a source fetch or source right-click checks after each `await`, so
 an answer that belongs to the replaced design is dropped. A **failed** load resets nothing:
 the backend replaces its session only on success, so the old design is still the one being
@@ -400,10 +421,9 @@ background, so the user can act in between and answers can arrive out of order:
 `end_line`, and `highlightLineRange` lights `line..=end_line`, so Show-in-source lands on
 the right line regardless of the `def_range` offset basis. An earlier byte-offset approach
 assumed offsets were raw file bytes, which is wrong for the committed golden (LF-based), so
-deep constructs drifted up on a CRLF checkout. `lineStarts` is retained only for the
-source-*click* path, which shares the same offset basis, and a repo-wide
-`.gitattributes eol=lf` pins RTL sources and goldens to LF on every platform so the working
-tree matches.
+deep constructs drifted up on a CRLF checkout. The source-*click* path does depend on the
+offset basis, so a repo-wide `.gitattributes eol=lf` pins RTL sources and goldens to LF on
+every platform and the working tree matches.
 
 `csrc.ts` routes each `SourceLoc` to the RTL or C pane. Its `isCLanguage` is the single
 list of C/C++ language tags and is **reused by `syntax.ts`'s `grammarFor`**, so the pane a

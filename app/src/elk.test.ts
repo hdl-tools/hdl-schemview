@@ -34,8 +34,11 @@ import {
   CONTAINER_PAD,
   tieSuffix,
   memSize,
+  pinPoints,
+  nearestPin,
+  paneAxis,
 } from "./elk";
-import type { LabelPlacement, Pt, VRect } from "./elk";
+import type { LabelPlacement, PinPoint, Pt, VRect } from "./elk";
 import type { SchematicGraph, SchPort } from "./types";
 
 describe("wire tie values (#298)", () => {
@@ -1590,6 +1593,99 @@ describe("fitZoom", () => {
 
   it("ignores maxZoom when the pane is unmeasurable", () => {
     expect(fitZoom(200, 150, 0, 0, 6)).toBe(1);
+  });
+});
+
+describe("keeping a traced pin in place (#347)", () => {
+  // As ELK reports it: a child is placed relative to the box it is in.
+  const laid = {
+    children: [
+      {
+        id: "n1",
+        x: 100,
+        y: 50,
+        ports: [{ id: "p11", x: 0, y: 10 }],
+        children: [
+          {
+            id: "n2",
+            x: 20,
+            y: 30,
+            ports: [{ id: "p21", x: 0, y: 5 }, { id: "p22", x: 40, y: 5 }, { id: "p23" }],
+          },
+        ],
+      },
+    ],
+  };
+  const port = (id: number, side: "west" | "east", path?: string): SchPort => ({
+    id,
+    name: "p",
+    side,
+    path,
+  });
+  const box = (id: number, ports: SchPort[]) => ({
+    id,
+    kind: "Comb",
+    label: "",
+    path: "",
+    expandable: false,
+    ports,
+  });
+  const graphOf = (...ids: number[]): SchematicGraph => ({
+    root: "s",
+    nodes: [
+      box(1, [port(ids[0], "west", "s.a")]),
+      box(2, [port(ids[1], "west", "s.a"), port(ids[2], "east", "s.a"), port(ids[3], "west")]),
+    ],
+    edges: [],
+  });
+  const pins = pinPoints(laid, graphOf(11, 21, 22, 23));
+
+  it("finds the pins of nested boxes in drawing coordinates", () => {
+    // Three pins of one signal stay apart; the one without a signal can't be traced.
+    expect([...pins.values()]).toEqual([
+      { x: 100, y: 60, path: "s.a" },
+      { x: 120, y: 85, path: "s.a" },
+      { x: 160, y: 85, path: "s.a" },
+    ]);
+  });
+
+  it("knows a pin again under another id", () => {
+    const relaid = structuredClone(laid);
+    relaid.children[0].children[0].ports[0].id = "p99";
+    expect([...pinPoints(relaid, graphOf(11, 99, 22, 23)).keys()]).toEqual([...pins.keys()]);
+  });
+
+  it("picks the nearest pin of those asked for", () => {
+    const map = new Map<string, PinPoint>([
+      ["a", { x: 0, y: 0, path: "s.a" }],
+      ["b", { x: 10, y: 0, path: "s.b" }],
+    ]);
+    const at = { x: 2, y: 0 };
+    expect(nearestPin(map, at)).toBe("a");
+    expect(nearestPin(map, at, (_, p) => p.path === "s.b")).toBe("b");
+    expect(nearestPin(map, at, (key) => key === "c")).toBeUndefined();
+    expect(nearestPin(new Map(), at)).toBeUndefined();
+  });
+
+  // [offset, size, pane] → what the pane can do about it.
+  it.each([
+    ["the start", [0, 900, 300], { scroll: 0, lead: 0, trail: 0 }],
+    ["the middle", [250, 900, 300], { scroll: 250, lead: 0, trail: 0 }],
+    ["the end", [600, 900, 300], { scroll: 600, lead: 0, trail: 0 }],
+    ["before the start", [-40, 900, 300], { scroll: 0, lead: 40, trail: 0 }],
+    ["past the end", [700, 900, 300], { scroll: 700, lead: 0, trail: 100 }],
+    ["a drawing smaller than the pane", [50, 200, 300], { scroll: 50, lead: 0, trail: 150 }],
+    ["a part of a pixel", [250.25, 900, 300], { scroll: 251, lead: 0.75, trail: 0 }],
+    ["only room before the drawing", [-300, 900, 300], { scroll: 0, lead: 0, trail: 0 }],
+    ["only room after it", [900, 900, 300], { scroll: 600, lead: 0, trail: 0 }],
+    ["only room after a small one", [200, 200, 300], { scroll: 0, lead: 0, trail: 0 }],
+  ] as const)("shows %s", (_, [offset, size, pane], want) => {
+    const got = paneAxis(offset, size, pane);
+    expect(got).toEqual(want);
+    // The scroll position is one the pane can reach.
+    expect(got.scroll).toBeLessThanOrEqual(
+      Math.max(got.lead + size + got.trail - pane, 0),
+    );
   });
 });
 

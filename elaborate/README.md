@@ -140,6 +140,12 @@ uv run --project elaborate svxprobe-elaborate --top picorv32_soc \
 See [`docs/fixtures.md`](../docs/fixtures.md) for the fixture policy and the LF
 line-ending requirement (#203).
 
+### Source encoding
+
+Lines, columns and offsets in the model are those of the file as it is on disk, in bytes; a
+byte-order mark counts. A file need not be UTF-8: bytes that are not (a Latin-1 comment, say)
+are read as `?`, one for one, so a string literal shows `?` for them.
+
 ## What it emits
 
 The **structural spine** the Rust core indexes: `Instance`, `GenBlock`, `Net`,

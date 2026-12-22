@@ -117,6 +117,13 @@ describe("pushTraceStep", () => {
     expect(steps).toHaveLength(1);
   });
 
+  it("takes the +N of a signal that is expanded already", () => {
+    // Its dropped connections are asked for with a higher cap, by a step like the first.
+    const more = { ...step("top.a", "in"), fanout: 35 };
+    expect(pushTraceStep([step("top.a", "in")], more)).toEqual([step("top.a", "in"), more]);
+    expect(pushTraceStep([more], more)).toHaveLength(1);
+  });
+
   it("never mutates the input", () => {
     const before: TraceStep[] = [step("top.a", "in")];
     pushTraceStep(before, step("top.b", "out"));

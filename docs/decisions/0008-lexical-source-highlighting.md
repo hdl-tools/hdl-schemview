@@ -26,6 +26,10 @@ must be the offset the model's `def_range` was computed against, exactly — a o
 puts the click in the wrong node. Before #223 a rendered line was a single text node, so a
 caret offset *was* the column and this was trivially true.
 
+**Amended (#344).** The pane now sends the line and column, and the backend converts them to
+the byte offset, because the decoded text does not tell how many bytes a character takes up.
+The column has to be just as exact, so the rest of this ADR stands.
+
 Adding syntax coloring breaks that: a line becomes a run of `<span>`s. The question is not
 "which highlighter is prettiest" but **"which option keeps the byte-offset contract
 verifiable?"**

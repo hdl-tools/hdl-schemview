@@ -16,13 +16,16 @@ import {
   layout,
   MEM_LABEL_PAD,
   memSize,
+  nearestPin,
   nodeId,
+  paneAxis,
+  pinPoints,
   placementsEqual,
   portId,
   tieSuffix,
   trunkGroups,
 } from "./elk";
-import type { FfRole, LabelGeom, LabelPlacement, Pt, TrunkGroup } from "./elk";
+import type { FfRole, LabelGeom, LabelPlacement, PinPoint, Pt, TrunkGroup } from "./elk";
 import type {
   Dir,
   Loaded,
@@ -67,7 +70,7 @@ import {
   truncateTrace,
 } from "./schempick";
 import { blocksSpaceHotkey, panTarget, shouldStartPan } from "./pan";
-import { highlightLineRange } from "./source";
+import { highlightLineRange, splitLines } from "./source";
 import { tokenizeLines } from "./syntax";
 import { applyNameRefs } from "./names";
 import { lineColumn } from "./srcoffset";
@@ -171,7 +174,6 @@ interface ViewState {
 
 interface CachedSource {
   lines: string[];
-  lineStarts: number[];
   nameRefs?: NameRefDto[];
 }
 
@@ -231,14 +233,9 @@ interface LabelItem {
 }
 let labelItems: LabelItem[] = [];
 
-// The source pane's current file + per-line byte offsets (LF-based, matching the
-// model's source ranges), so a right-click resolves to a file byte offset for
-// `probe_source` (#19). Rebuilt by renderSource.
-let sourceCtx: { file: number; lineStarts: number[] } | null = null;
-
-// The C/C++ source pane's current click context (#159), analogous to sourceCtx but for
-// the #csrc pane, so a right-click there resolves to a C-file byte offset for probe_source.
-let csrcCtx: { file: number; lineStarts: number[] } | null = null;
+// The file each source pane shows, for `probe_source` to resolve a click in (#19, #159).
+let sourceFile: number | null = null;
+let csrcFile: number | null = null;
 // Per-file language (from source_files, #159), so a probe's SourceLoc can be routed to
 // the RTL pane or the C pane by its file's language. The C sources drive the picker.
 const fileLangs = new Map<number, string | null | undefined>();
@@ -399,7 +396,7 @@ function resetDesignState() {
   state.sourceView = null;
   for (const pane of [RTL_PANE, CSRC_PANE]) {
     $(pane.hostId).innerHTML = "";
-    pane.setCtx(null);
+    pane.setFile(null);
   }
   $("csrc-file").innerHTML = "";
   $("picker").style.display = "none";
@@ -522,15 +519,21 @@ async function setScope(path: string, label: string, push = true) {
   refreshSchemPalette(); // #219: keep an open palette in step with the new scope
 }
 
-// Snapshot the current schematic viewport so it can be restored later.
+// Snapshot the current schematic viewport so it can be restored later. The offsets
+// count from the drawing's own corner, so they are negative while `room` is on screen.
 function captureView(): ViewState {
   const host = $("schematic");
-  return { k: zoom.k, scrollLeft: host.scrollLeft, scrollTop: host.scrollTop };
+  return {
+    k: zoom.k,
+    scrollLeft: host.scrollLeft - room.left,
+    scrollTop: host.scrollTop - room.top,
+  };
 }
 
 // Stash the on-screen scope's viewport (keyed by path) before navigating away,
-// so returning to it restores zoom + scroll instead of re-fitting.
+// so returning to it restores zoom + scroll instead of re-fitting. A trace is not a scope.
 function rememberCurrentView() {
+  if (schemMode === "trace") return;
   const cur = state.stack[state.stack.length - 1];
   if (cur) viewCache.set(cur.path, captureView());
 }
@@ -807,9 +810,14 @@ function onPaletteNav(e: KeyboardEvent) {
   } else if (e.key === "Enter") {
     e.preventDefault();
     const s = paletteRows[paletteActive];
-    if (s?.in_trace) void pickPaletteSignal(s.path);
+    if (s && canPick(s)) void pickPaletteSignal(s.path);
   }
 }
+
+// In trace mode the action is "expand this signal", which the waveform trace has no
+// bearing on — so every row is live, and dimming (the #171 "inert" convention) would
+// misreport a usable row as unusable.
+const canPick = (s: SignalEntry) => schemMode === "trace" || s.in_trace;
 
 async function openSchemPalette() {
   const scope = paletteScope();
@@ -889,10 +897,7 @@ function renderPaletteList() {
     row.className = "snode";
     row.id = `schem-opt-${i}`;
     row.setAttribute("role", "option");
-    // In trace mode the action is "expand this signal", which the waveform trace
-    // has no bearing on — so every row is live, and dimming (the #171 "inert"
-    // convention) would misreport a usable row as unusable.
-    const usable = schemMode === "trace" || s.in_trace;
+    const usable = canPick(s);
     if (!usable) row.classList.add("dim");
     if (isShown(lanes, s.path)) row.classList.add("added");
     if (i === paletteActive) {
@@ -990,6 +995,15 @@ const MAX_ZOOM = 6;
 // resets it via renderSchematic's zoom-to-fit (or restores a saved view on back).
 const zoom = { k: 1 };
 
+// Empty pixels around the drawing. Only a trace has any: they let a pin near the
+// drawing's edge stay where it is on screen, which scrolling alone can't do (#347).
+const NO_ROOM = { left: 0, top: 0, right: 0, bottom: 0 };
+let room = NO_ROOM;
+
+// The pins of the trace last drawn and the view it was left at, for the next drawing to
+// hold on to. Null when the next one is a trace's first.
+let drawnTrace: { pins: Map<string, PinPoint>; view: ViewState } | null = null;
+
 // The schematic renders into #schematic even when its tab is hidden (clientWidth
 // 0 → a degenerate fit). renderSchematic sets this when it draws while hidden; the
 // next schematic-tab activation re-fits against the now-visible pane (#99).
@@ -1048,6 +1062,7 @@ function applyModeButtons() {
 function showTruncation(truncated: boolean) {
   const el = document.getElementById("trace-banner");
   if (!el) return;
+  window.clearTimeout(traceNoteTimer); // a note this replaces has nothing left to end
   el.hidden = !truncated;
   if (truncated) {
     el.textContent =
@@ -1055,7 +1070,7 @@ function showTruncation(truncated: boolean) {
   }
 }
 
-/** Cleared on the next expansion, so a stale note never outlives its step. */
+/** Cleared when the banner changes, so a stale note never outlives its step. */
 let traceNoteTimer: number | undefined;
 
 /**
@@ -1067,34 +1082,85 @@ let traceNoteTimer: number | undefined;
  * that pin names the signal the trace was very often seeded on, and a "both ◀▶"
  * seed has already drawn its fan-in. Reporting it is the difference between "the
  * answer is already here" and "this button is broken".
+ *
+ * The note stands in for the cap notice, which returns once the note has been read.
  */
 function noteTrace(msg: string) {
   const el = document.getElementById("trace-banner");
   if (!el) return;
-  window.clearTimeout(traceNoteTimer);
-  el.hidden = false;
-  el.textContent = msg;
-  traceNoteTimer = window.setTimeout(() => {
-    if (el.textContent === msg) el.hidden = true;
-  }, 4000);
+  holdCanvas(() => {
+    el.hidden = false;
+    el.textContent = msg;
+  });
+  traceNoteTimer = window.setTimeout(
+    () => holdCanvas(() => showTruncation(state.graph?.truncated === true)),
+    4000,
+  );
 }
+
+/** Make a `change` to the bars above the canvas without moving the drawing on screen. */
+function holdCanvas(change: () => void) {
+  const host = $("schematic");
+  const view = captureView();
+  const top = host.getBoundingClientRect().top;
+  change();
+  const moved = host.getBoundingClientRect().top - top;
+  if (moved) placeView(view.scrollLeft, view.scrollTop + moved);
+}
+
+/**
+ * Show the drawing from `left`, `top` on, in zoomed pixels from its own corner. Unlike a
+ * scroll this can go past the drawing's ends, by adding room there.
+ */
+function placeView(left: number, top: number) {
+  const host = $("schematic");
+  const svg = host.querySelector("svg");
+  if (!svg) return;
+  // The offset size includes the scrollbars, which the new room can add or remove.
+  const x = paneAxis(left, Number(svg.dataset.baseW) * zoom.k, host.offsetWidth);
+  const y = paneAxis(top, Number(svg.dataset.baseH) * zoom.k, host.offsetHeight);
+  room = { left: x.lead, top: y.lead, right: x.trail, bottom: y.trail };
+  applyZoom(svg);
+  host.scrollLeft = x.scroll;
+  host.scrollTop = y.scroll;
+  scheduleWireLabels();
+}
+
+/** The pin of the drawn trace a mouse event on `path` means: the signal's own nearest one. */
+function pinNear(ev: MouseEvent, path: string): string | undefined {
+  if (!drawnTrace) return undefined;
+  const { pins } = drawnTrace;
+  const rect = $("schematic").getBoundingClientRect();
+  const at = inDrawing(captureView(), ev.clientX - rect.left, ev.clientY - rect.top);
+  return nearestPin(pins, at, (_, p) => p.path === path) ?? nearestPin(pins, at);
+}
+
+/** The point of the drawing that `view` shows `x`, `y` pixels into the pane. */
+const inDrawing = (view: ViewState, x: number, y: number): Pt => ({
+  x: (view.scrollLeft + x) / view.k,
+  y: (view.scrollTop + y) / view.k,
+});
 
 /** Node/wire counts — a trace only ever grows, so equality means "no change". */
 const traceSize = (g: SchematicGraph | null) =>
   g ? `${g.nodes.length}:${g.edges.length}` : "";
 
-// Fetch and draw the current step list. Keeps the zoom level rather than
-// zoom-to-fit, because a trace grows in place: refitting on every expansion would
-// yank the canvas out from under the user.
 /**
- * Draw the current step list. Returns whether it actually drew: a caller that
- * reports "nothing changed" must not say so when the render never happened
- * (#286) — a superseded or failed fetch leaves `state.graph` untouched, which is
- * indistinguishable from an expansion that found nothing.
+ * Fetch and draw the current step list.
+ *
+ * A trace grows in place, so only its first drawing is fitted. A later one keeps the zoom
+ * and holds one pin where it is on screen, because the layout moves everything else: the
+ * pin `held` names (see `pinPoints`), or without one the nearest to the pane's centre. If
+ * that pin is gone, the nearest one still drawn is held instead (#347).
+ *
+ * Returns whether it actually drew: a caller that reports "nothing changed" must not say
+ * so when the render never happened (#286) — a superseded or failed fetch leaves
+ * `state.graph` untouched, which is indistinguishable from an expansion that found nothing.
  */
-async function renderTrace(): Promise<boolean> {
+async function renderTrace(held?: string): Promise<boolean> {
   const gen = ++traceGen;
   if (!traceSteps.length) {
+    drawnTrace = null;
     state.graph = null;
     state.selected = null;
     renderBreadcrumb();
@@ -1115,20 +1181,45 @@ async function renderTrace(): Promise<boolean> {
   if (gen !== traceGen) return false; // superseded by a newer expansion
   state.graph = graph;
   state.selected = null;
-  renderBreadcrumb();
-  await renderSchematic(graph, { k: zoom.k, scrollLeft: 0, scrollTop: 0 });
-  showTruncation(graph.truncated === true);
+  // Both bars can grow or shrink, and before the drawing is fitted to what they leave.
+  holdCanvas(() => {
+    renderBreadcrumb();
+    showTruncation(graph.truncated === true);
+  });
+  const host = $("schematic");
+  // A canvas already blank for an overtaken layout has no view: keep the one before it.
+  if (drawnTrace && host.querySelector("svg")) drawnTrace.view = captureView();
+  const old = drawnTrace;
+  const laid = await renderSchematic(graph, old?.view);
+  if (!laid) return false; // overtaken by a newer drawing
+  const pins = pinPoints(laid, graph);
+  if (old) {
+    const at =
+      (held && old.pins.get(held)) ||
+      inDrawing(old.view, host.clientWidth / 2, host.clientHeight / 2);
+    const key = nearestPin(old.pins, at, (k) => pins.has(k));
+    if (key) {
+      const [from, to] = [old.pins.get(key)!, pins.get(key)!];
+      placeView(
+        old.view.scrollLeft + (to.x - from.x) * zoom.k,
+        old.view.scrollTop + (to.y - from.y) * zoom.k,
+      );
+      placeWireLabels(); // not a frame later, or they would be seen moving
+    }
+  }
+  drawnTrace = { pins, view: captureView() };
   refreshSchemPalette();
   return true;
 }
 
 // Switch to trace mode and draw. Separate from `startTrace` so an already-tracing
 // pane re-renders instead of no-opping on "the mode is already trace".
-async function enterTrace(): Promise<boolean> {
+async function enterTrace(held?: string): Promise<boolean> {
+  if (schemMode !== "trace") drawnTrace = null; // the canvas shows a scope
   schemMode = "trace";
   applyModeButtons();
   activateTab("schematic-pane");
-  return await renderTrace();
+  return await renderTrace(held);
 }
 
 // Back to the hierarchy view, on whatever scope the nav stack last held (or the
@@ -1153,12 +1244,14 @@ async function enterHierarchy() {
 // Replacing rather than extending on a fresh seed is deliberate: "Trace from here"
 // in hierarchy mode means *this signal*, and inheriting an unrelated earlier walk
 // would silently draw someone else's question.
-async function startTrace(path: string, dir: Dir, fanout?: number) {
+//
+// `held` is the clicked pin, to stay where it is on screen.
+async function startTrace(path: string, dir: Dir, held?: string, fanout?: number) {
   const step: TraceStep = { path, dir, ...(fanout === undefined ? {} : { fanout }) };
   const extending = schemMode === "trace";
   const before = extending ? traceSize(state.graph) : "";
   traceSteps = extending ? pushTraceStep(traceSteps, step) : [step];
-  const drew = await enterTrace();
+  const drew = await enterTrace(held);
   // Nothing new: either the identical step was already in the list, or the walk
   // re-derived a graph that already held everything it found. Both leave the
   // canvas untouched, which is indistinguishable from a control that does not
@@ -1304,7 +1397,7 @@ function drawPinAffordances(
    * (#286): the control was never broken, it was three pixels wide. The rect
    * carries the pointer events and the tooltip; the text is inert and only draws.
    */
-  const control = (cls: string, glyph: string, y: number, tip: string, go: () => void) => {
+  const control = (cls: string, glyph: string, y: number, tip: string, fanout?: number) => {
     // The glyph grows away from `out` in the direction the anchor points, so the
     // hit area is centred where it actually lands rather than on the anchor.
     const cx = south ? out : out + (west ? -4 : 4);
@@ -1333,7 +1426,7 @@ function drawPinAffordances(
     // listener on the host and keeps the click from also selecting the pin.
     grp.onclick = (e) => {
       e.stopPropagation();
-      go();
+      void startTrace(path, dir, pinNear(e, path), fanout);
     };
     g.appendChild(grp);
   };
@@ -1347,7 +1440,6 @@ function drawPinAffordances(
     dir === "in" ? "◀" : "▶",
     btnY,
     `Expand ${dir === "in" ? "fan-in" : "fan-out"} of ${path}`,
-    () => void startTrace(path, dir),
   );
 
   if (!sp.more) return;
@@ -1360,7 +1452,7 @@ function drawPinAffordances(
     `+${more}`,
     south ? py + 25 : py + 9,
     `${more} more connection(s) not drawn — click to expand this signal past the fan-out cap`,
-    () => void startTrace(path, dir, TRACE_FANOUT + more),
+    TRACE_FANOUT + more,
   );
 }
 
@@ -1380,10 +1472,12 @@ function setupModeToggle() {
 // changes can finish out of order. Same token pattern as paletteGen/traceGen.
 let schemGen = 0;
 
-async function renderSchematic(graph: SchematicGraph, restore?: ViewState) {
+/** Returns the laid-out graph, or null if a newer drawing overtook this one. */
+async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Promise<any> {
   const gen = ++schemGen;
   const host = $("schematic");
   host.innerHTML = "";
+  room = NO_ROOM;
   // The index describes the DOM just discarded, so it dies with it — otherwise
   // the empty-scope return below would leave it pointing at detached elements
   // (#267). `indexSelectable` refills it once the new content exists.
@@ -1392,12 +1486,12 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState) {
   lit = [];
   if (!graph.nodes.length) {
     host.textContent = "(empty scope)";
-    return;
+    return {};
   }
   // Reserve the outboard gutter only where the controls are actually drawn, so the
   // hierarchy view's spacing is untouched (#244 PR4).
   const laid: any = await layout(graph, { affordances: schemMode === "trace" });
-  if (gen !== schemGen) return; // superseded by a newer scope
+  if (gen !== schemGen) return null; // superseded by a newer scope
   const baseW = Math.max(laid.width ?? 400, 200);
   const baseH = Math.max(laid.height ?? 300, 150);
   const svg = document.createElementNS(SVGNS, "svg");
@@ -1412,7 +1506,9 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState) {
   //    the one label so `placeWireLabels` can ride whichever part of the net is on
   //    screen (orientation + keep-in-view), not just the first wire we saw.
   labelItems = [];
-  const labelByText = new Map<string, LabelItem>();
+  // Two nets may well share a name, and one net can have a name per bit, so a label
+  // is known by its net's path and its text together (#355).
+  const labelOf = new Map<string, LabelItem>();
   // The laid-out ELK edges keep their `e<schId>` ids, so map back to the model
   // edge for the net's canonical path (clicking a wire cross-probes that net).
   // Absolute (root-space) origin of every laid-out node, containers included.
@@ -1492,7 +1588,8 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState) {
     }
     const text = e.labels?.[0]?.text;
     if (text && segs.length) {
-      let item = labelByText.get(text);
+      const key = `${netPath} ${text}`;
+      let item = labelOf.get(key);
       if (!item) {
         const t = document.createElementNS(SVGNS, "text");
         t.setAttribute("class", "wire-label");
@@ -1515,7 +1612,7 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState) {
           t.dataset.netPath = netPath;
         }
         item = { el: t, segs: [], geom: { aabb: null, fallback: null }, last: null };
-        labelByText.set(text, item);
+        labelOf.set(key, item);
         labelItems.push(item); // position + rotation set by placeWireLabels
       }
       // Accumulate this wire's segments so the single label can follow any part
@@ -1783,6 +1880,7 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState) {
   // Drawn while the schematic tab is hidden (0-width host → a degenerate fit):
   // defer the real fit until the tab is next shown (#99).
   schematicDirty = host.clientWidth === 0;
+  return laid;
 }
 
 // Position each net label on the currently-visible portion of its wire, rotated
@@ -1800,11 +1898,12 @@ function placeWireLabels() {
   const host = $("schematic");
   const k = zoom.k || 1;
   // Visible region in base (pre-scale) coordinates.
+  const { scrollLeft, scrollTop } = captureView();
   const view = {
-    x0: host.scrollLeft / k,
-    y0: host.scrollTop / k,
-    x1: (host.scrollLeft + host.clientWidth) / k,
-    y1: (host.scrollTop + host.clientHeight) / k,
+    x0: scrollLeft / k,
+    y0: scrollTop / k,
+    x1: (scrollLeft + host.clientWidth) / k,
+    y1: (scrollTop + host.clientHeight) / k,
   };
   for (const it of labelItems) {
     const p = chooseLabelSegment(it.segs, view, it.geom);
@@ -2735,9 +2834,12 @@ function renderMemory(parent: SVGElement, c: any, node: SchNode, id: number) {
 function applyZoom(svg: SVGSVGElement) {
   const bw = Number(svg.dataset.baseW) || 400;
   const bh = Number(svg.dataset.baseH) || 300;
-  svg.setAttribute("width", String(Math.round(bw * zoom.k)));
-  svg.setAttribute("height", String(Math.round(bh * zoom.k)));
-  (svg.firstElementChild as SVGGElement)?.setAttribute("transform", `scale(${zoom.k})`);
+  svg.setAttribute("width", String(Math.round(room.left + bw * zoom.k + room.right)));
+  svg.setAttribute("height", String(Math.round(room.top + bh * zoom.k + room.bottom)));
+  (svg.firstElementChild as SVGGElement)?.setAttribute(
+    "transform",
+    `translate(${room.left},${room.top}) scale(${zoom.k})`,
+  );
   const pct = $("zoom-reset");
   if (pct) pct.textContent = `${Math.round(zoom.k * 100)}%`;
 }
@@ -2752,12 +2854,15 @@ function setZoom(k: number, focus?: { x: number; y: number }) {
   const rect = host.getBoundingClientRect();
   const fx = focus ? focus.x - rect.left : host.clientWidth / 2;
   const fy = focus ? focus.y - rect.top : host.clientHeight / 2;
-  const ox = host.scrollLeft + fx;
-  const oy = host.scrollTop + fy;
+  const ox = host.scrollLeft - room.left + fx;
+  const oy = host.scrollTop - room.top + fy;
+  // Without a focus the room must go: the pane's centre may lie in it, and then each
+  // step would push the drawing further out of the pane.
+  if (!focus) room = NO_ROOM;
   applyZoom(svg as SVGSVGElement);
   const ratio = zoom.k / prev;
-  host.scrollLeft = ox * ratio - fx;
-  host.scrollTop = oy * ratio - fy;
+  host.scrollLeft = ox * ratio - fx + room.left;
+  host.scrollTop = oy * ratio - fy + room.top;
   // Batched: this call and the two scroll writes above all land in one pass.
   scheduleWireLabels();
 }
@@ -2771,6 +2876,7 @@ function fitView() {
   const bw = Number(svg.dataset.baseW) || 400;
   const bh = Number(svg.dataset.baseH) || 300;
   zoom.k = fitZoom(bw, bh, host.clientWidth, host.clientHeight, MAX_ZOOM);
+  room = NO_ROOM;
   applyZoom(svg);
   host.scrollLeft = 0;
   host.scrollTop = 0;
@@ -3209,9 +3315,9 @@ async function waveformDestinations(): Promise<string[]> {
 // The verb changes with the mode because the effect does: in hierarchy mode it
 // *starts* a trace on this signal; in trace mode it *adds* a step to the walk
 // already on canvas.
-function traceFromHereItem(path: string): MenuItem {
+function traceFromHereItem(path: string, held?: string): MenuItem {
   const extend = schemMode === "trace";
-  const go = (dir: Dir) => void startTrace(path, dir);
+  const go = (dir: Dir) => void startTrace(path, dir, held);
   return {
     label: extend ? "Add to trace" : "Trace from here",
     enabled: true,
@@ -3247,7 +3353,7 @@ async function schematicMenu(ev: MouseEvent, path: string) {
   // Built before the probe, and offered even when the probe finds nothing: the
   // path came off an object the schematic just drew, so it is by definition in the
   // model, and tracing it needs no waveform link or source location.
-  const traceItem = traceFromHereItem(path);
+  const traceItem = traceFromHereItem(path, pinNear(ev, path));
   let resp: ProbeResponse | null;
   try {
     resp = await api.probeNode(path, context());
@@ -3360,32 +3466,32 @@ async function showInSource(resp: ProbeResponse) {
 }
 
 // One source pane (RTL "Source" or "C/C++ source"): its host element id and where to
-// stash the click context. Both render the same line-list; only the target differs (#159).
+// note the file it shows. Both render the same line-list; only the target differs (#159).
 interface SourcePane {
   hostId: string;
   /** Whether to overlay model-driven name coloring (#225). The C/C++ pane is lexical
    *  only — the model never parses C, so it carries no name refs (ADR 0006). */
   semantic: boolean;
-  setCtx: (ctx: { file: number; lineStarts: number[] } | null) => void;
+  setFile: (file: number | null) => void;
   /** Counts renders: the last one asked for wins, whichever file is read first (#337). */
   gen: number;
 }
 const RTL_PANE: SourcePane = {
   hostId: "source",
   semantic: true,
-  setCtx: (c) => (sourceCtx = c),
+  setFile: (f) => (sourceFile = f),
   gen: 0,
 };
 const CSRC_PANE: SourcePane = {
   hostId: "csrc",
   semantic: false,
-  setCtx: (c) => (csrcCtx = c),
+  setFile: (f) => (csrcFile = f),
   gen: 0,
 };
 
 // Render a source file's lines into `pane`, highlighting `line..=endLine`. File ids are
 // unique design-wide, so the `state.source` cache holds both RTL and C files with no
-// collision; only the host + click-context differ between the two panes. They are *not*
+// collision; only the host + shown file differ between the two panes. They are *not*
 // unique across designs, so a render whose fetch a load overtook is dropped (#325).
 // Returns whether it drew.
 async function renderSourceInto(
@@ -3400,16 +3506,7 @@ async function renderSourceInto(
   if (!cached) {
     const text = await api.sourceText(file);
     if (gen !== designGen) return false;
-    const lines = text.split(/\r\n|\r|\n/);
-    // Byte offset of each line start, read from the RAW text (a CRLF terminator counts
-    // as its true two bytes). Only the source-click path (`offsetAt`) uses these now —
-    // the highlight below is line-based (#203), so it no longer depends on the offset
-    // basis matching slang's def_range.
-    const lineStarts: number[] = [0];
-    const term = /\r\n|\r|\n/g;
-    let m: RegExpExecArray | null;
-    while ((m = term.exec(text)) !== null) lineStarts.push(m.index + m[0].length);
-    cached = { lines, lineStarts };
+    cached = { lines: splitLines(text) };
     state.source.set(file, cached);
   }
   // Semantic name spans (#225), fetched once per file. Only the RTL pane asks: the C
@@ -3431,8 +3528,8 @@ function drawSource(
   line: number,
   endLine?: number,
 ) {
-  const { lines, lineStarts } = cached;
-  pane.setCtx({ file, lineStarts });
+  const { lines } = cached;
+  pane.setFile(file);
   // Remember the RTL pane's view so the Settings toggle can re-render in place.
   if (pane.semantic) state.sourceView = { file, line, endLine };
 
@@ -3446,7 +3543,7 @@ function drawSource(
   // Lexical syntax highlighting (#223). Tokenized once per render from the same cached
   // lines, so `lineTokens[i]` lines up with `lines[i]`. Each token renders as a bare text
   // node (`plain`) or a themed `.tok-*` span; the concatenation is the original line, so
-  // `sourceOffsetAt` still resolves a byte offset (via `lineColumn`).
+  // `sourcePositionAt` still finds the column (via `lineColumn`).
   // Semantic name coloring (#225) then splits `plain` tokens at the model's identifier
   // spans — lexer authoritative for lexical classes, model for names. Skipped when the
   // pane is lexical-only, the toggle is off, or the model carries no refs; the concat
@@ -4295,14 +4392,9 @@ function renderPicker(
 
 // -- source right-click → schematic / waveform (#19) -----------------------
 
-// Resolve a screen point in the source pane to a file byte offset, using the
-// caret position under the cursor plus the line's precomputed start offset.
-function sourceOffsetAt(
-  ctx: { lineStarts: number[] } | null,
-  x: number,
-  y: number,
-): number | null {
-  if (!ctx) return null;
+// Resolve a screen point in a source pane to the line and column of the caret position
+// under the cursor, as `api.probeSource` takes them.
+function sourcePositionAt(x: number, y: number): { line: number; col: number } | null {
   const doc = document as Document & {
     caretRangeFromPoint?: (x: number, y: number) => Range | null;
     caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
@@ -4320,13 +4412,20 @@ function sourceOffsetAt(
   const el = node.nodeType === Node.TEXT_NODE ? node.parentElement : (node as Element);
   const lineDiv = el?.closest<HTMLElement>(".line");
   if (!lineDiv?.dataset.lineIndex) return null;
-  const start = ctx.lineStarts[Number(lineDiv.dataset.lineIndex)];
+  const line = Number(lineDiv.dataset.lineIndex) + 1;
   // A click on the line-number gutter resolves to the start of the line's code.
-  if (el?.closest(".ln")) return start;
+  if (el?.closest(".ln")) return { line, col: 1 };
   // Syntax highlighting (#223) splits a line into many token nodes, so the caret's `col`
   // is an offset within one token — sum the tokens before it to recover the line column.
-  if (node.nodeType === Node.TEXT_NODE) return start + lineColumn(lineDiv, node, col);
-  return start + col; // element-level caret (rare) — preserve prior behavior
+  if (node.nodeType === Node.TEXT_NODE) col = lineColumn(lineDiv, node, col);
+  return { line, col: col + 1 }; // an element-level caret (rare) counts nodes: near enough
+}
+
+/** Ask what stands under the mouse in the source pane that shows `file`. */
+async function probeClick(file: number | null, ev: MouseEvent): Promise<ProbeResponse | null> {
+  const at = sourcePositionAt(ev.clientX, ev.clientY);
+  if (!at || file == null) return null;
+  return api.probeSource(file, at.line, at.col, context());
 }
 
 function closeContextMenu() {
@@ -4426,10 +4525,8 @@ function onSourceClick(ev: MouseEvent) {
 // object has no trace signal).
 async function onSourceContextMenu(ev: MouseEvent) {
   ev.preventDefault();
-  const offset = sourceOffsetAt(sourceCtx, ev.clientX, ev.clientY);
-  if (offset == null || !sourceCtx) return;
   const gen = designGen;
-  const resp = await api.probeSource(sourceCtx.file, offset, context());
+  const resp = await probeClick(sourceFile, ev);
   if (resp) await openSourceMenu(resp, ev, gen); // else nothing resolvable at this position
 }
 
@@ -4439,7 +4536,7 @@ async function onSourceContextMenu(ev: MouseEvent) {
 // `gen` is the `designGen` the click was made under.
 async function openSourceMenu(resp: ProbeResponse, ev: MouseEvent, gen: number) {
   const waveItem = await appendWaveItem(resp);
-  if (gen !== designGen) return; // probed at an offset in the replaced design's text
+  if (gen !== designGen) return; // probed at a place in the replaced design's text
   openContextMenu(ev.clientX, ev.clientY, [
     {
       label: "Show in schematic",
@@ -4459,10 +4556,8 @@ async function openSourceMenu(resp: ProbeResponse, ev: MouseEvent, gen: number) 
 // text drag-selection so tracing doesn't fight a copy.
 async function onCSourceClick(ev: MouseEvent) {
   if (!window.getSelection()?.isCollapsed) return;
-  const offset = sourceOffsetAt(csrcCtx, ev.clientX, ev.clientY);
-  if (offset == null || !csrcCtx) return;
   const gen = designGen;
-  const resp = await api.probeSource(csrcCtx.file, offset, context());
+  const resp = await probeClick(csrcFile, ev);
   if (resp && gen === designGen) await showInSource(resp);
 }
 
@@ -4470,10 +4565,8 @@ async function onCSourceClick(ev: MouseEvent) {
 // Append to waveform), resolved through the provenance map to the RTL node.
 async function onCSourceContextMenu(ev: MouseEvent) {
   ev.preventDefault();
-  const offset = sourceOffsetAt(csrcCtx, ev.clientX, ev.clientY);
-  if (offset == null || !csrcCtx) return;
   const gen = designGen;
-  const resp = await api.probeSource(csrcCtx.file, offset, context());
+  const resp = await probeClick(csrcFile, ev);
   if (resp) await openSourceMenu(resp, ev, gen);
 }
 
