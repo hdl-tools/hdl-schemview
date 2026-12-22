@@ -5,7 +5,7 @@ import {
   nodeId,
   portId,
   fitZoom,
-  ffRole,
+  ffRoles,
   FF_W,
   FF_H,
   FF_TOP,
@@ -912,7 +912,9 @@ describe("modport bundle pin (#125)", () => {
   });
 });
 
-describe("ffRole", () => {
+describe("ffRoles", () => {
+  const ffRole = (p: SchPort) => ffRoles([p])[0];
+
   it("prefers the model role fact over name conventions (#59)", () => {
     // Neither name matches the clk/rst regexes — only the model fact can
     // classify these correctly.
@@ -942,6 +944,37 @@ describe("ffRole", () => {
     // Word-bounded: names merely containing "en"/"ce" stay data.
     expect(ffRole({ id: 11, name: "wen", side: "west" })).toBe("data");
     expect(ffRole({ id: 12, name: "end", side: "west" })).toBe("data");
+  });
+
+  it("does not guess a reset or clock the model already tagged (#324)", () => {
+    // Pins arrive in edge order, so the look-alikes may well come first.
+    const roles = ffRoles([
+      { id: 1, name: "clk_div_sel", side: "west" },
+      { id: 2, name: "reset_val", side: "west" },
+      { id: 3, name: "gated_ck", side: "west", role: "clk" },
+      { id: 4, name: "arst", side: "west", role: "reset" },
+    ]);
+    expect(roles).toEqual(["data", "data", "clk", "reset"]);
+  });
+
+  it("guesses at most one reset and one clock (#324)", () => {
+    const west = (id: number, name: string): SchPort => ({ id, name, side: "west" });
+    expect(ffRoles([west(1, "rst_a"), west(2, "rst_b")])).toEqual(["reset", "data"]);
+    expect(ffRoles([west(1, "clk"), west(2, "clk_div_sel")])).toEqual(["clk", "data"]);
+    // A pin matching both conventions is spent on the clock, not on both.
+    expect(ffRoles([west(1, "clk_rst"), west(2, "rst_n")])).toEqual(["clk", "reset"]);
+  });
+
+  it("never takes a bus for a reset or clock by its name (#324)", () => {
+    // `if (rst) q <= 0; else q <= reset_val;` — nothing is tagged, and pins come in
+    // declaration order.
+    const roles = ffRoles([
+      { id: 1, name: "reset_val", side: "west", width: "[7:0]" },
+      { id: 2, name: "clk_ratio", side: "west", width: "[3:0]" },
+      { id: 3, name: "clk", side: "west" },
+      { id: 4, name: "rst", side: "west" },
+    ]);
+    expect(roles).toEqual(["data", "data", "clk", "reset"]);
   });
 });
 
@@ -1031,6 +1064,73 @@ describe("ffChild", () => {
     expect(south).toHaveLength(1);
     expect(south[0].id).toBe(portId(8));
     expect(south[0].x).toBe(c.width! / 2);
+  });
+});
+
+// Every wire must find a layout port, or ELK rejects the whole graph and the
+// pane is empty. Laid out for real: that rejection is the symptom.
+describe("FF pins that merely sound like a reset or clock (#324)", () => {
+  const layFf = async (inputs: SchPort[]) => {
+    const g: SchematicGraph = {
+      root: "s",
+      nodes: [
+        ...inputs.map((p) => ({
+          id: p.id + 100,
+          kind: "Port" as const,
+          label: p.name,
+          path: `s.${p.name}`,
+          expandable: false,
+          ports: [{ id: p.id + 200, name: p.name, side: "east" as const }],
+        })),
+        {
+          id: 1,
+          kind: "FF",
+          label: "FF",
+          path: "s.r",
+          expandable: false,
+          ports: [...inputs, { id: 9, name: "q", side: "east", dangling: true }],
+        },
+      ],
+      edges: inputs.map((p, i) => ({ id: i, source: p.id + 200, target: p.id, net: p.name })),
+    };
+    const laid = await layout(g);
+    expect(laid.edges).toHaveLength(inputs.length);
+    for (const e of laid.edges) expect(e.sections, e.id).toHaveLength(1);
+    const ports = laid.children.find((c: any) => c.id === nodeId(1)).ports;
+    expect(new Set(ports.map((p: any) => `${p.x},${p.y}`)).size).toBe(ports.length);
+    // What the renderer reads: the role and wall each pin was laid out with.
+    return (id: number) => {
+      const p = ports.find((q: any) => q.id === portId(id));
+      return [p.ffRole, p.layoutOptions["elk.port.side"]];
+    };
+  };
+  const clk: SchPort = { id: 2, name: "clk", side: "west", role: "clk" };
+
+  it("lays out a data input named reset_val beside a real async reset", async () => {
+    const pin = await layFf([
+      clk,
+      { id: 3, name: "reset_val", side: "west", width: "[7:0]" },
+      { id: 4, name: "rst_n", side: "west", role: "reset" },
+    ]);
+    expect(pin(2)).toEqual(["clk", "WEST"]);
+    expect(pin(3)).toEqual(["data", "WEST"]);
+    expect(pin(4)).toEqual(["reset", "SOUTH"]);
+  });
+
+  it("lays out two synchronous resets", async () => {
+    const pin = await layFf([
+      clk,
+      { id: 3, name: "rst_a", side: "west" },
+      { id: 4, name: "rst_b", side: "west" },
+    ]);
+    expect(pin(3)).toEqual(["reset", "SOUTH"]);
+    expect(pin(4)).toEqual(["data", "WEST"]);
+  });
+
+  it("gives clk_div_sel a data row of its own, off the clock wedge", async () => {
+    const pin = await layFf([clk, { id: 3, name: "clk_div_sel", side: "west" }]);
+    expect(pin(2)).toEqual(["clk", "WEST"]);
+    expect(pin(3)).toEqual(["data", "WEST"]);
   });
 });
 
