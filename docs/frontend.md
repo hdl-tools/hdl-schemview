@@ -417,6 +417,10 @@ background, so the user can act in between and answers can arrive out of order:
 - `SourcePane.gen` and `sourceJump` drop a source render or jump when a newer one was asked
   for while its file was being read.
 
+**A file's lines are built once.** `SourcePane.drawn` says which `state.source` entry and name
+spans the pane shows. A jump within that file only moves the highlight (#359).
+`resetDesignState` clears it, because file numbers are reused.
+
 **Highlighting is by line number, not byte offset.** `SourceLoc` carries `line` and
 `end_line`, and `highlightLineRange` lights `line..=end_line`, so Show-in-source lands on
 the right line regardless of the `def_range` offset basis. An earlier byte-offset approach
