@@ -210,8 +210,9 @@ globally.
   `[http]` in `%USERPROFILE%\.cargo\config.toml`, or
   `setx CARGO_HTTP_CHECK_REVOKE false` then reopen the shell.
 - **Icons:** the app ships a full icon set incl. `icons/icon.ico`, which Windows
-  `tauri-build` embeds as a resource. To regenerate from a source image:
-  `npm run tauri icon path/to/icon.png`.
+  `tauri-build` embeds as a resource. They are made from `src/logo.svg`, and the 16 and 24
+  pixel ones from the simpler `src-tauri/icons/logo-small.svg`. After changing a drawing,
+  run `npm run icons`.
 
 ## Running from Nix (Linux)
 
