@@ -7,8 +7,8 @@
 #
 # Usage:  fixtures/regen.sh [fixture_name]   (default: picorv32_soc)
 #
-# Requires Verilator 5.x. A pinned Verilator is provided via flake.nix
-# (`nix develop`); the apt package (5.020) is the verified fallback.
+# Requires Verilator 5.x. Traces to be committed must come from the pinned one in
+# flake.nix (`nix develop .#verilator`); other releases emit different scope counts.
 set -euo pipefail
 
 FIX="${1:-picorv32_soc}"
