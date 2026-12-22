@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
+  decodeTraceSteps,
+  encodeTraceSteps,
   filterSignals,
   isTextEntryTag,
   moveIndex,
@@ -138,6 +140,37 @@ describe("truncateTrace", () => {
     // A stale click from a re-rendered bar must not empty the canvas.
     expect(truncateTrace(steps, -1)).toBe(steps);
     expect(truncateTrace(steps, 9)).toBe(steps);
+  });
+});
+
+describe("a stored step list", () => {
+  it("reads back as it was saved", () => {
+    const steps: TraceStep[] = [
+      { path: "top.a", dir: "in", depth: 2, fanout: 40 },
+      { path: "top.b", dir: "out" },
+      { path: "top.c", dir: "inout" },
+    ];
+    expect(decodeTraceSteps(encodeTraceSteps(steps))).toEqual(steps);
+  });
+
+  it("drops malformed steps and keeps the others", () => {
+    const good = step("top.a", "in");
+    const bad = [
+      null,
+      1,
+      {},
+      { dir: "in" },
+      { path: 1, dir: "in" },
+      { path: "top.b" },
+      { path: "top.b", dir: "up" },
+      { ...good, depth: "2" },
+      { ...good, fanout: null },
+    ];
+    expect(decodeTraceSteps(JSON.stringify({ steps: [...bad, good] }))).toEqual([good]);
+  });
+
+  it.each(["", "{", "null", "1", "[]", "{}", '{"steps":{}}'])("is no step list: %j", (raw) => {
+    expect(decodeTraceSteps(raw)).toBeNull();
   });
 });
 

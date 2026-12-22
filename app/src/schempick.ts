@@ -54,6 +54,33 @@ export function truncateTrace(steps: TraceStep[], i: number): TraceStep[] {
   return steps.slice(0, i + 1);
 }
 
+// The step list as text for a schematic pop-out, which walks the same trace (#244 PR3).
+export function encodeTraceSteps(steps: TraceStep[]): string {
+  return JSON.stringify({ steps });
+}
+
+// Read a step list back; null when it is not one. Storage is user-visible and survives a
+// version change, so a malformed step is dropped rather than sent to the backend.
+export function decodeTraceSteps(raw: string): TraceStep[] | null {
+  let steps: unknown;
+  try {
+    steps = (JSON.parse(raw) as { steps?: unknown } | null)?.steps;
+  } catch {
+    return null;
+  }
+  return Array.isArray(steps) ? steps.filter(isTraceStep) : null;
+}
+
+function isTraceStep(s: Partial<TraceStep> | null): s is TraceStep {
+  const optional = (n: unknown) => n === undefined || typeof n === "number";
+  return (
+    typeof s?.path === "string" &&
+    (s.dir === "in" || s.dir === "out" || s.dir === "inout") &&
+    optional(s.depth) &&
+    optional(s.fanout)
+  );
+}
+
 // A step's label for the trace bar: the signal's own name (the last path segment,
 // which is what the schematic labels a wire with) plus the direction it was
 // expanded in. Bit-selects and indices survive because only the final `.` splits.

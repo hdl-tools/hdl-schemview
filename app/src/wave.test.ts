@@ -25,6 +25,7 @@ import {
   reresolveLane,
   laneCounterSeeds,
   flattenLanes,
+  isShown,
   visibleLanes,
   withTrailingEmptyGroup,
   normalizeGroups,
@@ -530,6 +531,30 @@ describe("defaultDisplayUnit", () => {
   it("falls back to ns for unknown / out-of-range native units", () => {
     expect(defaultDisplayUnit(null)).toBe("ns");
     expect(defaultDisplayUnit({ factor: 1, unit: "fs" })).toBe("ns");
+  });
+});
+
+describe("isShown", () => {
+  const lane = (ref: number, path?: string, slice?: { hi: number; lo: number }) =>
+    ({ key: 1, ref, name: "s", path, slice, values: [] }) as WaveTrace;
+
+  it("goes by path, not by the trace entry several names share", () => {
+    const lanes = [lane(5, "top.bus.valid")];
+    expect(isShown(lanes, "top.bus.valid", 5)).toBe(true);
+    expect(isShown(lanes, "top.core.mem_valid", 5)).toBe(false);
+    // The lane's entry moves on a trace swap; it is still the same signal.
+    expect(isShown(lanes, "top.bus.valid", 6)).toBe(true);
+  });
+
+  it("does not take a sub-bus for its parent", () => {
+    const slice = lane(-1, "top.bus", { hi: 7, lo: 0 });
+    expect(isShown([slice], "top.bus", 6)).toBe(false);
+    expect(isShown([slice, lane(6, "top.bus")], "top.bus", 6)).toBe(true);
+  });
+
+  it("compares trace entries for a signal without a path", () => {
+    expect(isShown([lane(5, "top.a")], undefined, 5)).toBe(true);
+    expect(isShown([lane(5, "top.a")], undefined, 6)).toBe(false);
   });
 });
 

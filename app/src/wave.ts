@@ -19,8 +19,8 @@ export interface WaveTrace {
   name: string;
   path?: string; // canonical model node path, so a lane re-resolves across traces (#170)
   // A derived sub-bus of the signal at `path` (#179): `parent[hi:lo]`. Carried so a
-  // trace swap re-derives the slice from the parent's new values instead of dropping
-  // the lane. Absent on a plain lane.
+  // trace swap or a pop-out re-derives the slice from the parent's values instead of
+  // dropping the lane. Absent on a plain lane.
   slice?: { hi: number; lo: number };
   values: ValueChange[];
   radix?: Radix; // per-signal display radix; defaults to hex for multi-bit buses
@@ -76,6 +76,17 @@ export interface WaveGroup {
 // `maxTime`/dedupe still work against.
 export function flattenLanes(groups: readonly WaveGroup[]): WaveTrace[] {
   return groups.flatMap((g) => g.waves);
+}
+
+// Whether a signal already has a lane (#340). By model path: names of one net share a trace
+// `ref` and are still different signals. A sub-bus carries its parent's path and does not
+// count. `ref` decides only for a signal without a path.
+export function isShown(
+  lanes: readonly WaveTrace[],
+  path: string | undefined,
+  ref?: number,
+): boolean {
+  return lanes.some((l) => (path === undefined ? l.ref === ref : l.path === path && !l.slice));
 }
 
 // The lanes actually drawn: those of non-collapsed groups, in order. A collapsed group
