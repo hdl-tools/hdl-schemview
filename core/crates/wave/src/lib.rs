@@ -2,7 +2,8 @@
 //!
 //! Phase 0 scope: open a trace (VCD/FST/GHW, auto-detected) and walk its scope
 //! hierarchy so the matcher (Phase 1) can map scope paths to NodeIds. Signal
-//! value loading stays lazy (wellen's per-signal model); we don't pull bodies.
+//! values are decoded one signal at a time, but opening a VCD or GHW reads the
+//! whole file; only FST leaves the value data on disk.
 
 use anyhow::{Context, Result};
 use wellen::simple::Waveform;
@@ -39,7 +40,10 @@ fn unit_str(u: wellen::TimescaleUnit) -> &'static str {
     }
 }
 
-/// A loaded waveform header (hierarchy known; signal bodies lazy).
+/// An open trace: the hierarchy, plus the source that signal values are loaded from.
+///
+/// Open a trace once and keep it: for VCD and GHW that source is the whole trace in
+/// memory, so a second open costs as much as the first.
 pub struct LoadedWave {
     wave: Waveform,
 }

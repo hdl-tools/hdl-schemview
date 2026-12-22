@@ -83,7 +83,8 @@ remove, separately from the validation it would keep. The `unchecked` one is `un
 ### `wave` — `svxprobe-wave`
 
 VCD / FST / GHW trace loading via [wellen](https://github.com/ekiwi/wellen), lazy
-per-signal.
+per-signal. Opening a VCD or GHW reads the whole file, so a session opens its trace once and
+keeps it (#336).
 
 ### `matcher` — `svxprobe-matcher`
 
