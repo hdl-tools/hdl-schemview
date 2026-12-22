@@ -522,8 +522,9 @@ function captureView(): ViewState {
 }
 
 // Stash the on-screen scope's viewport (keyed by path) before navigating away,
-// so returning to it restores zoom + scroll instead of re-fitting.
+// so returning to it restores zoom + scroll instead of re-fitting. A trace is not a scope.
 function rememberCurrentView() {
+  if (schemMode === "trace") return;
   const cur = state.stack[state.stack.length - 1];
   if (cur) viewCache.set(cur.path, captureView());
 }
@@ -800,9 +801,14 @@ function onPaletteNav(e: KeyboardEvent) {
   } else if (e.key === "Enter") {
     e.preventDefault();
     const s = paletteRows[paletteActive];
-    if (s?.in_trace) void pickPaletteSignal(s.path);
+    if (s && canPick(s)) void pickPaletteSignal(s.path);
   }
 }
+
+// In trace mode the action is "expand this signal", which the waveform trace has no
+// bearing on — so every row is live, and dimming (the #171 "inert" convention) would
+// misreport a usable row as unusable.
+const canPick = (s: SignalEntry) => schemMode === "trace" || s.in_trace;
 
 async function openSchemPalette() {
   const scope = paletteScope();
@@ -882,10 +888,7 @@ function renderPaletteList() {
     row.className = "snode";
     row.id = `schem-opt-${i}`;
     row.setAttribute("role", "option");
-    // In trace mode the action is "expand this signal", which the waveform trace
-    // has no bearing on — so every row is live, and dimming (the #171 "inert"
-    // convention) would misreport a usable row as unusable.
-    const usable = schemMode === "trace" || s.in_trace;
+    const usable = canPick(s);
     if (!usable) row.classList.add("dim");
     if (isShown(lanes, s.path)) row.classList.add("added");
     if (i === paletteActive) {

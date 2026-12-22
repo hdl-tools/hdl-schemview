@@ -601,6 +601,31 @@ describe("expanding a trace (#347)", () => {
     expect(steps.at(-1)).toEqual({ path: "top.a", dir: "in", fanout: 35 });
   });
 
+  it("does not keep the trace's view as that of the scope below it", async () => {
+    api.scopeGraph.mockResolvedValue(wired([seed()]));
+    await load();
+    await drawn();
+    const fitted = zoomed();
+    await start(wired([seed()]));
+    for (let i = 0; i < 3; i++) $("zoom-in").click();
+    expect(zoomed()).not.toBe(fitted);
+    $("set-gate-level").click();
+    await vi.waitFor(() => expect($("mode-hier").classList.contains("active")).toBe(true));
+    await vi.waitFor(() => expect(zoomed()).toBe(fitted));
+  });
+
+  it("expands a signal that is not in the waveform from the keyboard", async () => {
+    api.scopeSignals.mockResolvedValue([
+      { path: "top.b", name: "b", kind: "Net", in_trace: false },
+    ]);
+    await start(wired([seed()]));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    await vi.waitFor(() => expect($("schem-palette-list").querySelector(".snode")).not.toBeNull());
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true });
+    await answer(wired([seed(), reader()]), () => $("schem-palette-input").dispatchEvent(enter));
+    expect(api.traceGraph.mock.lastCall![0].at(-1)).toMatchObject({ path: "top.b" });
+  });
+
   it("holds what is left when a step is taken back", async () => {
     await start(wired([seed()]));
     await answer(wired([driver(), seed()]), () => expand("fan-in of top.a"));
