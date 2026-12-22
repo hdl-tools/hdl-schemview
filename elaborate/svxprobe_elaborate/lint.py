@@ -25,7 +25,7 @@ from pyslang import Bag, SourceManager
 from pyslang.ast import Compilation, CompilationOptions
 from pyslang.syntax import SyntaxTree
 
-from .elaborate import parse_filelist
+from .elaborate import collect_sources, preprocessor_options
 
 
 def _kind_name(sym: Any) -> str:
@@ -161,7 +161,10 @@ def lint_compilation(
 
 
 def _build_compilation(
-    files: list[str], top: Optional[str], include_dirs: Optional[list[str]]
+    files: list[str],
+    top: Optional[str],
+    include_dirs: Optional[list[str]],
+    defines: Optional[list[str]],
 ) -> tuple[Compilation, SourceManager]:
     opts = CompilationOptions()
     if top:
@@ -171,7 +174,7 @@ def _build_compilation(
     for inc in include_dirs or []:
         sm.addUserDirectories(inc)
     comp = Compilation(Bag([opts]))
-    comp.addSyntaxTree(SyntaxTree.fromFiles(files, sm))
+    comp.addSyntaxTree(SyntaxTree.fromFiles(files, sm, Bag([preprocessor_options(defines)])))
     return comp, sm
 
 
@@ -179,8 +182,9 @@ def lint_files(
     files: list[str],
     top: Optional[str] = None,
     include_dirs: Optional[list[str]] = None,
+    defines: Optional[list[str]] = None,
 ) -> list[Finding]:
-    comp, sm = _build_compilation(files, top, include_dirs)
+    comp, sm = _build_compilation(files, top, include_dirs, defines)
     return lint_compilation(comp, sm)
 
 
@@ -207,7 +211,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="append",
         default=[],
         metavar="FILE",
-        help="EDA-style filelist of sources/+incdir+/-I/-f (repeatable).",
+        help="EDA-style filelist of sources/+incdir+/-I/+define+/-D/-f (repeatable).",
     )
     ap.add_argument(
         "-I",
@@ -217,18 +221,31 @@ def main(argv: Optional[list[str]] = None) -> int:
         metavar="DIR",
         help="Add an include directory (repeatable).",
     )
+    ap.add_argument(
+        "-D",
+        "--define",
+        action="append",
+        default=[],
+        metavar="NAME[=VALUE]",
+        help="Define a preprocessor macro, 1 if no value is given (repeatable; "
+        "+define+NAME[=VALUE]+... also works). Overrides a filelist's define.",
+    )
     args = ap.parse_args(argv)
 
-    files: list[str] = list(args.files)
-    include_dirs: list[str] = list(args.include)
-    seen: set[str] = set()
-    for fl in args.filelist:
-        parse_filelist(fl, files, include_dirs, seen)
+    try:
+        files, include_dirs, defines = collect_sources(args)
+    except (OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
 
     if not files:
         ap.error("no source files given (pass files and/or -f FILELIST)")
 
-    findings = lint_files(files, args.top, include_dirs)
+    try:
+        findings = lint_files(files, args.top, include_dirs, defines)
+    except OSError as e:  # a source file that is missing or unreadable
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     for f in findings:
         print(f"error: {f.message()}", file=sys.stderr)
     if findings:

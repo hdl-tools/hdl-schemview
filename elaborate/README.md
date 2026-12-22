@@ -58,13 +58,15 @@ uv run svxprobe-elaborate --top picorv32_soc \
     ../fixtures/picorv32_soc/rtl/soc_mem.sv \
     ../fixtures/picorv32_soc/rtl/picorv32_soc.sv -o /tmp/hierarchy.json
 
-# …or drive it from EDA-style filelists (repeatable -f; supports nested -f,
-# +incdir+DIR, -I DIR; paths resolve relative to each filelist's own dir):
+# …or drive it from EDA-style filelists (repeatable -f; see "Filelists" below):
 uv run svxprobe-elaborate --top picorv32_soc \
     -f ../fixtures/picorv32_soc/picorv32_soc.f -o /tmp/hierarchy.json
 
 # Add include directories directly:
 uv run svxprobe-elaborate --top core -I ../rtl/include rtl/top.sv -o /tmp/h.json
+
+# Define preprocessor macros directly, to match what the simulation was built with:
+uv run svxprobe-elaborate --top core -D USE_INV -D WIDTH=8 rtl/top.sv -o /tmp/h.json
 
 # Validate any model document against the schema
 uv run python -m svxprobe_elaborate.validate /tmp/hierarchy.json
@@ -81,8 +83,9 @@ uv run python -m svxprobe_elaborate.lint --top picorv32_soc <files…>
 | --- | --- |
 | `files…` (positional) | SystemVerilog sources. Combine freely with `-f`. |
 | `--top <name>` | Top module. Recommended — most file sets declare >1 module. |
-| `-f`, `--filelist <f>` | EDA-style filelist (repeatable; nested `-f`, `+incdir+DIR`, `-I DIR`). |
+| `-f`, `--filelist <f>` | EDA-style filelist (repeatable; see [Filelists](#filelists)). |
 | `-I`, `--include <dir>` | Include directory (repeatable). |
+| `-D`, `--define <NAME[=VALUE]>` | Preprocessor macro (repeatable); `1` when no value is given. `+define+A=B+C` works here too. Overrides a filelist's define of the same name. |
 | `-o`, `--out <path>` | Output path. Defaults to `-` (stdout). |
 | `--gate-level` | Decompose process/assign expressions into gate/mux primitive nodes (#157, [ADR 0005](../docs/decisions/0005-optional-gate-level-projection.md)). |
 | `--name-refs` | Emit identifier-occurrence spans for semantic source coloring and usage-click resolution (#225). |
@@ -92,6 +95,30 @@ uv run python -m svxprobe_elaborate.lint --top picorv32_soc <files…>
 
 Every flag past `-o` is **opt-in and additive**: `schema_version` stays `1` and the
 default output is byte-identical without them.
+
+### Filelists
+
+`-f` reads the common subset of EDA filelists. Paths resolve relative to the filelist
+that names them. The [lint](#usage) entry point takes the same `-f`, `-I` and `-D`.
+
+| Entry | Meaning |
+| --- | --- |
+| `path/to/file.sv` | Source file. |
+| `-f <file>`, `-F <file>` | Nested filelist; its sources, include directories and defines all count. |
+| `+incdir+DIR+DIR…`, `-I DIR` | Include directories. |
+| `+define+NAME[=VALUE]+…` | Macros, separated by `+`: `+define+A=B+C` defines `A` as `B` and `C` as `1`. The last define of a name wins. |
+| `-D NAME[=VALUE]` | One macro, so the value may itself contain `+`. |
+| `// …`, `# …` | Comment, on its own line or after a space. |
+| `$NAME`, `${NAME}`, `$(NAME)` | Environment variable; left as written when unset. |
+
+Quote names that contain spaces, with `"…"` or, around a whole entry, `'…'`. An apostrophe
+anywhere else is part of the value, so `+define+ADDR=32'h80` needs no quoting. A backslash is kept as written, so Windows paths work,
+except before a quote or a space, which it escapes: `+define+MSG=\"hello\"` defines a
+string literal.
+
+Any other directive (`-y`, `-timescale`, `+libext+…`, …) prints one warning on stderr with
+the filelist and line, and is ignored. A `-v` library file also warns, but is still read, as
+an ordinary source, so that the cells it defines are not missing from the design.
 
 ### Reproducing the committed golden
 
