@@ -147,9 +147,9 @@ Download the build for your system from the
 | Other Linux (x64) | `*_amd64.AppImage` |
 | macOS (Apple silicon) | `*_aarch64.dmg` (built in CI, not yet tested on a real Mac) |
 
-> **v0.2.0 on Linux** needs glibc 2.39 or later (Ubuntu 24.04 or newer), and its `.deb` and
-> `.rpm` install the command as `hdl-schemview-app`. Both are fixed on `main` for the next
-> release: glibc 2.35 (Ubuntu 22.04) will be enough, and the command will be `hdl-schemview`.
+> **On Linux**, v0.3.0 needs glibc 2.35 or later (Ubuntu 22.04 or newer) and installs the
+> command `hdl-schemview`. The older v0.2.0 needs glibc 2.39, and its `.deb` and `.rpm` call
+> the command `hdl-schemview-app`.
 
 To load RTL straight from a filelist, the app also needs the elaboration harness, which
 these builds do not include. Without it you can still open a `hierarchy.json` made
