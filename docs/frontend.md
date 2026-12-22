@@ -77,8 +77,8 @@ full-window.
   one clock with 200,000 changes exceeds it. The pop-out loads the design and trace named
   in the snapshot into its own session, whatever main has loaded since. It shows the
   lanes' names at once, and their values when all are fetched, by model path
-  (`refetchLanes`). A snapshot from before that change still brings its values, and they
-  are used as they are.
+  (`refetchLanes`). A snapshot from before that change still brings its values, but not
+  their kind. They are used only for a lane without a model path, a sub-bus of a sub-bus.
 - If storage refuses the snapshot, the log says so and no window opens. In a pop-out that
   just loaded another trace it is only a warning: the pane shows the new trace, and only a
   reload of the window would go back to the old one.
@@ -303,6 +303,7 @@ parent's path and does not count as the parent.
 trace-specific and the model path is the portable key. That is what lets `loadTraceOnly`
 re-resolve every lane against a newly picked trace (`reresolveLane`), dropping signals the
 new trace lacks and re-deriving sub-buses from `WaveTrace.slice` + the signal's path. A
+sub-bus is dropped too if the signal is a real or a string in the new trace. A
 sub-bus of a sub-bus stores its bits counted in the signal itself. The fetches can take
 seconds and the pane stays usable meanwhile: lanes made in that time are fetched too, and
 all are replaced together, just before the pane is rebuilt, because `redrawTracks` matches
@@ -311,10 +312,17 @@ lanes to rows by position.
 ### Geometry and reading
 
 `wave.ts` owns time-window mapping, zoom/pan, segments, value-at-time, ruler ticks and the
-per-trace/ruler canvas drawing. Native trace values are binary strings; `formatValue` and
-`sliceBits` do conversion and slicing. Enum/FSM signals show the **state name** by default,
+per-trace/ruler canvas drawing. `WaveTrace.values` is the backend's `SignalValues`. If its
+`kind` is `bits`, the values are binary strings; `formatValue` and `sliceBits` do conversion
+and slicing. Enum/FSM signals show the **state name** by default,
 decoded from `WaveLink.enum_map` → `WaveTrace.enumMap` via `enumName`/`displayValue`, with
 x/z and unmapped values falling back to the radix.
+
+A signal of another `kind` (#361) is shown as it is, in bands like a bus and never as a
+level. The label of a long real is cut off or rounded (`≈`); the value column has all
+digits. An event has a transition wherever it happens, and no value. The lane menu disables
+radix and sub-bus and says why. The lane keeps its radix and state names for a trace in which
+the signal has bits.
 
 Left-click sets marker **A**, right-click marker **B**; the header shows A/B/Δ and the
 value column reads each trace's value at A. A unit dropdown rescales the ruler and readout
@@ -324,8 +332,7 @@ via the trace's real timescale, while marker and window state stay in **raw tick
 finds the visible changes by binary search and merges those that share a pixel column into
 one segment, so a lane draws at most about one segment per pixel. What needs the whole lane
 — whether it is digital, and running counts of level edges and unknown values — is worked
-out once per samples array and cached (`laneSummary`), so never change a `values` array in
-place. A merged column shows a transition (on a single-bit lane only if the level changes);
+out once per `SignalValues` and cached (`laneSummary`), so never change one in place. A merged column shows a transition (on a single-bit lane only if the level changes);
 if it hides an x or z, or an unknown value is narrower than a pixel, the column is painted
 solid red on top of the lane. `valueAt`, `valueAtMarker` and `nearestEdge` are binary
 searches too, and rely on samples being in time order.

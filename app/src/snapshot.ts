@@ -14,7 +14,7 @@ import {
   type WaveGroup,
   type WaveTrace,
 } from "./wave";
-import type { ValueChange } from "./types";
+import type { SignalValues } from "./types";
 
 // What a window last loaded, so that a waveform pop-out can boot its own session on the
 // same design (#170): a pre-elaborated model, or a designlist to re-elaborate.
@@ -52,7 +52,8 @@ export function encodeWave(snap: WaveSnapshot): string {
 // Read a snapshot back; null when there is none. Storage survives an update and can be
 // edited, so whatever is malformed is left out instead of failing the window.
 //
-// A lane comes back without values, unless the version before #343 stored them.
+// A lane comes back without values, except one of the version before #343 that has no path
+// (see decodeValues).
 export function decodeWave(raw: string | null): WaveSnapshot | null {
   let parsed: unknown;
   try {
@@ -90,7 +91,6 @@ const obj = (v: unknown): Obj | null =>
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 const isNum = (v: unknown): v is number => typeof v === "number";
 const isStr = (v: unknown): v is string => typeof v === "string";
-const isChange = (v: unknown): v is ValueChange => isNum(obj(v)?.time) && isStr(obj(v)?.value);
 
 function decodeLoad(s: Obj | null): LoadSpec | null {
   if (!s || !isStr(s.trace) || !isStr(s.srcRoot)) return null;
@@ -124,6 +124,19 @@ function decodeGroup(s: Obj): WaveGroup {
 
 const RADIXES: readonly Radix[] = ["bin", "oct", "dec", "hex"];
 
+// The version before #343 stored a list of changes, and gave a sub-bus of a sub-bus no path
+// to fetch it by. The other lanes are fetched again: it did not store the kind of a value.
+function decodeValues(s: Obj): SignalValues {
+  const signal: SignalValues = { kind: "bits", times: [], values: [] };
+  if (isStr(s.path)) return signal;
+  for (const c of list(s.values).map(obj)) {
+    if (!isNum(c?.time) || !isStr(c?.value)) continue;
+    signal.times.push(c.time);
+    signal.values.push(c.value);
+  }
+  return signal;
+}
+
 function decodeLane(s: Obj): WaveTrace | null {
   if (!isStr(s.name) || !isNum(s.ref)) return null;
   const range = obj(s.slice);
@@ -139,7 +152,7 @@ function decodeLane(s: Obj): WaveTrace | null {
     name: s.name,
     path: isStr(s.path) ? s.path : undefined,
     slice,
-    values: list(s.values).filter(isChange),
+    values: decodeValues(s),
     radix: RADIXES.find((r) => r === s.radix),
     enumMap: pairs.length ? new Map(pairs) : undefined,
     showName: typeof s.showName === "boolean" ? s.showName : undefined,

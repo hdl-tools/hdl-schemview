@@ -6,7 +6,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import html from "../index.html?raw";
-import type { Loaded, NodeRef, ProbeResponse, SourceFile } from "./types";
+import type { Loaded, NodeRef, ProbeResponse, SignalValues, SourceFile } from "./types";
 
 const api = vi.hoisted(() => ({
   loadDesign: vi.fn(),
@@ -747,9 +747,13 @@ describe("expanding a trace (#347)", () => {
 
 // A design of a few signals for the waveform tests, by model path. The trace of a session
 // is what `signalValues` answers from; `refs` maps each path to its entry there.
-const changes = (...values: string[]) => values.map((value, i) => ({ time: i * 10, value }));
+const changes = (...values: string[]): SignalValues => ({
+  kind: "bits",
+  times: values.map((_, i) => i * 10),
+  values,
+});
 let refs: Record<string, number>;
-let trace: Record<number, ReturnType<typeof changes>>;
+let trace: Record<number, SignalValues>;
 
 const signal = (path: string): ProbeResponse =>
   ({
@@ -1007,6 +1011,73 @@ describe("loading another trace under the lanes (#343)", () => {
   });
 });
 
+describe("a signal whose values are no bits (#361)", () => {
+  const item = (label: string) =>
+    [...document.querySelectorAll("#ctxmenu .ctx-item")].find((i) =>
+      i.textContent!.startsWith(label),
+    )!;
+  let swaps = 0;
+  const swapTo = async (values: SignalValues) => {
+    trace[7] = values;
+    const file = `other${swaps++}.fst`;
+    dialog.open.mockResolvedValue(file);
+    $("load-trace").click();
+    await vi.waitFor(() => expect($("status-log").textContent).toContain(`loaded trace ${file}`));
+    await frame();
+  };
+
+  beforeEach(async () => {
+    useSignals();
+    trace[7] = { ...changes("0", "1"), kind: "real" }; // top.state, which has state names
+    await load();
+    await pick("top.state");
+    await frame();
+  });
+
+  it("shows the value as it is", () => {
+    expect(pane().slice(1, 3)).toEqual(["top.state", "1"]);
+  });
+
+  it.each([
+    ["real", "a real number"],
+    ["string", "a string"],
+    ["event", "an event"],
+  ] as const)("disables radix and sub-bus on a %s, and says why", async (kind, why) => {
+    await swapTo({ ...changes("0101", "1010"), kind });
+    laneMenu(0);
+    for (const label of ["Change radix", "Create sub-bus…"]) {
+      expect(item(label).textContent).toBe(`${label} (${why})`);
+      expect(item(label).classList.contains("disabled")).toBe(true);
+      item(label).dispatchEvent(new MouseEvent("mouseenter"));
+      expect(document.getElementById("ctxsubmenu")).toBeNull();
+    }
+    expect(item("Add another view").classList.contains("disabled")).toBe(false);
+  });
+
+  it("goes back to state names, radix and sub-buses on a trace that has bits", async () => {
+    await swapTo(changes("0000", "0001"));
+    expect(pane().slice(1, 3)).toEqual(["top.state", "BUSY"]);
+    subBus(0, 1, 0);
+    await frame();
+    expect(pane().slice(3, 5)).toEqual(["top.state[1:0]", "1"]);
+
+    // A real has no bits for the sub-bus, and one asked for before the swap comes too late.
+    laneMenu(0);
+    choose("Create sub-bus");
+    await swapTo({ ...changes("1000", "2.5"), kind: "real" });
+    $("subbus-pop").querySelector("button")!.click();
+    expect(pane().slice(1, -1)).toEqual(["top.state", "2.5"]);
+  });
+
+  it("keeps its kind in a pop-out", async () => {
+    trace[7] = { ...changes("0", "1.5"), kind: "real" };
+    $("pop-waveform").click();
+    await vi.waitFor(() => expect(windows.opened).toHaveBeenCalled());
+    await bootPage(windows.opened.mock.lastCall![1]);
+    await vi.waitFor(() => expect(pane().slice(1, 3)).toEqual(["top.state", "1.5"]));
+  });
+});
+
 describe("popping out the waveform (#343)", () => {
   const seeded = () => localStorage.getItem("detach:waveform-1:wave")!;
   const popOut = async () => {
@@ -1246,15 +1317,16 @@ describe("popping out the waveform (#343)", () => {
   it("shows what the previous version stored", async () => {
     await popOut();
     const snap = JSON.parse(seeded());
+    const values = [{ time: 0, value: "00" }, { time: 10, value: "10" }];
     snap.groups[0].waves = [
-      { key: 1, ref: 6, name: "old", path: "top.bus", values: changes("0", "1"), radix: "hex" },
+      { key: 1, ref: 6, name: "old", path: "top.bus", values, radix: "hex" },
       // It gave a sub-bus of a sub-bus no path.
-      { key: 2, ref: -1, name: "old[3:0][1:0]", values: changes("00", "10"), radix: "hex" },
+      { key: 2, ref: -1, name: "old[3:0][1:0]", values, radix: "hex" },
     ];
     localStorage.setItem("detach:waveform-1:wave", JSON.stringify(snap));
     await enterPopOut();
     await vi.waitFor(() =>
-      expect(pane().slice(0, 5)).toEqual(["Group", "old", "1", "old[3:0][1:0]", "2"]),
+      expect(pane().slice(0, 5)).toEqual(["Group", "old", "ab12", "old[3:0][1:0]", "2"]),
     );
   });
 });
@@ -1552,7 +1624,7 @@ describe("acting while a load or a trace swap runs (#337)", () => {
   beforeEach(() => {
     trace = "old";
     api.probeNode.mockImplementation(async (path: string) => ({ ...probe(0, path), wave: wave() }));
-    api.signalValues.mockResolvedValue([{ time: 0, value: "1" }]);
+    api.signalValues.mockResolvedValue(changes("1"));
     dialog.open.mockResolvedValue("new.vcd");
   });
 
@@ -1632,9 +1704,9 @@ describe("acting while a load or a trace swap runs (#337)", () => {
 
   describe("with a lane", () => {
     beforeEach(async () => {
-      api.signalValues.mockImplementation(async (ref: number) => [
-        { time: 0, value: ref === refs.old ? "1" : "0" },
-      ]);
+      api.signalValues.mockImplementation(async (ref: number) =>
+        changes(ref === refs.old ? "1" : "0"),
+      );
       await append(probe(0));
       await vi.waitFor(() => expect(laneValues()).toEqual(["1"]));
     });
@@ -1679,7 +1751,7 @@ describe("acting while a load or a trace swap runs (#337)", () => {
       await vi.waitFor(() => expect(api.signalValues).toHaveBeenCalledOnce());
       act();
       expect(laneValues()).toHaveLength(values.length);
-      slow.resolve([{ time: 0, value: "0" }]);
+      slow.resolve(changes("0"));
       await swapped();
       expect(laneValues()).toEqual(values);
     });
@@ -1700,7 +1772,7 @@ describe("acting while a load or a trace swap runs (#337)", () => {
     await append({ ...probe(0), wave: wave() } as ProbeResponse);
     await flush();
     await load();
-    slow.resolve([]);
+    slow.resolve(changes());
     await flush();
     expect(lanes()).toBe(0);
   });
@@ -1796,11 +1868,7 @@ describe("acting while a load or a trace swap runs (#337)", () => {
 
 describe("redrawing the waveform (#333)", () => {
   it("draws once per animation frame, from the latest state", async () => {
-    const values = [
-      { time: 0, value: "0" },
-      { time: 100, value: "1" },
-    ];
-    api.signalValues.mockResolvedValue(values);
+    api.signalValues.mockResolvedValue(changes("0", "1"));
     const wave = { in_trace: true, signal_ref: 1, full_name: "top.s" };
     const resp = { ...probe(0), wave } as unknown as ProbeResponse;
     api.probeNode.mockResolvedValueOnce(resp);

@@ -45,7 +45,7 @@ SystemVerilog RTL
             └─ core/crates/model    → indices: path_index, src_index, wave_index
                  ├─ schematic       → SchematicGraph (scope_graph / expand / cone / trace)
                  ├─ xprobe          → cross-probe resolution
-                 └─ wave            → trace ValueChanges (wellen)
+                 └─ wave            → trace SignalValues (wellen)
                       └─ gui        → Session + serializable DTOs (UI-toolkit-free, CI-testable)
                            └─ app/src-tauri/src/lib.rs  → #[tauri::command]s over sessions
                                 └─ app/src/api.ts         → typed invoke() wrappers

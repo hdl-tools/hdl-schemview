@@ -287,12 +287,18 @@ export interface TreeNode {
   expandable: boolean;
   children: TreeNode[];
 }
-export interface ValueChange {
-  time: number;
-  value: string;
+// What a signal's values are. Mirrors svxprobe-wave's `ValueKind`.
+export type ValueKind = "bits" | "real" | "string" | "event";
+// All value changes of a signal, in time order: `values[i]` holds from `times[i]` on.
+// Mirrors svxprobe-wave's `SignalValues`. The bits of a "bits" signal run from the most
+// significant one down. An "event" has no value, so each of its values is "".
+export interface SignalValues {
+  kind: ValueKind;
+  times: number[];
+  values: string[];
 }
 
-// Trace timescale: each raw ValueChange.time tick equals `factor` of `unit`
+// Trace timescale: each raw tick of SignalValues.times equals `factor` of `unit`
 // (normalized short unit: "fs"/"ps"/"ns"/"us"/"ms"/"s", "" when unknown).
 export interface TraceTimescale {
   factor: number;

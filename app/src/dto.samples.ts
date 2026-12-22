@@ -7,12 +7,12 @@ import type {
   Projection,
   SchematicGraph,
   SignalEntry,
+  SignalValues,
   SourceFile,
   StartupArgs,
   TraceStep,
   TraceTimescale,
   TreeNode,
-  ValueChange,
 } from "./types";
 
 [
@@ -49,8 +49,11 @@ import type {
 ] satisfies SignalEntry[];
 
 [
-  {"time":0,"value":"1"},
-] satisfies ValueChange[];
+  {"kind":"bits","times":[0],"values":["1"]},
+  {"kind":"real","times":[0],"values":["1.5"]},
+  {"kind":"string","times":[0],"values":["a"]},
+  {"kind":"event","times":[0],"values":[""]},
+] satisfies SignalValues[];
 
 [
   {"factor":1,"unit":"ns"},

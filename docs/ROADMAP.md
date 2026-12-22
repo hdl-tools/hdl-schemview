@@ -405,7 +405,7 @@ Two **separate** surfaces — do not conflate them (§6, ADR 0002).
     fn probe(path) -> bool;             // extension / magic-byte sniff
     fn hierarchy() -> Hierarchy;        // scopes + vars
     fn load_signals(ids);               // pull only displayed signals
-    fn query(id, time_range) -> [ValueChange];
+    fn query(id, time_range) -> SignalValues;
   }
   ```
   - Built-in impl = wellen (VCD/FST/GHW).

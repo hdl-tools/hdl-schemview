@@ -25,6 +25,7 @@ starting in Phase 1; Phase 0 only establishes the fixtures and the round-trip.
 | — | `gen_loops/` | nested generate-loop micro-fixture | **Yes**, via `cargo test` | `ci.yml` (Rust test job) |
 | — | `macro_calls/` | macro call micro-fixture | **Yes**, via `cargo test` and `pytest` | `ci.yml` (Rust and Python test jobs) |
 | — | `neg_enum/` | negative enum value micro-fixture | **Yes**, via `cargo test` | `ci.yml` (Rust test job) |
+| — | `value_kinds/` | real and event signal micro-fixture | **Yes**, via `cargo test` | `ci.yml` (Rust test job) |
 
 Tier 1 is small enough that the golden hierarchy is hand-verifiable and CI is
 fast and Verilator-free. Tier 2 stresses the elaboration/match path on a real
@@ -187,6 +188,22 @@ writes at that moment. The trace comes from the pinned Verilator, run in a scrat
 ```bash
 verilator --binary --trace --timescale 1ns/1ns <repo>/fixtures/neg_enum/neg_enum.sv
 ./obj_dir/Vneg_enum     # writes neg_enum.vcd
+```
+
+## `value_kinds` — trace values that are no bits (#361)
+
+A module that drives itself, with a `real`, a `realtime`, an `event` and two signals of bits,
+and the VCD and FST of its run. A test in `core/crates/wave/tests/traces.rs` checks the kind
+and the values that are read for each. Verilator leaves the `string` out of a trace, so the
+test for that writes its own VCD. The traces come from the pinned Verilator, run in a scratch
+directory:
+
+```bash
+verilator --binary --trace --timescale 1ns/1ns <repo>/fixtures/value_kinds/value_kinds.sv
+./obj_dir/Vvalue_kinds     # writes value_kinds.vcd
+verilator --binary --trace-fst --timescale 1ns/1ns -DFST --Mdir obj_fst \
+  <repo>/fixtures/value_kinds/value_kinds.sv
+./obj_fst/Vvalue_kinds     # writes value_kinds.fst
 ```
 
 ## Tier-2: `ibex_soc`
