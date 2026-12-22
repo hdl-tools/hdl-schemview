@@ -225,7 +225,7 @@ Verilator for generating fixture traces.
 
 A flake provides a dev shell with a pinned Verilator plus the Rust and Python
 toolchains. Its `nixpkgs` is pinned by a committed `flake.lock`, and its Rust
-version is read out of `core/rust-toolchain.toml` at evaluation time — so the
+version is read out of `rust-toolchain.toml` at evaluation time — so the
 shell's compiler and the rustup pin cannot drift apart:
 
 ```bash
@@ -250,8 +250,8 @@ remains the supported path for contributors without Nix. See
 ### Option B — per-language tools
 
 ```bash
-cd core && cargo test --all                   # Rust; toolchain pinned by core/rust-toolchain.toml
-cd app  && npm install && npm test            # Frontend
+cd core && cargo test --all                   # Rust; toolchain pinned by rust-toolchain.toml
+cd app  && npm ci && npm test            # Frontend
 cd elaborate && uv sync && uv run pytest -q   # Python harness
 ```
 

@@ -23,7 +23,7 @@ storage swap. The navigation and `cone()` rows are what make that case if it hol
 
 ## Prerequisites (isolated machine)
 
-- Rust toolchain per `core/rust-toolchain.toml`; every command below passes
+- Rust toolchain per `rust-toolchain.toml`; every command below passes
   `--offline`, so nothing is fetched — but the crates (incl. `criterion`) must already
   be in the local cargo registry cache. If `cargo build --offline -p scale-bench` fails,
   the cache is incomplete and the run cannot proceed.
