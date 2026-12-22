@@ -67,7 +67,9 @@ pub fn match_opts_hash(opts: &MatchOptions) -> u64 {
 
 /// A trace matched against a design: everything in a [`CrossProbe`] that depends on the
 /// trace. Made from a shared design, so it can be built while a `CrossProbe` keeps
-/// answering for the previous trace, and then swapped in (#337).
+/// answering for the previous trace, and then swapped in (#337). The default is that of no
+/// trace at all, which links nothing (#339).
+#[derive(Default)]
 pub struct TraceMatch {
     wave_index: WaveIndex,
     var_by_ref: HashMap<u32, WaveVar>,
@@ -156,6 +158,11 @@ impl CrossProbe {
     ) -> Self {
         let trace = TraceMatch::new_cached(&design, wave, opts, model, trace);
         Self::assemble(design, trace)
+    }
+
+    /// The engine for a design without a trace (#339): no node has a signal.
+    pub fn without_trace(design: Design) -> Self {
+        Self::assemble(design, TraceMatch::default())
     }
 
     fn assemble(design: Design, trace: TraceMatch) -> Self {

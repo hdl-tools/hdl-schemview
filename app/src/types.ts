@@ -296,6 +296,15 @@ export interface TraceTimescale {
   unit: string;
 }
 
+// The answer to loading a design (the shell's Loaded). `errors` and `messages` are what the
+// elaboration reported (#338): it goes on after errors, so the design can have holes. 0 and
+// "" when it had nothing to report, and for a model file, which does not carry this.
+export interface Loaded {
+  top: string;
+  errors: number;
+  messages: string;
+}
+
 // CLI launch args parsed by the Tauri shell before the window opened (#136),
 // mirroring svxprobe-gui's StartupArgs. Present only when the app was launched
 // with `-f <filelist> -top <name> [-I <dir>]... [-trace <path>] [-src-root <dir>]`;

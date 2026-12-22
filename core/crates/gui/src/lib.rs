@@ -164,6 +164,38 @@ pub fn elaborate_to_json(
     Ok((out.stdout, log))
 }
 
+/// What the harness said about a design that it did elaborate. It goes on after compile
+/// errors, so the model can have holes that nothing else tells of (#338).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct HarnessReport {
+    pub errors: usize,
+    /// The rendered errors, and warnings about the designlist. Empty if there are none.
+    pub messages: String,
+}
+
+impl HarnessReport {
+    /// Take apart the stderr of a successful run, which ends in
+    /// `elaborated <design>: <n> nodes, <m> files, <k> errors`. A harness from before that
+    /// count still gives its messages.
+    fn parse(log: &str) -> Self {
+        let (messages, last) = log.rsplit_once('\n').unwrap_or(("", log));
+        if !last.starts_with("elaborated ") {
+            return Self {
+                errors: 0,
+                messages: log.to_string(),
+            };
+        }
+        let count = last
+            .rsplit(", ")
+            .next()
+            .and_then(|s| s.strip_suffix(" errors"));
+        Self {
+            errors: count.and_then(|n| n.parse().ok()).unwrap_or(0),
+            messages: messages.trim_end().to_string(),
+        }
+    }
+}
+
 /// Elaborate a designlist straight to `out`, returning the harness stderr.
 ///
 /// The on-disk shape (#255), for callers that need a real *file* — the
@@ -454,9 +486,9 @@ pub struct TraceLoader {
     opts: MatchOptions,
 }
 
-/// A trace that is open and matched against a session's design.
+/// A trace that is open and matched against a session's design, or a session's lack of one.
 pub struct LoadedTrace {
-    wave: LoadedWave,
+    wave: Option<LoadedWave>,
     links: TraceMatch,
 }
 
@@ -470,14 +502,18 @@ impl TraceLoader {
             Some(m) => TraceMatch::new_cached(&self.design, &wave, &self.opts, m, Path::new(trace)),
             None => TraceMatch::new(&self.design, &wave, &self.opts),
         };
-        Ok(LoadedTrace { wave, links })
+        Ok(LoadedTrace {
+            wave: Some(wave),
+            links,
+        })
     }
 }
 
 /// A loaded design + trace: the state behind the GUI.
 pub struct Session {
     cross: CrossProbe,
-    wave: LoadedWave,
+    /// `None` until a trace is loaded, for a design opened without one (#339).
+    wave: Option<LoadedWave>,
     /// The design's source files by id, each with its text once that has been shown.
     sources: HashMap<u32, Arc<Source>>,
     /// The model file the design was ingested from — `None` when it was elaborated
@@ -490,7 +526,9 @@ pub struct Session {
 
 impl Session {
     /// Load a design (Node-model JSON), a trace, and the excluded scopes; `src_root`
-    /// is the base dir for resolving the model's source file paths.
+    /// is the base dir for resolving the model's source file paths. An empty `trace`
+    /// opens the design without one, and no signal is in the trace until
+    /// [`load_trace`](Self::load_trace) (#339).
     pub fn load(
         model: &str,
         trace: &str,
@@ -508,6 +546,8 @@ impl Session {
     /// JSON from its stdout via [`elaborate_to_json`], and feeds it to the same
     /// ingest path as [`Session::load`]. No persistent cache: every call
     /// re-elaborates (caching is #21/#22).
+    ///
+    /// The session comes with what the harness reported, for the user to see.
     pub fn elaborate_and_load(
         filelist: &str,
         top: &str,
@@ -516,7 +556,7 @@ impl Session {
         excluded: Vec<String>,
         src_root: impl AsRef<Path>,
         hls_src: &[String],
-    ) -> Result<Self> {
+    ) -> Result<(Self, HarnessReport)> {
         let (json, log) = elaborate_to_json(filelist, top, incdirs, hls_src)?;
         let design = svxprobe_ingest::from_vec(json)?;
         // The harness itself fails a top that elaborates nothing, so this is
@@ -528,7 +568,8 @@ impl Session {
              and the filelist. Harness output: {log}"
         );
         // No model file on disk (elaborated in-memory), so no wave_index cache key.
-        Self::from_design(design, None, trace, excluded, src_root)
+        let session = Self::from_design(design, None, trace, excluded, src_root)?;
+        Ok((session, HarnessReport::parse(&log)))
     }
 
     fn from_design(
@@ -538,18 +579,22 @@ impl Session {
         excluded: Vec<String>,
         src_root: impl AsRef<Path>,
     ) -> Result<Self> {
-        let wave = LoadedWave::open(trace)?;
+        let wave = match trace {
+            "" => None,
+            path => Some(LoadedWave::open(path)?),
+        };
         let opts = MatchOptions {
             excluded_scopes: excluded,
             anchor: None,
         };
         // With a model file on disk, reuse the persisted wave_index (skips the
         // matcher on repeat launches, #153); otherwise match fresh.
-        let cross = match model {
-            Some(m) => {
-                CrossProbe::build_cached(design, &wave, &opts, Path::new(m), Path::new(trace))
+        let cross = match (&wave, model) {
+            (None, _) => CrossProbe::without_trace(design),
+            (Some(wave), Some(m)) => {
+                CrossProbe::build_cached(design, wave, &opts, Path::new(m), Path::new(trace))
             }
-            None => CrossProbe::build(design, &wave, &opts),
+            (Some(wave), None) => CrossProbe::build(design, wave, &opts),
         };
         let source = |path: &str| Arc::new(Source::new(src_root.as_ref(), path));
         let files = &cross.design().doc.files;
@@ -844,12 +889,15 @@ impl Session {
     }
 
     pub fn signal_values(&mut self, signal_ref: u32) -> Vec<ValueChange> {
-        self.wave.signal_values(signal_ref)
+        match &mut self.wave {
+            Some(wave) => wave.signal_values(signal_ref),
+            None => Vec::new(),
+        }
     }
 
     /// The trace's timescale (tick → physical time), for time-axis labelling.
     pub fn trace_timescale(&self) -> Option<TraceTimescale> {
-        self.wave.timescale()
+        self.wave.as_ref()?.timescale()
     }
 
     // -- cross-probe --------------------------------------------------------
@@ -1001,13 +1049,32 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::{harness_command, harness_missing_message, pick_source_path, HARNESS_BIN};
+    use super::{
+        harness_command, harness_missing_message, pick_source_path, HarnessReport, HARNESS_BIN,
+    };
     use std::path::{Path, PathBuf};
 
     fn argv(cmd: &std::process::Command) -> Vec<String> {
         cmd.get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn the_harness_report_leaves_out_the_closing_line() {
+        let report = |log: &str| {
+            let r = HarnessReport::parse(log);
+            (r.errors, r.messages)
+        };
+        let done = "elaborated soc: 7 nodes, 2 files";
+        assert_eq!(report(&format!("{done}, 0 errors")), (0, String::new()));
+        let log = format!("a.sv:1:1: error: unknown module 'm'\n  m u();\n{done}, 12 errors");
+        let messages = "a.sv:1:1: error: unknown module 'm'\n  m u();".to_string();
+        assert_eq!(report(&log), (12, messages));
+        // From a harness that does not count, or says something else altogether.
+        assert_eq!(report(&format!("oh\n{done}")), (0, "oh".into()));
+        assert_eq!(report("oh\nwell"), (0, "oh\nwell".into()));
+        assert_eq!(report(""), (0, String::new()));
     }
 
     // The one argv builder is what #255 is *for*: the app's designlist load and
