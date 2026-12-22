@@ -258,12 +258,14 @@ fn probe_signal_links_all_views() {
 #[test]
 fn name_refs_feeds_the_source_pane() {
     let s = session();
+    // They are places in the text of `source_text`, so that has to come first.
+    assert!(s.name_refs(0).is_err());
     // The committed golden is elaborated with --name-refs, so its files carry spans.
-    let all: Vec<_> = s
-        .source_files()
-        .into_iter()
-        .flat_map(|f| s.name_refs(f.id))
-        .collect();
+    let mut all = Vec::new();
+    for f in s.source_files() {
+        s.source_text(f.id).unwrap();
+        all.extend(s.name_refs(f.id).unwrap());
+    }
     assert!(
         !all.is_empty(),
         "golden carries identifier-occurrence spans"
@@ -278,22 +280,23 @@ fn name_refs_feeds_the_source_pane() {
 #[test]
 fn probe_source_picker_with_context() {
     let mut s = session();
-    // lane_state decl is shared across lanes (offset 1028 in file 0).
-    let no_ctx = s.probe_source(0, 1028, None).expect("resolves");
+    s.source_text(0).unwrap();
+    let mut probe = |line, col, context| {
+        let r = s.probe_source(0, line, col, context).unwrap();
+        r.expect("resolves")
+    };
+    // lane_state decl is shared across lanes.
+    let no_ctx = probe(27, 29, None);
     assert_eq!(no_ctx.alternatives.len(), 1, "picker offers the other lane");
 
-    let ctx = s
-        .probe_source(0, 1028, Some("picorv32_soc.g_lane[1]"))
-        .expect("resolves");
+    let ctx = probe(27, 29, Some("picorv32_soc.g_lane[1]"));
     assert_eq!(ctx.anchor.path, "picorv32_soc.g_lane[1].lane_state");
 
-    // A use of it (`lane_state <= LANE_RUN`, offset 1225) answers the same (#327),
-    // also from a scope drilled into below the lane.
-    let no_ctx = s.probe_source(0, 1225, None).expect("resolves");
+    // A use of it (`lane_state <= LANE_RUN`) answers the same (#327), also from a scope
+    // drilled into below the lane.
+    let no_ctx = probe(32, 33, None);
     assert_eq!(no_ctx.alternatives.len(), 1, "picker offers the other lane");
-    let used = s
-        .probe_source(0, 1225, Some("picorv32_soc.g_lane[1].core"))
-        .expect("resolves");
+    let used = probe(32, 33, Some("picorv32_soc.g_lane[1].core"));
     assert_eq!(used.anchor.path, "picorv32_soc.g_lane[1].lane_state");
     assert_eq!(used.wave.full_name, "tb.dut.g_lane[1].lane_state");
 }
@@ -889,4 +892,210 @@ fn elaborate_and_load_names_a_negative_enum_value() {
         .map(|m| m.name.as_str())
         .collect();
     assert_eq!(shown, ["IDLE", "BUSY", "ERR"]);
+}
+
+/// A session on `files`, which the harness elaborates (top `m`, the first file) just as
+/// they are. Its trace is of another design.
+fn session_on(test: &str, files: &[(&str, &[u8])], hls_src: &[&str]) -> (Session, PathBuf) {
+    let root = std::env::temp_dir().join(format!("svxprobe-gui-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    for (name, text) in files {
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    std::fs::write(root.join("m.f"), format!("\"{}\"\n", path(files[0].0))).unwrap();
+    let hls_src: Vec<String> = hls_src.iter().map(|name| path(name)).collect();
+    let trace = fixture("../neg_enum/traces/neg_enum.vcd");
+    let s = Session::elaborate_and_load(&path("m.f"), "m", &[], &trace, vec![], &root, &hls_src);
+    (s.unwrap(), root)
+}
+
+/// The lines a source pane shows for `text`, as the characters a browser counts.
+fn shown_lines(text: &str) -> Vec<Vec<u16>> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.split('\n')
+        .map(|l| l.encode_utf16().collect())
+        .collect()
+}
+
+/// Click on each `word` of `file` and return the paths that answer.
+fn click(s: &mut Session, file: u32, word: &str) -> Vec<String> {
+    let word: Vec<u16> = word.encode_utf16().collect();
+    let mut paths = Vec::new();
+    for (line, text) in (1..).zip(shown_lines(&s.source_text(file).unwrap())) {
+        for (col, at) in (1..).zip(text.windows(word.len())) {
+            if at == word {
+                let probe = s.probe_source(file, line, col, None).unwrap();
+                paths.push(probe.map(|r| r.anchor.path).unwrap_or_default());
+            }
+        }
+    }
+    paths
+}
+
+// Every line has a character that is not ASCII, so that a wrong count anywhere before a
+// name moves its click to a neighbour.
+const NON_ASCII_RTL: &str = "// \u{a9} Andr\u{e9}\u{e9}\u{e9}\u{e9}
+module m(input logic clk, output logic q); // \u{e9}
+/* \u{e9}\u{b1} */ logic early; /* \u{e9} */ logic late;
+/* \u{e9} */ always_ff @(posedge clk) begin late <= early; /* \u{b5} */ q <= late; end
+endmodule
+";
+
+#[test]
+fn source_clicks_and_names_land_right_in_any_encoding() {
+    if !harness_available("source_clicks_and_names_land_right_in_any_encoding") {
+        return;
+    }
+    let utf8 = NON_ASCII_RTL.as_bytes().to_vec();
+    let latin1: Vec<u8> = NON_ASCII_RTL.chars().map(|c| c as u8).collect();
+    // Four bytes in UTF-8, but two characters to a browser and one to everybody else.
+    let wide = NON_ASCII_RTL.replace('\u{e9}', "\u{1f600}").into_bytes();
+    let ascii = NON_ASCII_RTL.replace(|c: char| !c.is_ascii(), "-");
+    let bom = b"\xef\xbb\xbf";
+    let texts = [
+        ("utf8", utf8.clone()),
+        ("latin1", latin1.clone()),
+        ("wide", wide),
+        ("bom", [bom, ascii.as_bytes()].concat()),
+        ("bom-utf8", [bom, utf8.as_slice()].concat()),
+        // Not a line end to slang, whatever Unicode says.
+        (
+            "separators",
+            NON_ASCII_RTL
+                .replace('\u{e9}', "\u{2028}\u{85}\x0c\x0b")
+                .into_bytes(),
+        ),
+        // Cut off in the middle of a character.
+        (
+            "truncated",
+            ascii
+                .as_bytes()
+                .iter()
+                .flat_map(|&b| match b {
+                    b'-' => b"\xf0\x9f\x98".to_vec(),
+                    _ => vec![b],
+                })
+                .collect(),
+        ),
+    ];
+    for (encoding, text) in texts {
+        for (ends, end) in [("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")] {
+            let test = format!("{encoding}-{ends}");
+            let lines: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
+            let text = lines.join(end.as_bytes());
+            let (mut s, root) = session_on(&test, &[("m.sv", &text)], &[]);
+
+            assert_eq!(click(&mut s, 0, "early"), ["m.early"; 2], "{test}");
+            assert_eq!(click(&mut s, 0, "late"), ["m.late"; 3], "{test}");
+            assert_eq!(click(&mut s, 0, "clk"), ["m.clk"; 2], "{test}");
+
+            let lines = shown_lines(&s.source_text(0).unwrap());
+            let refs = s.name_refs(0).unwrap();
+            let mut names: Vec<String> = refs
+                .iter()
+                .map(|r| {
+                    let start = r.col as usize - 1;
+                    let name = &lines[r.line as usize - 1][start..start + r.len as usize];
+                    String::from_utf16(name).unwrap()
+                })
+                .collect();
+            names.sort();
+            let expected = [
+                "clk", "clk", "early", "early", "late", "late", "late", "m", "q", "q",
+            ];
+            assert_eq!(names, expected, "{test}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[test]
+fn c_source_clicks_land_right_in_any_encoding() {
+    if !harness_available("c_source_clicks_land_right_in_any_encoding") {
+        return;
+    }
+    let rtl = "// \u{e9}\nmodule m(input a, output x, output y);\n\
+        assign x = a; // \u{e9} foo.cpp:2\nassign y = ~a; // foo.cpp:3\nendmodule\n";
+    let c = "// \u{a9} Andr\u{e9}\u{e9}\u{e9}\u{e9}\n\
+        /* \u{e9}\u{e9}\u{e9}\u{e9} */ first();\n/* \u{e9} */ second();\n\n";
+    let latin1 = |s: &str| s.chars().map(|c| c as u8).collect::<Vec<u8>>();
+    for (test, rtl, c) in [
+        ("c-utf8", rtl.as_bytes().to_vec(), c.as_bytes().to_vec()),
+        ("c-latin1", latin1(rtl), latin1(c)),
+        (
+            "c-bom",
+            rtl.as_bytes().to_vec(),
+            format!("\u{feff}{c}").into_bytes(),
+        ),
+        (
+            "c-crlf",
+            latin1(&rtl.replace('\n', "\r\n")),
+            latin1(&c.replace('\n', "\r\n")),
+        ),
+        (
+            "c-cr",
+            latin1(&rtl.replace('\n', "\r")),
+            latin1(&c.replace('\n', "\r")),
+        ),
+    ] {
+        let (mut s, root) = session_on(test, &[("m.sv", &rtl), ("foo.cpp", &c)], &["foo.cpp"]);
+        let file = |s: &Session, name: &str| {
+            let files = s.source_files();
+            files.iter().find(|f| f.path.ends_with(name)).unwrap().id
+        };
+        let cpp = file(&s, "foo.cpp");
+        // Each C line belongs to the RTL line that names it.
+        for (word, line) in [("first", 3), ("second", 4)] {
+            let text = s.source_text(cpp).unwrap();
+            let lines = shown_lines(&text);
+            let word: Vec<u16> = word.encode_utf16().collect();
+            let at = |l: &Vec<u16>| l.windows(word.len()).position(|w| w == word);
+            let (c_line, col) = (1..)
+                .zip(&lines)
+                .find_map(|(n, l)| Some((n, at(l)?)))
+                .unwrap();
+            // The end of the line, where a wrong count is off by the most.
+            for col in [1, col + 1, lines[c_line as usize - 1].len() + 1] {
+                let probe = s.probe_source(cpp, c_line, col as u32, None).unwrap();
+                let probe = probe.unwrap_or_else(|| panic!("{test}: nothing at {c_line}:{col}"));
+                assert_eq!(probe.source.unwrap().line, line, "{test} {c_line}:{col}");
+                assert_eq!(probe.mapped_source.unwrap().line, c_line, "{test}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+// A pane shows the text it was given until the next load. The model is of that text too.
+#[test]
+fn source_clicks_are_places_in_the_text_that_was_shown() {
+    let root = std::env::temp_dir().join(format!("svxprobe-gui-edited-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut s = Session::load(
+        &fixture("golden/hierarchy.json"),
+        &fixture("traces/picorv32_soc.fst"),
+        vec![],
+        &root,
+    )
+    .unwrap();
+    let e = s.probe_source(0, 27, 29, None).unwrap_err();
+    assert!(e.to_string().contains("has not been read"), "{e}");
+    assert!(s.source_text(0).is_err());
+    assert!(s.probe_source(0, 27, 29, None).is_err());
+    assert!(s.probe_source(99, 1, 1, None).is_err(), "unknown file");
+
+    // Reading works as soon as the file is there.
+    let file = s.source_files().into_iter().find(|f| f.id == 0).unwrap();
+    let path = root.join(file.path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::copy(fixture("rtl/picorv32_soc.sv"), &path).unwrap();
+    let text = s.source_text(0).unwrap();
+
+    std::fs::write(&path, "// edited meanwhile\n").unwrap();
+    assert_eq!(s.source_text(0).unwrap(), text);
+    let probe = s.probe_source(0, 27, 29, None).unwrap().expect("resolves");
+    assert_eq!(probe.anchor.path, "picorv32_soc.g_lane[0].lane_state");
+    std::fs::remove_dir_all(root).unwrap();
 }

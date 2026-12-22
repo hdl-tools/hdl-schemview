@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { highlightLineRange, lineRangeForSpan } from "./source";
+import { highlightLineRange, lineRangeForSpan, splitLines } from "./source";
 
 // Four lines: "aaaa\nbb\ncccccc\nd" → per-line byte starts (LF = 1 byte).
 //   line0 "aaaa"   offsets 0..3, newline 4   → start 0
@@ -64,5 +64,18 @@ describe("highlightLineRange", () => {
 
   it("clamps a first-line construct to 0", () => {
     expect(highlightLineRange(1, 1)).toEqual([0, 0]);
+  });
+});
+
+describe("splitLines", () => {
+  it("ends a line where slang does", () => {
+    expect(splitLines("a\nb\r\nc\rd\n\re\n\nf\r\r\ng\n")).toEqual(
+      ["a", "b", "c", "d", "e", "", "f", "", "g", ""],
+    );
+  });
+
+  it("keeps every other character, also those that Unicode calls line ends", () => {
+    const line = "\ufeffa\u2028b\u2029c\u0085d\ve\ff\0g";
+    expect(splitLines(line)).toEqual([line]);
   });
 });

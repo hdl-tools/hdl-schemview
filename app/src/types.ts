@@ -199,6 +199,7 @@ export interface SourceLoc {
   line: number;
   /** Last line the construct spans (1-based, inclusive); highlight is by line (#203). */
   end_line: number;
+  /** 1-based byte column in the file, like the offsets: not a column of the text shown. */
   col: number;
   offset: number;
   end_offset: number;
@@ -258,7 +259,8 @@ export interface SourceFile {
 /**
  * One identifier occurrence in a source file (#225) — a declaration name token or a
  * resolved value reference — for the source pane's semantic coloring. Mirrors
- * svxprobe-gui's `NameRefDto`. `line`/`col` are 1-based; `cls` is the kebab-case
+ * svxprobe-gui's `NameRefDto`. `line`/`col` are 1-based, and `col`/`len` count UTF-16
+ * units of the text `sourceText` returns; `cls` is the kebab-case
  * `NameClass` (`signal`, `port`, `param`, `enum-member`, …), rendered as `.tok-name-<cls>`.
  */
 export interface NameRefDto {

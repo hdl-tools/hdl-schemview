@@ -236,10 +236,18 @@ only a box that anchors a wire needs the (quadratic) `boundary_of` pass.
 - `trace_graph` / `TraceStepReq` resolve each step's canonical path to a `NodeId`,
   default `depth` to one hop, clamp it to `limits.depth`, and **error** on a path that
   names no node rather than returning a quietly smaller graph.
-- **Slow work without the session.** `Session::trace_loader` and `Session::source_path`
+- **Slow work without the session.** `Session::trace_loader` and `Session::source`
   hand out what is needed to open a trace or read a source file, so the shell can do that
   without holding the session. `source_text` refuses anything that is not a regular file,
   and checks before opening it: opening a named pipe would wait forever.
+- **Places in a source (`source.rs`).** The model counts bytes; a browser counts UTF-16
+  units of the text it was given, in which U+FFFD stands for whatever is not UTF-8. Only
+  the file's bytes tell how the two relate, so the backend converts: a clicked line and
+  column to a byte offset (`probe_source`), and the model's byte columns to columns of the
+  text (`name_refs`). It converts against the bytes that `source_text` read and keeps them
+  until the next load, so a click means what the pane shows even if the file was edited
+  since. Lines end where slang ends them: at CRLF, LFCR, LF and CR, but not at a form feed
+  or U+2028.
 - **Elaboration.** The harness spawn is one private `harness_command` behind two output
   shapes: `elaborate_to_json` (`-o -`, in-memory — what `Session::elaborate_and_load`
   uses) and `elaborate_to_file` (`-o <path>`, for the benchmark's `real` basis, streaming
@@ -322,7 +330,7 @@ to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.
 | `trace_graph` | `steps: [{path, dir, depth?, fanout?}], limits?, projection?` | `SchematicGraph` |
 | `probe_node` | `path, context?` | `ProbeResponse \| null` |
 | `probe_signal` | `fullName, context?` | `ProbeResponse \| null` |
-| `probe_source` | `file` (id), `offset, context?` | `ProbeResponse \| null` |
+| `probe_source` | `file` (id), `line, col, context?` | `ProbeResponse \| null` |
 | `signal_values` | `signalRef` | `ValueChange[]` |
 | `source_text` | `file` (id) | `String` |
 | `source_files` | — | `SourceFile[]` (each with a `language` tag) |
@@ -348,6 +356,10 @@ Notes on the less obvious ones:
   unresolvable path errors rather than quietly returning a smaller graph.
 - **`name_refs`** is a bulk feed (one call per file, not a probe per token) and is empty
   for a model elaborated without `--name-refs`.
+- **`probe_source`, `source_text`, `name_refs`** share one idea of a place: a 1-based line
+  and a 1-based column in UTF-16 units of the text that `source_text` returned. The other
+  two fail for a file whose text the session has not read. `SourceLoc.col` is the model's
+  byte column instead.
 
 > ⚠️ These serde types are the wire format for the frontend. Any field change must be
 > mirrored in `app/src/types.ts` — see the sync rule in [data-model.md](data-model.md).

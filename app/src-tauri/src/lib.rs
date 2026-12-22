@@ -350,16 +350,21 @@ fn probe_node(
     })
 }
 
+/// What stands at a place in the text that `source_text` returned: a 1-based `line` and a
+/// 1-based `col` in UTF-16 units. Fails without that text. It is kept, so this reads no
+/// file and is quick enough for the UI thread.
 #[tauri::command]
 fn probe_source(
     state: State<AppState>,
     session_id: Option<String>,
     file: u32,
-    offset: usize,
+    line: u32,
+    col: u32,
     context: Option<String>,
 ) -> CmdResult<Option<ProbeResponse>> {
     with_session(&state, session_id, |s| {
-        Ok(s.probe_source(file, offset, context.as_deref()))
+        s.probe_source(file, line, col, context.as_deref())
+            .map_err(fmt_err)
     })
 }
 
@@ -372,15 +377,16 @@ fn signal_values(
     with_session(&state, session_id, |s| Ok(s.signal_values(signal_ref)))
 }
 
-/// Read without the session's lock: on a slow network share this can take a while.
+/// The file's text, with U+FFFD for whatever is not UTF-8. The same text until the next
+/// load. Read without the session's lock: on a slow network share this can take a while.
 #[tauri::command]
 async fn source_text(
     state: State<'_, AppState>,
     session_id: Option<String>,
     file: u32,
 ) -> CmdResult<String> {
-    let path = with_session(&state, session_id, |s| s.source_path(file).map_err(fmt_err))?;
-    blocking(move || path.read().map_err(fmt_err)).await
+    let source = with_session(&state, session_id, |s| s.source(file).map_err(fmt_err))?;
+    blocking(move || source.read().map_err(fmt_err)).await
 }
 
 /// Every source file in the design, with its language (#159). The frontend reveals a
@@ -392,13 +398,14 @@ fn source_files(state: State<AppState>, session_id: Option<String>) -> CmdResult
 
 /// Every identifier occurrence in `file` (#225), for the source pane's semantic
 /// coloring. Bulk (one call per file); empty for a model elaborated without `--name-refs`.
+/// Like `probe_source`, it fails without the file's text.
 #[tauri::command]
 fn name_refs(
     state: State<AppState>,
     session_id: Option<String>,
     file: u32,
 ) -> CmdResult<Vec<NameRefDto>> {
-    with_session(&state, session_id, |s| Ok(s.name_refs(file)))
+    with_session(&state, session_id, |s| s.name_refs(file).map_err(fmt_err))
 }
 
 #[tauri::command]
@@ -796,6 +803,20 @@ mod tests {
         assert!(block_on(change).is_err());
         assert_eq!(clk(app.handle()), FST_CLK);
         assert!(block_on(load(app.handle(), DEFAULT_SESSION)).is_ok());
+    }
+
+    #[test]
+    fn places_in_a_source_need_its_text() {
+        let app = app();
+        let click = || probe_source(app.state(), None, 0, 27, 29, None);
+        assert!(click().unwrap_err().contains("has not been read"));
+        assert!(name_refs(app.state(), None, 0).is_err());
+
+        block_on(source_text(app.state(), None, 0)).unwrap();
+        let path = click().unwrap().unwrap().anchor.path;
+        assert_eq!(path, "picorv32_soc.g_lane[0].lane_state");
+        let refs = name_refs(app.state(), None, 0).unwrap();
+        assert!(refs.iter().any(|r| (r.line, r.col, r.len) == (27, 29, 10)));
     }
 
     #[test]

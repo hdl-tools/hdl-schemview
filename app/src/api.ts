@@ -95,18 +95,29 @@ export const api = {
     invoke<ProbeResponse | null>("probe_node", { sessionId, path, context }),
   probeSignal: (fullName: string, context: string | null, sessionId?: string) =>
     invoke<ProbeResponse | null>("probe_signal", { sessionId, fullName, context }),
-  probeSource: (file: number, offset: number, context: string | null, sessionId?: string) =>
-    invoke<ProbeResponse | null>("probe_source", { sessionId, file, offset, context }),
+  // What stands at a place in the text `sourceText` returned: a 1-based `line` and a
+  // 1-based `col` in UTF-16 units, as the DOM counts. Fails for a file whose text this
+  // session has not asked for.
+  probeSource: (
+    file: number,
+    line: number,
+    col: number,
+    context: string | null,
+    sessionId?: string,
+  ) => invoke<ProbeResponse | null>("probe_source", { sessionId, file, line, col, context }),
 
   signalValues: (signalRef: number, sessionId?: string) =>
     invoke<ValueChange[]>("signal_values", { sessionId, signalRef }),
+  // A file's text, with U+FFFD for whatever is not UTF-8. Stays the same until the next
+  // load, whatever happens to the file.
   sourceText: (file: number, sessionId?: string) =>
     invoke<string>("source_text", { sessionId, file }),
   // Every source file + language, so the frontend can reveal a C/C++ pane (#159).
   sourceFiles: (sessionId?: string) =>
     invoke<SourceFile[]>("source_files", { sessionId }),
   // Identifier-occurrence spans for a file's semantic coloring (#225). Empty for a
-  // model elaborated without --name-refs, so the pane just renders lexically.
+  // model elaborated without --name-refs, so the pane just renders lexically. Places are
+  // those of `probeSource`, and `sourceText` has to come first here too.
   nameRefs: (file: number, sessionId?: string) =>
     invoke<NameRefDto[]>("name_refs", { sessionId, file }),
   traceTimescale: (sessionId?: string) =>

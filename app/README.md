@@ -34,7 +34,7 @@ app/
     syntax.ts          SV + C/C++ lexical tokenizer (ADR 0008)     [unit-tested]
     names.ts           model-driven semantic name overlay (ADR 0007) [unit-tested]
     source.ts          source-pane rendering + line highlighting
-    srcoffset.ts       caret -> byte offset across token spans     [happy-dom]
+    srcoffset.ts       caret -> line column across token spans     [happy-dom]
     csrc.ts            routes a SourceLoc to the RTL or C/C++ pane [unit-tested]
     schempick.ts       schematic signal-palette logic              [unit-tested]
     prefs.ts           settings persistence (theme, excluded, toggles) [unit-tested]

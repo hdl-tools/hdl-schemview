@@ -25,7 +25,7 @@ from pyslang import Bag, SourceManager
 from pyslang.ast import Compilation, CompilationOptions
 from pyslang.syntax import SyntaxTree
 
-from .elaborate import collect_sources, preprocessor_options
+from .elaborate import collect_sources, parse_sources
 
 
 def _kind_name(sym: Any) -> str:
@@ -171,12 +171,9 @@ def _build_compilation(
     opts = CompilationOptions()
     if top:
         opts.topModules = {top}
-    sm = SourceManager()
-    # pyslang's addUserDirectories takes one path per call, not a list.
-    for inc in include_dirs or []:
-        sm.addUserDirectories(inc)
+    tree, sm = parse_sources(files, include_dirs, defines)
     comp = Compilation(Bag([opts]))
-    comp.addSyntaxTree(SyntaxTree.fromFiles(files, sm, Bag([preprocessor_options(defines)])))
+    comp.addSyntaxTree(tree)
     return comp, sm
 
 
