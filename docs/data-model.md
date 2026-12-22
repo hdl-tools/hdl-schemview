@@ -137,8 +137,15 @@ reached (#269). So a group must not assume its members are unconnected.
 
 ### `Design` and `Document`
 
-`Design { doc, path_index, src_index, conn_index, wave_index, gen_map_index,
+`Design { store, path_index, src_index, conn_index, wave_index, gen_map_index,
 src_map_index, name_ref_index }`.
+
+`Document` is what the JSON deserializes into, and what `Design::from_document` takes.
+`store` is the rkyv archive of one, in a mapped cache file or in memory, and the only form a
+design has (#237). It is read through `top`, `files`, `nodes`, `node`, `edges`, `edge` and
+the lookups below. A new field of `Node` needs an accessor on `NodeView`, and `ingest`'s
+`tests/views.rs` does not compile until it is compared with the JSON there. `symbol_key`,
+`drivers` and `loads` are not archived, because nothing reads them.
 
 - **`path_index: PathIndex`** — canonical path → node ids, as an open-addressing hash
   table that stores no paths of its own: a slot holds a hash tag and its group's range in
@@ -147,7 +154,7 @@ src_map_index, name_ref_index }`.
   `HashMap<String, Vec<NodeId>>` in #304. Read through `nodes_at_path`, whose groups are
   ascending by id.
 
-- **`conn_index: ConnIndex`** — node id → incident `doc.edges` positions, in CSR form:
+- **`conn_index: ConnIndex`** — node id → positions of the incident edges, in CSR form:
   `starts[n]..starts[n + 1]` bounds node `n`'s slice of a flat `values`. Direct indexing
   is sound because ingest's referential-integrity pass enforces
   `e.port < nodes.len()` and `e.endpoint < nodes.len()`, so the row count is exactly the

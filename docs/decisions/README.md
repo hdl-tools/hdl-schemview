@@ -7,7 +7,7 @@ add an ADR, add its row here rather than starting a second list elsewhere.
 | --- | --- | --- |
 | [0001](0001-scope-rtl-vs-netlist.md) | RTL vs netlist scope | The tool targets **RTL-level** elaboration, not gate netlists |
 | [0002](0002-distribution-open-vs-fsdb.md) | Open vs FSDB distribution | Ship open formats only; proprietary readers load out-of-process as user plugins |
-| [0003](0003-storage-backend-for-parse-scalability.md) | Storage backend for parse scalability | Phased: rkyv load cache first (Option A, owned deserialize), redb/SQLite only if measurement demands it |
+| [0003](0003-storage-backend-for-parse-scalability.md) | Storage backend for parse scalability | Phased: rkyv load cache first, since #237 read in place, redb/SQLite only if measurement demands it |
 | [0004](0004-internal-logic-schematic-granularity.md) | Internal-logic granularity | Drill a leaf module to **process** granularity — one box per `always`/`assign` |
 | [0005](0005-optional-gate-level-projection.md) | Optional gate-level projection | Gate/mux decomposition is an **opt-in projection** of the same model, additive and off by default |
 | [0006](0006-hls-cpp-rtl-source-tracing.md) | HLS C↔RTL source tracing | Use the generating tool's **own provenance comments**; never infer the correspondence, and never parse C |

@@ -13,11 +13,17 @@
 
 use std::collections::HashMap;
 
+use rkyv::with::Skip;
 use rust_lapper::{Interval, Lapper};
 use serde::{Deserialize, Serialize};
 
 mod path_index;
 use path_index::PathIndex;
+mod store;
+pub use store::{ArchiveBytes, DocStore};
+mod view;
+use view::own;
+pub use view::{EdgeView, FileView, ModportMemberView, NameRefView, NodeIds, NodeView};
 
 /// Index of a node within [`Document::nodes`].
 pub type NodeId = u32;
@@ -277,19 +283,6 @@ pub struct NameRef {
     pub rel: String,
 }
 
-impl NameRef {
-    /// Byte range `[start, end)` of the occurrence.
-    pub fn span(&self) -> (usize, usize) {
-        (self.offset as usize, (self.offset + self.len) as usize)
-    }
-
-    /// The absolute path this ref names, if it was stored absolute (`/soc_pkg::XLEN`).
-    /// `None` for the ordinary scope-relative case, which needs a scope to resolve.
-    pub fn absolute_path(&self) -> Option<&str> {
-        self.rel.strip_prefix('/')
-    }
-}
-
 /// One source file referenced by ranges.
 #[derive(
     Debug,
@@ -325,6 +318,7 @@ pub struct Node {
     pub parent: Option<NodeId>,
     #[serde(default)]
     pub children: Vec<NodeId>,
+    #[rkyv(with = Skip)] // nothing reads it, nor `drivers` and `loads`, in a design
     pub symbol_key: String,
     /// Name of the module or interface definition, on `Instance` and `Interface` nodes
     /// (#346). `None` for a generic `interface` port and in models made before the field.
@@ -392,8 +386,10 @@ pub struct Node {
     /// bitwise/reduction gates, whose `kind` already names them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
+    #[rkyv(with = Skip)]
     #[serde(default)]
     pub drivers: Vec<NodeId>,
+    #[rkyv(with = Skip)]
     #[serde(default)]
     pub loads: Vec<NodeId>,
 }
@@ -664,12 +660,12 @@ pub struct ConnIndex {
 impl ConnIndex {
     /// Build from the edge list. Counts first, then fills — two passes, so the
     /// exact allocation is known up front and no per-node `Vec` is grown.
-    pub fn build(node_count: usize, edges: &[Edge]) -> Self {
+    fn build(node_count: usize, edges: &[ArchivedEdge]) -> Self {
         // Both endpoints of an edge are incident on it, except a self-loop,
         // which is recorded once (as the HashMap form did, by not pushing twice).
-        let incident = |e: &Edge| {
-            let second = (e.endpoint != e.port).then_some(e.endpoint);
-            std::iter::once(e.port).chain(second)
+        let incident = |e: &ArchivedEdge| {
+            let (port, endpoint) = (e.port.to_native(), e.endpoint.to_native());
+            std::iter::once(port).chain((endpoint != port).then_some(endpoint))
         };
 
         let mut starts = vec![0u32; node_count + 1];
@@ -712,13 +708,13 @@ impl ConnIndex {
 
 /// The elaborated design plus its lookup indices.
 pub struct Design {
-    pub doc: Document,
+    store: DocStore,
     /// Canonical path → node ids. One-to-many: a port and its backing variable
     /// can share a path (the reverse maps are explicitly many per the roadmap).
     path_index: PathIndex,
     /// Per-file interval tree over source offsets → node ids.
     src_index: HashMap<u32, Lapper<usize, NodeId>>,
-    /// Node id → indices into `doc.edges` incident on that node (port or endpoint).
+    /// Node id → positions of the edges incident on that node (port or endpoint).
     conn_index: ConnIndex,
     /// Per-(generated RTL file) interval tree over `source_map[*].generated` offsets →
     /// `source_map` index. Answers "which C span does this RTL offset map to?" (#159).
@@ -726,7 +722,7 @@ pub struct Design {
     /// Per-(C/C++ file) interval tree over `source_map[*].source` offsets → `source_map`
     /// index. Answers "which RTL span does this C offset map to?" (#159).
     src_map_index: HashMap<u32, Lapper<usize, usize>>,
-    /// Per-file interval tree over `name_refs` offsets → index into `doc.name_refs`
+    /// Per-file interval tree over `name_refs` offsets → index into `name_refs`
     /// (#225). Symmetric to `src_index`, but kept **separate** so it never changes
     /// `src_index`'s narrowest-covering-node outcome: a usage span is finer than the
     /// enclosing declaration and would silently alter every existing click-to-probe.
@@ -739,19 +735,26 @@ pub struct Design {
 impl Design {
     /// Build a `Design` (and its indices) from a deserialized document.
     pub fn from_document(doc: Document) -> Self {
+        Self::from_store(DocStore::archive(doc))
+    }
+
+    /// Build a `Design` (and its indices) over an archived document, which it reads in
+    /// place.
+    pub fn from_store(store: DocStore) -> Self {
+        let doc = store.doc();
         let conn_index = ConnIndex::build(doc.nodes.len(), &doc.edges);
         let path_index = PathIndex::build(&doc.nodes);
         let mut per_file: HashMap<u32, Vec<Interval<usize, NodeId>>> = HashMap::new();
 
-        for node in &doc.nodes {
-            for r in [node.def_range, node.inst_range].into_iter().flatten() {
+        for node in doc.nodes.iter().map(NodeView) {
+            for r in [node.def_range(), node.inst_range()].into_iter().flatten() {
                 let (lo, hi) = (r.start.offset as usize, r.end.offset as usize);
                 // Lapper needs stop > start; widen zero-length points by 1.
                 let stop = if hi > lo { hi } else { lo + 1 };
                 per_file.entry(r.file).or_default().push(Interval {
                     start: lo,
                     stop,
-                    val: node.id,
+                    val: node.id(),
                 });
             }
         }
@@ -767,7 +770,8 @@ impl Design {
         let mut gen_ivs: HashMap<u32, Vec<Interval<usize, usize>>> = HashMap::new();
         let mut src_ivs: HashMap<u32, Vec<Interval<usize, usize>>> = HashMap::new();
         for (i, m) in doc.source_map.iter().enumerate() {
-            for (side, dest) in [(&m.generated, &mut gen_ivs), (&m.source, &mut src_ivs)] {
+            let m: SourceMapEntry = own(m);
+            for (side, dest) in [(m.generated, &mut gen_ivs), (m.source, &mut src_ivs)] {
                 let (lo, hi) = (side.start.offset as usize, side.end.offset as usize);
                 let stop = if hi > lo { hi } else { lo + 1 };
                 dest.entry(side.file).or_default().push(Interval {
@@ -789,6 +793,7 @@ impl Design {
         // Name-ref index (#225): one interval tree per file over the identifier spans.
         let mut nr_ivs: HashMap<u32, Vec<Interval<usize, usize>>> = HashMap::new();
         for (i, r) in doc.name_refs.iter().enumerate() {
+            let r = NameRefView::from(r);
             let (lo, hi) = r.span();
             let stop = if hi > lo { hi } else { lo + 1 };
             nr_ivs.entry(r.file).or_default().push(Interval {
@@ -803,7 +808,7 @@ impl Design {
             .collect();
 
         Design {
-            doc,
+            store,
             path_index,
             src_index,
             conn_index,
@@ -814,22 +819,68 @@ impl Design {
         }
     }
 
-    pub fn nodes(&self) -> &[Node] {
-        &self.doc.nodes
+    fn doc(&self) -> &ArchivedDocument {
+        self.store.doc()
+    }
+
+    /// An owned copy of the document, as large as the design. The fields of [`Node`] that
+    /// an archive leaves out are empty in it.
+    pub fn to_document(&self) -> Document {
+        rkyv::deserialize::<Document, rkyv::rancor::Error>(self.doc())
+            .expect("nothing in a document fails to deserialize")
+    }
+
+    /// Whether the document is read from a mapped cache file, not from memory of its own.
+    pub fn is_mapped(&self) -> bool {
+        self.store.is_mapped()
+    }
+
+    /// Name of the top module.
+    pub fn top(&self) -> &str {
+        &self.doc().design
+    }
+
+    /// The source files.
+    pub fn files(&self) -> impl ExactSizeIterator<Item = FileView<'_>> + Clone {
+        self.doc().files.iter().map(|f| FileView {
+            id: f.id.to_native(),
+            path: &f.path,
+            language: f.language.as_deref(),
+        })
+    }
+
+    pub fn file(&self, id: u32) -> Option<FileView<'_>> {
+        self.files().find(|f| f.id == id)
+    }
+
+    /// All nodes, in id order.
+    pub fn nodes(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = NodeView<'_>> + ExactSizeIterator + Clone {
+        self.doc().nodes.iter().map(NodeView)
     }
 
     /// The enum definition for a node's `type_` string, if that type is an enum.
-    pub fn enum_for_type(&self, type_: &str) -> Option<&EnumDef> {
-        self.doc.enums.get(type_)
+    pub fn enum_for_type(&self, type_: &str) -> Option<EnumDef> {
+        let archived = self.doc().enums.get(type_)?;
+        let members = archived.members.iter().map(|m| EnumMember {
+            name: m.name.to_string(),
+            value: m.value.to_native(),
+        });
+        Some(EnumDef {
+            width: archived.width.to_native(),
+            members: members.collect(),
+        })
     }
 
-    pub fn node(&self, id: NodeId) -> Option<&Node> {
-        self.doc.nodes.get(id as usize)
+    #[inline]
+    pub fn node(&self, id: NodeId) -> Option<NodeView<'_>> {
+        self.doc().nodes.get(id as usize).map(NodeView)
     }
 
     /// Nodes at an exact canonical path.
     pub fn nodes_at_path(&self, path: &str) -> &[NodeId] {
-        self.path_index.get(&self.doc.nodes, path)
+        self.path_index.get(&self.doc().nodes, path)
     }
 
     /// Resolve a modport member (by name) to the underlying signal node(s).
@@ -839,10 +890,10 @@ impl Design {
     pub fn modport_member_nodes(&self, modport: NodeId, member: &str) -> &[NodeId] {
         let parent = self
             .node(modport)
-            .and_then(|n| n.parent)
+            .and_then(|n| n.parent())
             .and_then(|p| self.node(p));
         match parent {
-            Some(p) => self.nodes_at_path(&format!("{}.{}", p.path, member)),
+            Some(p) => self.nodes_at_path(&format!("{}.{}", p.path(), member)),
             None => &[],
         }
     }
@@ -868,17 +919,17 @@ impl Design {
 
     /// The narrowest C/C++ span an RTL `offset` in a generated `file` maps to (#159),
     /// via the HLS provenance map. `None` when no provenance covers the offset.
-    pub fn mapped_from_gen(&self, file: u32, offset: usize) -> Option<&Range> {
+    pub fn mapped_from_gen(&self, file: u32, offset: usize) -> Option<Range> {
         self.narrowest_map(&self.gen_map_index, file, offset)
-            .map(|m| &m.source)
+            .map(|m| m.source)
     }
 
     /// The narrowest generated-RTL span a C/C++ `offset` in `file` maps to (#159), via
     /// the HLS provenance map. `None` when no provenance covers the offset. This is what
     /// turns a C-source click into an RTL node lookup.
-    pub fn mapped_from_src(&self, file: u32, offset: usize) -> Option<&Range> {
+    pub fn mapped_from_src(&self, file: u32, offset: usize) -> Option<Range> {
         self.narrowest_map(&self.src_map_index, file, offset)
-            .map(|m| &m.generated)
+            .map(|m| m.generated)
     }
 
     /// The `source_map` entry with the narrowest covering interval in `index` for
@@ -889,10 +940,10 @@ impl Design {
         index: &HashMap<u32, Lapper<usize, usize>>,
         file: u32,
         offset: usize,
-    ) -> Option<&SourceMapEntry> {
+    ) -> Option<SourceMapEntry> {
         let lap = index.get(&file)?;
         lap.find(offset, offset + 1)
-            .map(|iv| &self.doc.source_map[iv.val])
+            .map(|iv| own::<SourceMapEntry>(&self.doc().source_map[iv.val]))
             .min_by_key(|m| {
                 // width of the covering side that lives in `file`
                 let r = if m.generated.file == file {
@@ -908,22 +959,22 @@ impl Design {
     /// `None` if none does. Narrowest wins so a reference nested inside a wider one
     /// (`bus.valid` covers `valid`) resolves to the tightest match. The index is
     /// separate from `src_index`, so this never perturbs node source-resolution.
-    pub fn name_ref_at(&self, file: u32, offset: usize) -> Option<&NameRef> {
+    pub fn name_ref_at(&self, file: u32, offset: usize) -> Option<NameRefView<'_>> {
         let lap = self.name_ref_index.get(&file)?;
         lap.find(offset, offset + 1)
-            .map(|iv| &self.doc.name_refs[iv.val])
+            .map(|iv| NameRefView::from(&self.doc().name_refs[iv.val]))
             .min_by_key(|r| r.len)
     }
 
     /// Every identifier occurrence in `file`, in `(file, offset)` order (#225). The
     /// bulk feed for the source pane's semantic coloring — one call per rendered file
     /// instead of a point probe per token.
-    pub fn name_refs_in_file(&self, file: u32) -> Vec<&NameRef> {
-        self.doc
+    pub fn name_refs_in_file(&self, file: u32) -> impl Iterator<Item = NameRefView<'_>> {
+        self.doc()
             .name_refs
             .iter()
-            .filter(|r| r.file == file)
-            .collect()
+            .filter(move |r| r.file.to_native() == file)
+            .map(NameRefView::from)
     }
 
     pub fn path_count(&self) -> usize {
@@ -931,21 +982,31 @@ impl Design {
     }
 
     /// All connection edges (port ↔ endpoint) in the design.
-    pub fn edges(&self) -> &[Edge] {
-        &self.doc.edges
+    pub fn edges(&self) -> impl ExactSizeIterator<Item = EdgeView<'_>> + Clone {
+        self.doc().edges.iter().map(EdgeView::from)
+    }
+
+    /// The edge at a position among [`edges`](Self::edges).
+    ///
+    /// # Panics
+    ///
+    /// If there is none, as indexing would.
+    #[inline]
+    pub fn edge(&self, position: u32) -> EdgeView<'_> {
+        EdgeView::from(&self.doc().edges[position as usize])
     }
 
     /// Edges incident on `node` (as either a port or an endpoint).
-    pub fn edges_of(&self, node: NodeId) -> Vec<&Edge> {
+    pub fn edges_of(&self, node: NodeId) -> Vec<EdgeView<'_>> {
         self.conn_index
             .indices_of(node)
             .iter()
-            .map(|&i| &self.doc.edges[i as usize])
+            .map(|&i| self.edge(i))
             .collect()
     }
 
     /// Positions into [`edges`](Self::edges) incident on `node` (as port or
-    /// endpoint). These are the same `doc.edges` indices a full `enumerate()`
+    /// endpoint). These are the same positions a full `enumerate()`
     /// scan would yield for `node`, so callers can gather a scope-local edge set
     /// without scanning every edge. Empty when `node` has no incident edges.
     pub fn edge_indices_of(&self, node: NodeId) -> &[u32] {
@@ -1170,8 +1231,8 @@ mod tests {
         // A name ref never leaks into node source-resolution: the only node here is `t`.
         assert_eq!(d.nodes_at_source(0, 10), vec![0]);
         // Bulk feed returns both refs for the file, none for an unknown file.
-        assert_eq!(d.name_refs_in_file(0).len(), 2);
-        assert!(d.name_refs_in_file(1).is_empty());
+        assert_eq!(d.name_refs_in_file(0).count(), 2);
+        assert_eq!(d.name_refs_in_file(1).count(), 0);
         // Absolute-path marker round-trips.
         assert_eq!(d.name_ref_at(0, 10).unwrap().absolute_path(), None);
     }
@@ -1261,7 +1322,7 @@ mod tests {
             })
             .collect();
 
-        let idx = ConnIndex::build(doc.nodes.len(), &doc.edges);
+        let idx = Design::from_document(doc).conn_index;
 
         for n in 0..4u32 {
             assert_eq!(idx.indices_of(n), expected[n as usize], "node {n}");
@@ -1276,7 +1337,7 @@ mod tests {
         // `edges_of` is public API; a caller asking about an id past the end
         // must get an empty answer rather than an index panic.
         let doc = conn_doc();
-        let idx = ConnIndex::build(doc.nodes.len(), &doc.edges);
+        let idx = Design::from_document(doc).conn_index;
         assert!(idx.indices_of(4).is_empty());
         assert!(idx.indices_of(u32::MAX).is_empty());
     }

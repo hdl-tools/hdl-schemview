@@ -8,10 +8,10 @@
 //! machine from the existing lockfile, so this hand-declares the two platform
 //! probes instead of pulling in a crate:
 //!
-//! * Windows — `K32GetProcessMemoryInfo` (kernel32) `PeakWorkingSetSize`, and
-//!   `GlobalMemoryStatusEx` for machine RAM (#240).
-//! * Linux — `/proc/self/status` `VmHWM` (peak) / `VmRSS` (current), and
-//!   `/proc/meminfo` for machine RAM.
+//! * Windows — `K32GetProcessMemoryInfo` (kernel32) `PeakWorkingSetSize` and
+//!   `PagefileUsage` (private), and `GlobalMemoryStatusEx` for machine RAM (#240).
+//! * Linux — `/proc/self/status` `VmHWM` (peak) / `VmRSS` (current) / `RssAnon`
+//!   (private), and `/proc/meminfo` for machine RAM.
 //! * Anything else — `None`, reported as `n/a` rather than a fabricated zero.
 
 /// Peak resident set of this process in bytes, or `None` where unsupported.
@@ -25,6 +25,14 @@ pub fn peak_rss_bytes() -> Option<u64> {
 /// Current resident set of this process in bytes, or `None` where unsupported.
 pub fn current_rss_bytes() -> Option<u64> {
     imp::current_rss_bytes()
+}
+
+/// Current memory of this process alone in bytes, or `None` where unsupported.
+///
+/// Unlike the resident set it leaves out the pages of mapped files, such as the load cache
+/// (#237): those the system can drop at any time and read again.
+pub fn own_bytes() -> Option<u64> {
+    imp::own_bytes()
 }
 
 /// Bytes as MB (10^6), for report tables.
@@ -125,6 +133,10 @@ mod imp {
         counters().map(|c| c.working_set_size as u64)
     }
 
+    pub fn own_bytes() -> Option<u64> {
+        counters().map(|c| c.pagefile_usage as u64)
+    }
+
     pub fn ram_bytes() -> Option<(u64, u64)> {
         let mut s = MemoryStatusEx {
             length: std::mem::size_of::<MemoryStatusEx>() as u32,
@@ -170,6 +182,10 @@ mod imp {
         status_kb("VmRSS")
     }
 
+    pub fn own_bytes() -> Option<u64> {
+        status_kb("RssAnon")
+    }
+
     /// Read a `MemXxx:  N kB` line out of `/proc/meminfo`.
     fn meminfo_kb(key: &str) -> Option<u64> {
         let info = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -205,6 +221,10 @@ mod imp {
     }
 
     pub fn current_rss_bytes() -> Option<u64> {
+        None
+    }
+
+    pub fn own_bytes() -> Option<u64> {
         None
     }
 

@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use svxprobe_matcher::{match_signals, MatchOptions, MatchReport};
-use svxprobe_model::{Design, Node, NodeId, NodeKind, Range, WaveIndex, WaveSignalRef};
+use svxprobe_model::{Design, NodeId, NodeKind, NodeView, Range, WaveIndex, WaveSignalRef};
 use svxprobe_wave::{LoadedWave, WaveVar};
 
 /// An equivalence set of nodes for one logical object, with the primary `anchor`.
@@ -219,7 +219,7 @@ impl CrossProbe {
     }
 
     fn path_of(&self, id: NodeId) -> &str {
-        self.design.node(id).map(|n| n.path.as_str()).unwrap_or("")
+        self.design.node(id).map(|n| n.path()).unwrap_or("")
     }
 
     // -- source → selection -------------------------------------------------
@@ -262,7 +262,7 @@ impl CrossProbe {
     /// opposed to a process, gate, instance, or other structural node.
     fn is_leaf_signal(&self, id: NodeId) -> bool {
         matches!(
-            self.design.node(id).map(|n| n.kind),
+            self.design.node(id).map(|n| n.kind()),
             Some(NodeKind::Var | NodeKind::Net | NodeKind::Memory | NodeKind::Port)
         )
     }
@@ -293,13 +293,13 @@ impl CrossProbe {
                 let Some(scope) = self.design.node(sid) else {
                     continue;
                 };
-                if !matches!(scope.kind, NodeKind::Instance | NodeKind::Interface) {
+                if !matches!(scope.kind(), NodeKind::Instance | NodeKind::Interface) {
                     continue;
                 }
                 // The module-body scope, not an instantiation site whose `inst_range`
                 // happens to cover a port-connection expression: `rel` was computed
                 // against the enclosing module's body (its `def_range`).
-                let covers_body = scope.def_range.is_some_and(|r| {
+                let covers_body = scope.def_range().is_some_and(|r| {
                     r.file == file
                         && (r.start.offset as usize) <= offset
                         && offset < (r.end.offset as usize)
@@ -307,7 +307,7 @@ impl CrossProbe {
                 if !covers_body {
                     continue;
                 }
-                let path = format!("{}.{}", scope.path, nref.rel);
+                let path = format!("{}.{}", scope.path(), nref.rel);
                 let ids = self.design.nodes_at_path(&path);
                 named.extend(ids.iter().map(|&id| (id, Some(sid))));
             }
@@ -340,22 +340,22 @@ impl CrossProbe {
     /// Whether `id` is one iteration of a generate loop that has others.
     fn is_iteration(&self, id: NodeId) -> bool {
         self.design.node(id).is_some_and(|n| {
-            n.kind == NodeKind::GenBlock
-                && n.parent
+            n.kind() == NodeKind::GenBlock
+                && n.parent()
                     .and_then(|p| self.design.node(p))
-                    .is_some_and(|p| self.iterations(p, n.def_range).len() > 1)
+                    .is_some_and(|p| self.iterations(p, n.def_range()).len() > 1)
         })
     }
 
     /// The iterations of a generate loop: the generate blocks directly under `parent`
     /// elaborated from the same source `range`.
-    fn iterations(&self, parent: &Node, range: Option<Range>) -> Vec<NodeId> {
+    fn iterations(&self, parent: NodeView<'_>, range: Option<Range>) -> Vec<NodeId> {
         let same = |id: &NodeId| {
             self.design.node(*id).is_some_and(|n| {
-                n.kind == NodeKind::GenBlock && n.def_range.is_some() && n.def_range == range
+                n.kind() == NodeKind::GenBlock && n.def_range().is_some() && n.def_range() == range
             })
         };
-        parent.children.iter().copied().filter(same).collect()
+        parent.children().iter().filter(same).collect()
     }
 
     /// Every copy of the `named` nodes across the generate loops between each and its
@@ -369,17 +369,17 @@ impl CrossProbe {
         let mut out: Vec<NodeId> = Vec::new();
         for &(id, scope) in named {
             let path = self.path_of(id);
-            let mut blocks: Vec<&Node> = self
+            let mut blocks: Vec<NodeView<'_>> = self
                 .lineage(id)
                 .skip(1)
-                .take_while(|n| Some(n.id) != scope)
-                .filter(|n| n.kind == NodeKind::GenBlock && n.def_range.is_some())
+                .take_while(|n| Some(n.id()) != scope)
+                .filter(|n| n.kind() == NodeKind::GenBlock && n.def_range().is_some())
                 .filter(|n| {
                     // An iteration (`g_row[0]`) sits under its array (`g_row`), so the
                     // scope holding the loop is the nearest one a separator follows.
-                    self.lineage(n.id)
-                        .find(|outer| below(&n.path, &outer.path).is_some_and(|b| !b.is_empty()))
-                        .and_then(|outer| below(path, &outer.path))
+                    self.lineage(n.id())
+                        .find(|outer| below(n.path(), outer.path()).is_some_and(|b| !b.is_empty()))
+                        .and_then(|outer| below(path, outer.path()))
                         .is_some_and(|p| follow(&p[1..]))
                 })
                 .collect();
@@ -390,18 +390,18 @@ impl CrossProbe {
             let mut copies = vec![String::new()];
             let mut at = "";
             for block in blocks {
-                let Some(parent) = block.parent.and_then(|p| self.design.node(p)) else {
+                let Some(parent) = block.parent().and_then(|p| self.design.node(p)) else {
                     continue;
                 };
-                let step = below(&parent.path, at).unwrap_or_default();
+                let step = below(parent.path(), at).unwrap_or_default();
                 copies = copies
                     .iter()
                     .flat_map(|c| self.design.nodes_at_path(&format!("{c}{step}")))
                     .filter_map(|&p| self.design.node(p))
-                    .flat_map(|p| self.iterations(p, block.def_range))
+                    .flat_map(|p| self.iterations(p, block.def_range()))
                     .map(|i| self.path_of(i).to_string())
                     .collect();
-                at = &block.path;
+                at = block.path();
             }
             let rest = below(path, at).unwrap_or_default();
             for c in &copies {
@@ -414,8 +414,8 @@ impl CrossProbe {
     }
 
     /// `id` and its ancestors, innermost first.
-    fn lineage(&self, id: NodeId) -> impl Iterator<Item = &Node> {
-        std::iter::successors(self.design.node(id), |n| self.design.node(n.parent?))
+    fn lineage(&self, id: NodeId) -> impl Iterator<Item = NodeView<'_>> {
+        std::iter::successors(self.design.node(id), |n| self.design.node(n.parent()?))
     }
 
     /// Resolve the innermost node(s) whose def/inst range overlaps `[lo, hi)` in `file`.
@@ -439,7 +439,7 @@ impl CrossProbe {
         let tied: HashSet<NodeId> = inner.iter().copied().collect();
         inner.retain(|&id| {
             let parent = self.lineage(id).nth(1);
-            !parent.is_some_and(|p| is_process(p.kind) && tied.contains(&p.id))
+            !parent.is_some_and(|p| is_process(p.kind()) && tied.contains(&p.id()))
         });
         Some(self.resolve_candidates(inner))
     }
@@ -480,10 +480,12 @@ impl CrossProbe {
     pub fn to_source(&self, sel: &Selection) -> SourceTarget {
         let n = self.design.node(sel.anchor);
         SourceTarget {
-            path: n.map(|n| n.path.clone()).unwrap_or_default(),
-            file: n.and_then(|n| n.def_range.or(n.inst_range)).map(|r| r.file),
-            def: n.and_then(|n| n.def_range),
-            inst: n.and_then(|n| n.inst_range),
+            path: n.map(|n| n.path().to_string()).unwrap_or_default(),
+            file: n
+                .and_then(|n| n.def_range().or(n.inst_range()))
+                .map(|r| r.file),
+            def: n.and_then(|n| n.def_range()),
+            inst: n.and_then(|n| n.inst_range()),
         }
     }
 
@@ -521,7 +523,7 @@ impl CrossProbe {
     /// `[off, off+1)` reproduces the old point-covering behaviour exactly.
     fn overlapping_width(&self, id: NodeId, file: u32, lo: usize, hi: usize) -> Option<usize> {
         let n = self.design.node(id)?;
-        [n.def_range, n.inst_range]
+        [n.def_range(), n.inst_range()]
             .into_iter()
             .flatten()
             .filter(|r| {
@@ -576,7 +578,7 @@ impl CrossProbe {
     }
 
     fn best_kind(&self, ids: &[NodeId]) -> NodeId {
-        let rank = |id: NodeId| match self.design.node(id).map(|n| n.kind) {
+        let rank = |id: NodeId| match self.design.node(id).map(|n| n.kind()) {
             Some(NodeKind::Var | NodeKind::Memory) => 0,
             Some(NodeKind::Net) => 1,
             Some(NodeKind::Port) => 2,
@@ -593,18 +595,18 @@ impl CrossProbe {
     /// ranked (#345): a scope, then a register, then the rest. Otherwise the first in path
     /// order: a scope before one inside it, and logic (`$assign3`) before signals.
     fn choose_anchor(&self, reps: &[(String, NodeId)]) -> usize {
-        let rank = |id: NodeId| match self.design.node(id).map(|n| n.kind) {
+        let rank = |id: NodeId| match self.design.node(id).map(|n| n.kind()) {
             Some(NodeKind::Instance | NodeKind::GenBlock | NodeKind::Interface) => 0,
             Some(NodeKind::Ff | NodeKind::Latch) => 1,
             _ => 2,
         };
         let scopes: Vec<&str> = self
             .context
-            .map(|ctx| self.lineage(ctx).map(|n| n.path.as_str()).collect())
+            .map(|ctx| self.lineage(ctx).map(|n| n.path()).collect())
             .unwrap_or_default();
         let distance = |id: NodeId| {
             self.lineage(id)
-                .find_map(|n| scopes.iter().position(|&s| s == n.path))
+                .find_map(|n| scopes.iter().position(|&s| s == n.path()))
                 .unwrap_or(usize::MAX)
         };
         (0..reps.len())

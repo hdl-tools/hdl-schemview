@@ -551,12 +551,12 @@ fn interface_raw_access_port_ignores_gate_primitive_taps() {
     // assertions above exercise the skip rather than passing for lack of gates.
     let bus = id(&d, "picorv32_soc.g_lane[0].bus");
     let members: std::collections::HashSet<NodeId> =
-        d.node(bus).expect("bus").children.iter().copied().collect();
+        d.node(bus).expect("bus").children().iter().collect();
     let gate_taps = d
         .edges()
-        .iter()
         .filter(|e| {
-            members.contains(&e.endpoint) && d.node(e.port).is_some_and(|n| n.kind == NodeKind::Mux)
+            members.contains(&e.endpoint)
+                && d.node(e.port).is_some_and(|n| n.kind() == NodeKind::Mux)
         })
         .count();
     assert!(
@@ -1830,10 +1830,7 @@ fn no_gate_output_is_silently_unwired() {
                 continue;
             }
             // Dangling → must be a root gate carrying its own model `out` edge.
-            let has_out_edge = d
-                .edges()
-                .iter()
-                .any(|e| e.port == n.id && e.dir == Dir::Out);
+            let has_out_edge = d.edges().any(|e| e.port == n.id && e.dir == Dir::Out);
             assert!(
                 has_out_edge,
                 "nested gate {} left unwired — a signal-join gap, not expected #118",
@@ -2065,9 +2062,9 @@ fn scope_graph_keeps_every_instance_pin() {
     let model_ports = d
         .node(core.id)
         .expect("core node")
-        .children
+        .children()
         .iter()
-        .filter(|&&c| d.node(c).is_some_and(|n| n.kind == NodeKind::Port))
+        .filter(|&c| d.node(c).is_some_and(|n| n.kind() == NodeKind::Port))
         .count();
     assert_eq!(
         core.ports.len(),
@@ -2984,10 +2981,10 @@ fn cone_with_agrees_with_the_scope_graph_on_what_is_a_box() {
             // frontend would render it in. Under GateLevel that is the enclosing
             // *module* for a gate, since `child_boxes` dissolves its block; that
             // walk is what makes a folded inverter or a const tie visible here.
-            let mut scope = d.node(n.id).and_then(|x| x.parent);
+            let mut scope = d.node(n.id).and_then(|x| x.parent());
             let found = loop {
                 let Some(s) = scope else { break None };
-                let path = d.node(s).map(|x| x.path.clone()).unwrap_or_default();
+                let path = d.node(s).map(|x| x.path().to_string()).unwrap_or_default();
                 let key = (path.clone(), proj == Projection::GateLevel);
                 let sg = cache
                     .entry(key)
@@ -2995,7 +2992,7 @@ fn cone_with_agrees_with_the_scope_graph_on_what_is_a_box() {
                 if sg.is_some() {
                     break Some(path);
                 }
-                scope = d.node(s).and_then(|x| x.parent);
+                scope = d.node(s).and_then(|x| x.parent());
             };
             let Some(path) = found else { continue };
             let sg = cache[&(path.clone(), proj == Projection::GateLevel)]

@@ -44,10 +44,10 @@ pub mod scenario;
 
 #[cfg(feature = "synth")]
 use rng::SplitMix64;
-use svxprobe_model::{Design, Document, Node, NodeId, NodeKind};
+use svxprobe_model::{Design, Document, NodeId, NodeKind, NodeView};
 // Generator-only model types, so a `synth`-less build has no unused imports.
 #[cfg(feature = "synth")]
-use svxprobe_model::{Dir, Edge, FileEntry, Generator, Location, Range};
+use svxprobe_model::{Dir, Edge, FileEntry, Generator, Location, Node, Range};
 use svxprobe_wave::WaveVar;
 
 /// Knobs for a synthetic design. Deterministic for a given `seed`.
@@ -449,13 +449,12 @@ pub fn synth_signals(synth: &Synth, _design: &Design, count: usize) -> Vec<WaveV
 
 /// Signals whose `full_name` is an existing `Var`/`Net`/`Port` path in a *loaded*
 /// design (e.g. an elaborated real design from `SCALE_BENCH_MODEL`), so the
-/// matcher axis works on a real basis too. Anchor with `design.doc.design`.
+/// matcher axis works on a real basis too. Anchor with `design.top()`.
 pub fn signals_from_design(design: &Design, count: usize) -> Vec<WaveVar> {
     let paths: Vec<&str> = design
         .nodes()
-        .iter()
-        .filter(|n| matches!(n.kind, NodeKind::Var | NodeKind::Net | NodeKind::Port))
-        .map(|n| n.path.as_str())
+        .filter(|n| matches!(n.kind(), NodeKind::Var | NodeKind::Net | NodeKind::Port))
+        .map(|n| n.path())
         .collect();
     signals_from_paths(&paths, count)
 }
@@ -508,31 +507,31 @@ pub fn derive_handles(design: &Design) -> RealHandles {
         .unwrap_or((0, 0));
 
     // Mid-depth instance with children (so scope_graph draws boxes).
-    let mut insts: Vec<&Node> = nodes
-        .iter()
-        .filter(|n| n.kind == NodeKind::Instance && !n.children.is_empty())
+    let mut insts: Vec<NodeView> = nodes
+        .clone()
+        .filter(|n| n.kind() == NodeKind::Instance && !n.children().is_empty())
         .collect();
-    insts.sort_by_key(|n| n.path.matches('.').count());
+    insts.sort_by_key(|n| n.path().matches('.').count());
     let mid = insts.get(insts.len() / 2).copied();
     let (mid_instance, mid_scope) = match mid {
-        Some(n) => (n.id, n.path.clone()),
-        None => (0, design.doc.design.clone()),
+        Some(n) => (n.id(), n.path().to_string()),
+        None => (0, design.top().to_string()),
     };
 
     // A signal with a source range for the probe axes.
     let signal = nodes
-        .iter()
+        .clone()
         .find(|n| {
-            matches!(n.kind, NodeKind::Var | NodeKind::Net | NodeKind::Port)
-                && n.def_range.is_some()
+            matches!(n.kind(), NodeKind::Var | NodeKind::Net | NodeKind::Port)
+                && n.def_range().is_some()
         })
-        .or_else(|| nodes.iter().find(|n| n.def_range.is_some()));
+        .or_else(|| nodes.clone().find(|n| n.def_range().is_some()));
     let (probe_path, probe_source) = match signal {
         Some(n) => {
-            let r = n.def_range.unwrap();
-            (n.path.clone(), (r.file, r.start.offset as usize + 1))
+            let r = n.def_range().unwrap();
+            (n.path().to_string(), (r.file, r.start.offset as usize + 1))
         }
-        None => (design.doc.design.clone(), (0, 0)),
+        None => (design.top().to_string(), (0, 0)),
     };
 
     RealHandles {

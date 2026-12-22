@@ -94,7 +94,7 @@ pub fn match_signals(
     signals: &[WaveVar],
     opts: &MatchOptions,
 ) -> (WaveIndex, MatchReport) {
-    let design_top = design.doc.design.clone();
+    let design_top = design.top().to_string();
     let names = Names::new(design);
     // Not needed if the model has every path as written.
     let ports = LazyCell::new(|| InterfacePorts::new(design));
@@ -269,7 +269,7 @@ pub fn match_signals(
 /// (`ram.[N]`) match to the array node exactly as they did when it was a `Var`,
 /// so it ranks alongside `Var` — the re-kind must not drop it from the matcher.
 fn pick_node(design: &Design, path: &str) -> Option<NodeId> {
-    let rank = |id: NodeId| match design.node(id).map(|n| n.kind) {
+    let rank = |id: NodeId| match design.node(id).map(|n| n.kind()) {
         Some(NodeKind::Var) | Some(NodeKind::Memory) => 0,
         Some(NodeKind::Net) => 1,
         Some(NodeKind::Port) => 2,
@@ -290,7 +290,7 @@ fn has_kind(design: &Design, path: &str, kind: NodeKind) -> bool {
     design
         .nodes_at_path(path)
         .iter()
-        .any(|&id| design.node(id).is_some_and(|n| n.kind == kind))
+        .any(|&id| design.node(id).is_some_and(|n| n.kind() == kind))
 }
 
 /// True if `path` resolves to a parameter node (and no signal node).
@@ -299,7 +299,7 @@ fn is_parameter_path(design: &Design, path: &str) -> bool {
     !ids.is_empty()
         && ids
             .iter()
-            .all(|&id| design.node(id).map(|n| n.kind) == Some(NodeKind::Param))
+            .all(|&id| design.node(id).map(|n| n.kind()) == Some(NodeKind::Param))
 }
 
 fn record_rules(counts: &mut BTreeMap<Rule, usize>, trail: &[Rule]) {

@@ -33,7 +33,7 @@ fn build(ext: &str) -> CrossProbe {
 }
 
 fn path_of(cp: &CrossProbe, id: NodeId) -> String {
-    cp.design().node(id).unwrap().path.clone()
+    cp.design().node(id).unwrap().path().to_string()
 }
 
 /// `build_cached` must consult the persisted wave_index instead of re-matching.
@@ -110,12 +110,12 @@ fn the_cache_answers_as_the_match_did() {
         linked > first.wave_index().len(),
         "several signals share a node"
     );
-    for node in &first.design().doc.nodes {
+    for node in first.design().nodes() {
         assert_eq!(
-            second.wave_index().signal_of(node.id),
-            first.wave_index().signal_of(node.id),
+            second.wave_index().signal_of(node.id()),
+            first.wave_index().signal_of(node.id()),
             "{}",
-            node.path
+            node.path()
         );
     }
 }
@@ -192,7 +192,7 @@ fn picker(ext: &str) {
     let l0 = cp
         .design()
         .nodes_at_path("picorv32_soc.g_lane[0].lane_state")[0];
-    let def = cp.design().node(l0).unwrap().def_range.unwrap();
+    let def = cp.design().node(l0).unwrap().def_range().unwrap();
 
     // No context: one anchor + exactly one alternative (the other lane).
     let res = cp
@@ -279,12 +279,12 @@ fn modport_pin_click_reaches_wave(ext: &str) {
         .iter()
         .filter_map(|&id| cp.design().node(id))
         .find(|n| {
-            n.parent
+            n.parent()
                 .and_then(|p| cp.design().node(p))
-                .is_some_and(|p| p.modport.is_some())
+                .is_some_and(|p| p.modport().is_some())
         })
         .expect("the modport pin node");
-    let def = pin.def_range.expect("pin has a def range");
+    let def = pin.def_range().expect("pin has a def range");
 
     let res = cp
         .from_source(def.file, def.start.offset as usize)
@@ -309,15 +309,13 @@ fn usage_resolves_to_signal(ext: &str) {
     let cp = build(ext);
     let d = cp.design();
     let pv = d
-        .doc
-        .files
-        .iter()
+        .files()
         .find(|f| f.path.ends_with("picorv32.v"))
         .expect("picorv32.v in files")
         .id;
     let is_signal = |id: NodeId| {
         matches!(
-            d.node(id).map(|n| n.kind),
+            d.node(id).map(|n| n.kind()),
             Some(NodeKind::Var | NodeKind::Net | NodeKind::Port)
         )
     };
@@ -337,19 +335,19 @@ fn usage_resolves_to_signal(ext: &str) {
                     .iter()
                     .any(|&id| {
                         matches!(
-                            d.node(id).map(|n| n.kind),
+                            d.node(id).map(|n| n.kind()),
                             Some(NodeKind::Ff | NodeKind::Comb | NodeKind::Assign)
                         )
                     })
         })
         .expect("a local-signal usage inside a process");
-    let (off, rel) = (target.offset as usize, target.rel.clone());
+    let (off, rel) = (target.offset as usize, target.rel);
 
     let res = cp.from_source(pv, off).expect("usage resolves");
     assert!(
         is_signal(res.selection.anchor),
         "[{ext}] usage resolved to {:?}, expected a signal",
-        d.node(res.selection.anchor).map(|n| n.kind),
+        d.node(res.selection.anchor).map(|n| n.kind()),
     );
     let apath = path_of(&cp, res.selection.anchor);
     assert!(
@@ -395,18 +393,16 @@ fn click(
     needle: &str,
     context: Option<&str>,
 ) -> (String, Vec<String>) {
-    let file = cp
-        .design()
-        .doc
-        .files
-        .iter()
+    let mut files = cp.design().files();
+    let (file_id, path) = files
         .find(|f| f.path.ends_with(file_suffix))
-        .expect("file in model")
-        .clone();
+        .map(|f| (f.id, f.path.to_string()))
+        .expect("file in model");
+    drop(files);
     let src = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../..")
-            .join(&file.path),
+            .join(path),
     )
     .unwrap();
     let text = needle.replace('|', "");
@@ -425,7 +421,7 @@ fn click(
         None => cp.clear_context(),
     }
     let res = cp
-        .from_source(file.id, offset)
+        .from_source(file_id, offset)
         .unwrap_or_else(|| panic!("{needle:?} resolves"));
     let mut others: Vec<String> = res.alternatives.iter().map(|&n| path_of(cp, n)).collect();
     others.sort();
@@ -531,9 +527,9 @@ fn memories_and_instances_follow_the_active_lane() {
 /// Without identifier spans a memory's declaration still follows the lane.
 #[test]
 fn memory_declaration_follows_the_lane_without_name_refs() {
-    let mut design = design("../gen_loops/golden/hierarchy.json");
-    design.doc.name_refs.clear();
-    let design = svxprobe_model::Design::from_document(design.doc);
+    let mut doc = design("../gen_loops/golden/hierarchy.json").to_document();
+    doc.name_refs.clear();
+    let design = svxprobe_model::Design::from_document(doc);
     let wave = svxprobe_wave::LoadedWave::open(&fixture("traces/picorv32_soc.vcd")).unwrap();
     let mut cp = CrossProbe::build(design, &wave, &MatchOptions::default());
     let (anchor, others) = click(
@@ -553,7 +549,7 @@ fn a_memory_anchors_ahead_of_its_modport_view() {
     let cp = build_loops();
     let res = cp.from_node_path("gen_loops.g_lane[1].bus.fifo").unwrap();
     assert_eq!(
-        cp.design().node(res.selection.anchor).unwrap().kind,
+        cp.design().node(res.selection.anchor).unwrap().kind(),
         NodeKind::Memory
     );
 }

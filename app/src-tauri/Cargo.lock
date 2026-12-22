@@ -2912,6 +2912,7 @@ name = "svxprobe-ingest"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "libc",
  "memmap2",
  "rkyv",
  "serde_json",
@@ -2930,6 +2931,7 @@ dependencies = [
 name = "svxprobe-model"
 version = "0.0.0"
 dependencies = [
+ "memmap2",
  "rkyv",
  "rust-lapper",
  "serde",

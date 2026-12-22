@@ -27,9 +27,12 @@ wellen = "0.25"
 # rust-lapper: interval tree for the source-range reverse index (src_index).
 rust-lapper = "1.3"
 # rkyv: zero-copy archive used as a derived on-disk load cache (#21, ADR 0003).
-rkyv = "0.8"
+# 64-bit offsets: the default 32 limit an archive, and so a design, to 2 GB (#237).
+rkyv = { version = "0.8", features = ["pointer_width_64"] }
 # memmap2: mmap the rkyv cache on load (already transitive via wellen).
 memmap2 = "0.9"
+# libc: tells a local disk from a network drive (already transitive via memmap2).
+libc = "0.2"
 clap = { version = "4", features = ["derive"] }
 # criterion: statistical benchmark harness for the scale-bench crate (dev-only).
 criterion = { version = "0.5", features = ["html_reports"] }

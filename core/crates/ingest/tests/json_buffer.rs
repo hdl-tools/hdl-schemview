@@ -53,18 +53,21 @@ fn the_json_buffer_is_freed_before_the_rest_of_the_load() {
     let json_len = std::fs::metadata(&model).unwrap().len() as usize;
     WATCHED.store(json_len, Relaxed);
 
-    // Serializing the archive needs at least its own size, and comes after parsing.
+    // Archiving needs scratch space for every node, and comes after parsing.
     let (cache, after) = allocated_after_free(|| svxprobe_ingest::build_cache(&model).unwrap());
+    let (nodes, _) = svxprobe_ingest::access_cache_checked(&model).unwrap();
+    let floor = nodes * std::mem::size_of::<u32>();
+    assert!(after >= floor, "build_cache: {after} bytes");
+    // The archive goes straight to the file (#237), never into a buffer of its size.
     let archive_len = std::fs::metadata(&cache).unwrap().len() as usize;
-    assert!(after >= archive_len, "build_cache: {after} bytes");
+    assert!(after < archive_len, "build_cache: {after} bytes");
 
     std::fs::remove_file(&cache).unwrap();
     let (_, after) = allocated_after_free(|| svxprobe_ingest::from_path(&model).unwrap());
-    assert!(after >= archive_len, "from_path: {after} bytes");
+    assert!(after >= floor, "from_path: {after} bytes");
 
-    // No archive here: what follows the parse is the index build.
+    // No file here: what follows the parse is the archive in memory and the indices.
     let bytes = std::fs::read(&model).unwrap();
-    let (design, after) = allocated_after_free(|| svxprobe_ingest::from_vec(bytes).unwrap());
-    let index_floor = design.nodes().len() * std::mem::size_of::<u32>();
-    assert!(after >= index_floor, "from_vec: {after} bytes");
+    let (_, after) = allocated_after_free(|| svxprobe_ingest::from_vec(bytes).unwrap());
+    assert!(after >= floor, "from_vec: {after} bytes");
 }

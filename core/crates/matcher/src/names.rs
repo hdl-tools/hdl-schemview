@@ -34,9 +34,9 @@ impl<'d> Names<'d> {
     pub(crate) fn new(design: &'d Design) -> Self {
         let mut escaped: HashMap<String, Option<&str>> = HashMap::new();
         for node in design.nodes() {
-            if let Some(plain) = unescape(&node.path) {
-                let path = escaped.entry(plain).or_insert(Some(&node.path));
-                if *path != Some(&node.path) {
+            if let Some(plain) = unescape(node.path()) {
+                let path = escaped.entry(plain).or_insert(Some(node.path()));
+                if *path != Some(node.path()) {
                     *path = None;
                 }
             }
@@ -65,7 +65,7 @@ impl<'d> Names<'d> {
     }
 
     pub(crate) fn interface(&self, path: &str) -> Option<NodeId> {
-        let kind = |id| self.design.node(id).map(|n| n.kind);
+        let kind = |id| self.design.node(id).map(|n| n.kind());
         self.find(path, |p| {
             let mut ids = self.design.nodes_at_path(p).iter().copied();
             ids.find(|&id| kind(id) == Some(NodeKind::Interface))

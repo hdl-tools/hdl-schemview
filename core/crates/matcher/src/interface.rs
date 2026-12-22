@@ -19,12 +19,12 @@ impl<'d> InterfacePorts<'d> {
     pub(crate) fn new(design: &'d Design) -> Self {
         let interface = |id| {
             let node = design.node(id)?;
-            (node.kind == NodeKind::Interface).then_some(node)
+            (node.kind() == NodeKind::Interface).then_some(node)
         };
-        let ports = design.edges().iter().filter_map(|e| {
+        let ports = design.edges().filter_map(|e| {
             let (port, end) = (interface(e.port)?, interface(e.endpoint)?);
-            let path = unescape(&end.path).map_or(Cow::Borrowed(&*end.path), Cow::Owned);
-            Some((port.id, path))
+            let path = unescape(end.path()).map_or(Cow::Borrowed(end.path()), Cow::Owned);
+            Some((port.id(), path))
         });
         Self(ports.collect())
     }

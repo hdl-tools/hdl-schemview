@@ -1,6 +1,6 @@
 # ADR 0003 — Storage backend for parse/load scalability
 
-- **Status:** Phase A **implemented** (#21, Option A / Document-only cache); Phase B deferred
+- **Status:** Phase A **implemented** (#21, Document-only cache; read in place since #237); Phase B deferred
 - **Date:** 2026-06-26
 - **Deciders:** project maintainers
 - **Relates to:** `core/crates/{model,ingest,matcher}`, ROADMAP Phase 0–2 (model/matcher), Phase 5 (load path)
@@ -183,6 +183,25 @@ through the pyslang harness. The benchmark output is the input to the Phase-B en
     large share of that to index build alone (77 ms of a 175 ms `cache_hit` at 100K). Peak RSS
     tells the same story: 380 MB archive-only vs 1,432 MB owned. **#155's payoff is real but
     smaller than the raw gap suggests**, because the indices are rebuilt either way.
+  - **Read in place (#237, as built 2026-12-22).** Option A is superseded: a `Design` now holds
+    the archive instead of an owned `Document`, mapped on a warm load and in memory for a
+    designlist, so there is one way to read a design. The indices are still built on load.
+    At 1M nodes a warm load went from 597–623 ms to 332–363 ms and the memory it keeps from
+    671 MB to 85 MB, and a designlist load pays with 0.5 s and 77 MB
+    ([numbers](../benchmarking.md#the-cache-read-in-place-2026-12-22-237)).
+    - **The mapping now lasts as long as the design is open**, no longer milliseconds. Our own
+      writes rename a finished file into place, and on a local disk the mapping keeps the
+      file it was made from. On NFS it need not: once another machine has replaced the file,
+      the next page read from the old one ends the process (`SIGBUS`). Project directories on
+      NFS are common in chip design, so the cache is mapped only on a file system known to
+      be local, and otherwise read into memory.
+    - **What is left:** a program that writes *into* the cache file, or cuts it short, while
+      it is open can still crash the app. `cp` onto it does that; `git`, `rsync` and
+      `mv` replace the file instead. The directory is hidden and ours, so this is accepted.
+    - **On Windows** a mapped file can refuse to be replaced or deleted. The load goes on from
+      memory, and the first load after the old design is closed writes the cache.
+    - **Offsets have 64 bits** (`pointer_width_64`), so that no design is too large for the
+      only form it has. That adds about half to the archive.
   - **wave_index cache follow-up (#153, as built):** the matcher's resolved `wave_index`
     (trace signal ↔ NodeId) is now persisted too, closing the "persisting them is a follow-up"
     gap above. `ingest::{try_load_wave_index, write_wave_index}` cache the flat `(NodeId,

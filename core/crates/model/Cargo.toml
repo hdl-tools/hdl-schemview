@@ -9,3 +9,4 @@ repository.workspace = true
 serde = { workspace = true }
 rust-lapper = { workspace = true }
 rkyv = { workspace = true }
+memmap2 = { workspace = true }

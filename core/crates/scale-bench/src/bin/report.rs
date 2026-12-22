@@ -184,7 +184,7 @@ fn external_row() {
     }) * 1e3;
 
     let signals = signals_from_design(&design, nodes.clamp(1, 20_000));
-    let match_ms = time_match(&doc, &signals, Some(vec![design.doc.design.clone()]));
+    let match_ms = time_match(&doc, &signals, Some(vec![design.top().to_string()]));
     let auto_ms = time_match(&doc, &signals, None);
 
     let name = path

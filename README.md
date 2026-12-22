@@ -97,9 +97,9 @@ Green is done, blue is active, dashed is open.
 
 The matcher figure is from the committed fixture and is checked in CI. The rest are single
 runs on synthetic designs: load times and memory on a 16 GB desktop (2026-07-26), the trace
-on a slower machine (2026-08-01). Opening from cache has become faster since: a later
-change took about 30% off at 1M nodes, measured on another machine. Method and full tables:
-[docs/benchmarking.md](docs/benchmarking.md).
+on a slower machine (2026-08-01). Opening from cache has become faster since. On another
+machine it now takes about 0.35 s at 1M nodes, and keeps 85 MB in memory besides the mapped
+cache file. Method and full tables: [docs/benchmarking.md](docs/benchmarking.md).
 
 ### What it does beyond the three panes
 

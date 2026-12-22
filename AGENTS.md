@@ -118,6 +118,10 @@ a bare `cargo run` there cannot pick one.
 - **Rust toolchain pinned to 1.94** (`rust-toolchain.toml`) — match locally.
 - **No heuristics.** Resolve via model indices; the elaborated hierarchy is the single
   source of truth.
+- **A `Design` is an rkyv archive read in place** (#237), a mapped cache file or memory.
+  Outside `model` you get views (`NodeView`, `EdgeView`), never a `&Node`. Whatever writes a
+  cache must rename a finished file into place: writing into a mapped one is undefined
+  behaviour.
 - **DTO sync.** Rust serde DTOs (`gui`, `schematic`) ↔ [`app/src/types.ts`](app/src/types.ts)
   ↔ `elaborate/svxprobe_elaborate/schema/model.schema.json` must stay aligned. Tests
   check command names and DTO fields against `types.ts`, but not the schema. After a DTO
@@ -134,9 +138,9 @@ a bare `cargo run` there cannot pick one.
   Regenerating a golden on a CRLF checkout breaks source highlighting.
 - **Roadmap.** Phases 0–3e are done; **Phase 4 (scalability hardening) is active** and
   measurement-first. Status: [`docs/ROADMAP.md`](docs/ROADMAP.md). Measured numbers, and
-  the two open Phase-4 decisions they gate (#22 demand-loading, #237 zero-copy read-back):
+  the open Phase-4 decision they gate (#22 demand-loading):
   [`docs/benchmarking.md`](docs/benchmarking.md) §Findings — **read it before scoping
-  either issue**, since the headline finding is that 1M nodes load fully in ~1.1 GB, so
+  that issue**, since the headline finding is that 1M nodes load fully in ~1 GB, so
   #22's "too large to materialize" premise is not met at 1M and the real bottleneck is
   `cone()` under fan-out.
 

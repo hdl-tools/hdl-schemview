@@ -4,17 +4,23 @@
 //! crate to build indices. The JSON contract is
 //! `elaborate/svxprobe_elaborate/schema/model.schema.json`.
 
+mod local;
+
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io;
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
 use memmap2::Mmap;
 use rkyv::rancor::Error as RkyvError;
-use svxprobe_model::{Design, Document, Node, NodeKind};
+use rkyv::ser::writer::IoWriter;
+use rkyv::util::AlignedVec;
+use svxprobe_model::{ArchiveBytes, Design, DocStore, Document, Node, NodeKind};
+
+use local::is_local;
 
 /// Bumped whenever the rkyv archive layout changes incompatibly; gates a cache
 /// hit alongside the JSON `schema_version` (#21, ADR 0003).
@@ -25,7 +31,9 @@ use svxprobe_model::{Design, Document, Node, NodeKind};
 /// * v3 — same layout, but validation gained the node-id order check (#304). A hit
 ///   skips validation, so archives written before the check must miss.
 /// * v4 — `Node` gained `def_name` and `bit_width` (#346).
-pub const RKYV_FORMAT_VERSION: u32 = 4;
+/// * v5 — offsets have 64 bits, and the fields of a node that nothing reads are left
+///   out (#237).
+pub const RKYV_FORMAT_VERSION: u32 = 5;
 
 /// Hidden directory, beside the model JSON, holding derived rkyv load caches.
 const CACHE_DIR: &str = ".schemview_data";
@@ -55,21 +63,42 @@ fn parse_and_free(bytes: Vec<u8>) -> Result<Document> {
 /// cache beside the JSON when a fresh, version-matched one exists.
 ///
 /// Cache path: `<model dir>/.schemview_data/<file name>.rkyv`. On a hit the
-/// archive is mmap'd and deserialized, skipping the JSON parse + validation. On
-/// a miss, a stale source, a version mismatch, or any corruption, the JSON is
-/// parsed as before and the cache is (best-effort) rewritten.
+/// archive is read in place for as long as the `Design` lives (#237), skipping the
+/// JSON parse + validation: mapped on a local disk, from memory on any other drive.
+/// On a miss, a stale source, a version mismatch, or any corruption, the JSON is
+/// parsed as before, the cache is (best-effort) rewritten, and that is used.
 pub fn from_path(path: impl AsRef<Path>) -> Result<Design> {
     let path = path.as_ref();
-    if let Some(design) = try_load_cache(path) {
-        return Ok(design);
+    if let Some(store) = load_cache(path, is_local) {
+        return Ok(Design::from_store(store));
     }
+    let source = source_meta(path); // before it is read, as it can change after that
+    let doc = parse(path)?;
+    Ok(Design::from_store(match source {
+        Ok(source) => cache_and_open(path, source, doc),
+        Err(_) => DocStore::archive(doc),
+    }))
+}
+
+/// Write the cache for `doc`, which was read from `model` when that was as `source` says,
+/// and open what was written.
+///
+/// Best-effort: a cache-write failure (read-only dir, full disk) must not fail the load —
+/// the JSON stays golden. Windows can refuse to replace a cache that is still mapped, by
+/// another window or the design that this one is to replace; the first load after that
+/// writes it.
+fn cache_and_open(model: &Path, source: SourceMeta, doc: Document) -> DocStore {
+    let (doc, written) = write_cache(model, source, doc);
+    written
+        .ok()
+        .and_then(|file| open_cache(file, &cache_path_for(model), source, is_local))
+        .unwrap_or_else(|| DocStore::archive(doc))
+}
+
+fn parse(path: &Path) -> Result<Document> {
     let bytes =
         std::fs::read(path).with_context(|| format!("reading model file {}", path.display()))?;
-    let doc = parse_and_free(bytes)?;
-    // Best-effort: a cache-write failure (read-only dir, full disk) must not fail
-    // the load — the JSON stays golden.
-    let (doc, _) = write_cache(path, doc);
-    Ok(Design::from_document(doc))
+    parse_and_free(bytes)
 }
 
 /// Parse + validate the JSON and (re)write the rkyv cache beside it, without
@@ -78,49 +107,27 @@ pub fn from_path(path: impl AsRef<Path>) -> Result<Design> {
 /// archive path.
 pub fn build_cache(path: impl AsRef<Path>) -> Result<PathBuf> {
     let path = path.as_ref();
-    let bytes =
-        std::fs::read(path).with_context(|| format!("reading model file {}", path.display()))?;
-    let doc = parse_and_free(bytes)?;
-    let (_, res) = write_cache(path, doc);
-    res?;
+    let source = source_meta(path)?;
+    let (_, written) = write_cache(path, source, parse(path)?);
+    written?;
     Ok(cache_path_for(path))
 }
 
-/// Price the archive read *without* the `deserialize` pass (#155 measurement
-/// hook): mmap the cache, run the same validating `access` + header check
-/// [`from_path`] runs, and return the archived `(nodes, edges)` counts read
-/// straight off the archived view.
-///
-/// This is **not** a load path — it cannot produce a [`Design`], because the
-/// indices still need an owned [`Document`]. It exists so a benchmark can price
-/// the step a true zero-copy read-back (#155) would remove: the gap between
-/// `from_path` (access + deserialize + index build) and this (access only).
+/// Price the archive read without the index build (#155 measurement hook): open and
+/// check the cache as [`from_path`] does, and return the archived `(nodes, edges)`
+/// counts. The rest of a warm load is building the indices.
 ///
 /// Returns `None` on exactly the conditions [`from_path`]'s cache probe misses
 /// on: absent cache, unreadable source, version mismatch, stale source, or a
 /// corrupt archive.
 pub fn access_cache_checked(model: &Path) -> Option<(usize, usize)> {
-    let (src_len, src_mtime_ns) = source_meta(model).ok()?;
-    let cache = cache_path_for(model);
-    let file = File::open(&cache).ok()?;
-    // SAFETY: as in `try_load_cache` — a read-only mmap of a regular file we just
-    // opened, used only within this function; the validating `access` below
-    // rejects a concurrently truncated mapping rather than risking UB.
-    let mmap = unsafe { Mmap::map(&file) }.ok()?;
-    let archived = rkyv::access::<ArchivedCacheArchive, RkyvError>(&mmap).ok()?;
-    if archived.rkyv_format_version.to_native() != RKYV_FORMAT_VERSION
-        || archived.schema_version.to_native() != 1
-        || archived.src_len.to_native() != src_len
-        || archived.src_mtime_ns.to_native() != src_mtime_ns
-    {
-        return None;
-    }
-    Some((archived.doc.nodes.len(), archived.doc.edges.len()))
+    let store = load_cache(model, is_local)?;
+    let doc = store.doc();
+    Some((doc.nodes.len(), doc.edges.len()))
 }
 
 /// As [`access_cache_checked`], but skipping rkyv's bytecheck validation, so a
-/// benchmark can price *validation* separately from *deserialization* (#155).
-/// A zero-copy read-back would still pay validation unless it trusts the archive.
+/// benchmark can price *validation*, which a warm load pays in full (ADR 0011).
 ///
 /// # Safety
 ///
@@ -155,10 +162,12 @@ fn cache_path_for(model: &Path) -> PathBuf {
     dir.join(CACHE_DIR).join(name)
 }
 
+type SourceMeta = (u64, u64);
+
 /// (byte length, mtime ns since the Unix epoch) of the source JSON — the
 /// staleness key. Any error (missing file, pre-epoch mtime) means "no basis to
 /// trust a cache", so the caller reparses.
-fn source_meta(model: &Path) -> Result<(u64, u64)> {
+fn source_meta(model: &Path) -> Result<SourceMeta> {
     let md = fs::metadata(model)?;
     let mtime = md
         .modified()?
@@ -168,40 +177,56 @@ fn source_meta(model: &Path) -> Result<(u64, u64)> {
     Ok((md.len(), mtime))
 }
 
-/// Try to satisfy the load from a fresh, valid cache. Returns `None` (so the
-/// caller falls back to JSON) on any miss: absent cache, unreadable source,
-/// version mismatch, stale source, or a corrupt/invalid archive.
-fn try_load_cache(model: &Path) -> Option<Design> {
-    let (src_len, src_mtime_ns) = source_meta(model).ok()?;
+/// Open a fresh, valid cache, mapped if `can_map` says that is safe for the file.
+/// Returns `None` (so the caller falls back to JSON) on any miss: absent cache,
+/// unreadable source, version mismatch, stale source, or a corrupt/invalid archive.
+/// What it returns passed the referential-integrity checks when the cache was built, so
+/// they are not repeated.
+fn load_cache(model: &Path, can_map: fn(&File, &Path) -> bool) -> Option<DocStore> {
+    let source = source_meta(model).ok()?;
     let cache = cache_path_for(model);
-    let file = File::open(&cache).ok()?;
-    // SAFETY: a read-only mmap of a regular file we just opened; the mapping is
-    // used only within this function and dropped before it returns. A concurrent
-    // truncation could yield garbage, but the validating `access` below rejects
-    // it (→ `None` → JSON fallback), never UB in safe code paths.
-    let mmap = unsafe { Mmap::map(&file) }.ok()?;
-    let archived = rkyv::access::<ArchivedCacheArchive, RkyvError>(&mmap).ok()?;
-    if archived.rkyv_format_version.to_native() != RKYV_FORMAT_VERSION
-        || archived.schema_version.to_native() != 1
-        || archived.src_len.to_native() != src_len
-        || archived.src_mtime_ns.to_native() != src_mtime_ns
-    {
-        return None;
-    }
-    // Fresh + valid: the cache was validated when built, so skip the
-    // referential-integrity pass; just materialize the doc and rebuild indices.
-    let doc: Document = rkyv::deserialize::<Document, RkyvError>(&archived.doc).ok()?;
-    Some(Design::from_document(doc))
+    open_cache(File::open(&cache).ok()?, &cache, source, can_map)
+}
+
+/// [`load_cache`] for a `file` that is already open, at `cache`.
+fn open_cache(
+    mut file: File,
+    cache: &Path,
+    (src_len, src_mtime_ns): SourceMeta,
+    can_map: fn(&File, &Path) -> bool,
+) -> Option<DocStore> {
+    let bytes = if can_map(&file, cache) {
+        // SAFETY: a read-only mapping of a file that nothing writes into any more. This app
+        // writes a cache under a new name and renames it into place when it is complete
+        // (`write_atomic`), which on a local disk leaves a mapping of the one before
+        // intact, and nothing else uses the directory it is in. What is in it is checked
+        // below, before any of it is used.
+        ArchiveBytes::Mapped(unsafe { Mmap::map(&file) }.ok()?)
+    } else {
+        file.rewind().ok()?; // it may have been written through this handle
+        let len = file.metadata().ok()?.len();
+        let mut bytes = AlignedVec::with_capacity(usize::try_from(len).ok()?);
+        bytes.extend_from_reader(&mut file).ok()?;
+        ArchiveBytes::Heap(bytes)
+    };
+    DocStore::new(bytes, |bytes| {
+        let archived = rkyv::access::<ArchivedCacheArchive, RkyvError>(bytes).ok()?;
+        let fresh = archived.rkyv_format_version.to_native() == RKYV_FORMAT_VERSION
+            && archived.schema_version.to_native() == 1
+            && archived.src_len.to_native() == src_len
+            && archived.src_mtime_ns.to_native() == src_mtime_ns;
+        fresh.then_some(&archived.doc)
+    })
 }
 
 /// Serialize `doc` (wrapped with the version + staleness header) to the cache
 /// path, moving `doc` in and back out so no clone is needed. Returns `doc` plus
-/// the write result (best-effort at the call site).
-fn write_cache(model: &Path, doc: Document) -> (Document, Result<()>) {
-    let (src_len, src_mtime_ns) = match source_meta(model) {
-        Ok(m) => m,
-        Err(e) => return (doc, Err(e)),
-    };
+/// the file written (best-effort at the call site).
+fn write_cache(
+    model: &Path,
+    (src_len, src_mtime_ns): SourceMeta,
+    doc: Document,
+) -> (Document, Result<File>) {
     let archive = CacheArchive {
         rkyv_format_version: RKYV_FORMAT_VERSION,
         schema_version: doc.schema_version,
@@ -213,39 +238,52 @@ fn write_cache(model: &Path, doc: Document) -> (Document, Result<()>) {
     (archive.doc, res)
 }
 
-fn serialize_and_write(cache: &Path, archive: &CacheArchive) -> Result<()> {
-    let bytes = rkyv::to_bytes::<RkyvError>(archive).context("serializing rkyv cache")?;
-    write_bytes_atomic(cache, &bytes)
+/// Archive straight into the file: at 1M nodes the archive is hundreds of MB, which need
+/// not be in memory beside the document as well.
+fn serialize_and_write(cache: &Path, archive: &CacheArchive) -> Result<File> {
+    write_atomic(cache, |tmp| {
+        let out = IoWriter::new(BufWriter::new(tmp));
+        let out =
+            rkyv::api::high::to_bytes_in::<_, RkyvError>(archive, out).map_err(io::Error::other)?;
+        out.into_inner().into_inner()?; // writes what is still buffered
+        Ok(())
+    })
 }
 
 /// Write `bytes` to `cache` via a temp file + rename, so a crash mid-write can't
 /// leave a truncated archive resident (a later run would reject it, but this
-/// avoids the churn). Shared by the model cache and the wave_index cache (#153).
+/// avoids the churn), and a design that has the old cache mapped goes on reading that one
+/// (#237). Shared by the model cache and the wave_index cache (#153).
 ///
 /// Every write has a temp file of its own: two windows or two running apps can write the
-/// same cache at once, and none of them should wait for another's slow disk (#337).
+/// same cache at once, and none of them should wait for another's slow disk (#337). Its
+/// name is random, as two containers that share the directory can share process ids too.
 fn write_bytes_atomic(cache: &Path, bytes: &[u8]) -> Result<()> {
-    write_atomic(cache, |tmp| fs::write(tmp, bytes))
+    write_atomic(cache, |mut tmp| tmp.write_all(bytes)).map(drop)
 }
 
-fn write_atomic(cache: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> Result<()> {
-    static WRITES: AtomicU64 = AtomicU64::new(0);
+/// Returns the file it wrote, which can also be read.
+fn write_atomic(cache: &Path, write: impl FnOnce(&File) -> io::Result<()>) -> Result<File> {
     if let Some(dir) = cache.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating cache dir {}", dir.display()))?;
     }
     let mut tmp = cache.as_os_str().to_owned();
-    let n = WRITES.fetch_add(1, Ordering::Relaxed);
-    tmp.push(format!(".{}-{n}.tmp", std::process::id()));
+    tmp.push(format!(".{:016x}.tmp", RandomState::new().hash_one(())));
     let tmp = PathBuf::from(tmp);
-    let done = write(&tmp).and_then(|()| fs::rename(&tmp, cache));
+    let failed = || format!("writing cache {}", cache.display());
+    let mut new = File::options();
+    new.read(true).write(true).create_new(true);
+    let file = new.open(&tmp).with_context(failed)?;
+    let done = write(&file).and_then(|()| fs::rename(&tmp, cache));
     if done.is_err() {
         let _ = fs::remove_file(&tmp); // no later write would reuse the name
     }
-    done.with_context(|| format!("writing cache {}", cache.display()))
+    done.with_context(failed)?;
+    Ok(file)
 }
 
 /// Self-describing cache: a version + staleness header, checked on the archived
-/// view before the (large) `doc` is deserialized.
+/// view before the (large) `doc` is used.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct CacheArchive {
     rkyv_format_version: u32,
@@ -268,7 +306,7 @@ struct CacheArchive {
 /// links signals differently (#323, #322, #341, #358) or other pairs are kept (#321), since
 /// a fresh archive would otherwise keep serving the old links; independent of [`RKYV_FORMAT_VERSION`], which
 /// gates the model cache.
-pub const WAVE_INDEX_FORMAT_VERSION: u32 = 5;
+pub const WAVE_INDEX_FORMAT_VERSION: u32 = 6;
 
 /// `<model dir>/.schemview_data/<model name>.<trace name>.waveidx.rkyv`. Keyed by
 /// both file names so distinct model/trace pairs in one dir don't collide.
@@ -579,9 +617,9 @@ mod tests {
     #[test]
     fn accepts_and_indexes_hls_source_map() {
         let d = from_slice(HLS_DOC.as_bytes()).unwrap();
-        assert_eq!(d.doc.source_map.len(), 1);
+        assert_eq!(d.to_document().source_map.len(), 1);
         assert_eq!(
-            d.doc.files[1].language.as_deref(),
+            d.file(1).and_then(|f| f.language),
             Some("cpp"),
             "C file tagged with its language"
         );
@@ -702,21 +740,17 @@ mod tests {
         let d = from_slice(&std::fs::read(golden).unwrap()).unwrap();
         let modports: Vec<_> = d
             .nodes()
-            .iter()
-            .filter(|n| n.kind == NodeKind::Modport)
+            .filter(|n| n.kind() == NodeKind::Modport)
             .collect();
         assert!(!modports.is_empty(), "fixture has modport nodes");
         for mp in modports {
-            let members = mp
-                .members
-                .as_ref()
-                .unwrap_or_else(|| panic!("modport {} carries members", mp.path));
-            assert!(!members.is_empty(), "modport {} has members", mp.path);
+            let members = mp.members();
+            assert!(members.len() > 0, "modport {} has members", mp.path());
             for m in members {
                 assert!(
-                    !d.modport_member_nodes(mp.id, &m.name).is_empty(),
+                    !d.modport_member_nodes(mp.id(), m.name).is_empty(),
                     "member {}.{} resolves to a signal node",
-                    mp.path,
+                    mp.path(),
                     m.name
                 );
             }
@@ -734,17 +768,16 @@ mod tests {
             .join("../../../fixtures/hls_min/golden/hierarchy.json");
         let d = from_slice(&std::fs::read(golden).unwrap()).unwrap();
 
-        assert!(!d.doc.source_map.is_empty(), "golden carries a source_map");
+        let source_map = d.to_document().source_map;
+        assert!(!source_map.is_empty(), "golden carries a source_map");
         // The C file is tagged; the RTL file is systemverilog.
         let cpp = d
-            .doc
-            .files
-            .iter()
-            .find(|f| f.language.as_deref() == Some("cpp"))
+            .files()
+            .find(|f| f.language == Some("cpp"))
             .expect("a cpp file is registered");
 
         // Take a real correspondence and walk it C → RTL.
-        let entry = &d.doc.source_map[0];
+        let entry = &source_map[0];
         assert_eq!(entry.source.file, cpp.id, "map's C side is the cpp file");
         let c_off = entry.source.start.offset as usize;
         let rtl = d
@@ -757,7 +790,7 @@ mod tests {
         assert!(
             nodes
                 .iter()
-                .any(|&id| d.node(id).map(|n| n.kind) == Some(NodeKind::Assign)),
+                .any(|&id| d.node(id).map(|n| n.kind()) == Some(NodeKind::Assign)),
             "C line resolves to an Assign node in the generated RTL"
         );
         // And the reverse: that RTL span maps back to the C file.
@@ -805,6 +838,10 @@ mod tests {
         let d2 = from_path(&model).unwrap();
         assert_eq!(d2.nodes().len(), 2);
         assert_eq!(d2.nodes_at_path("t.a"), &[1]);
+
+        // Both read the archive where it is, unless the disk does not allow that (#237).
+        let local = is_local(&File::open(&cache).unwrap(), &cache);
+        assert_eq!([d1.is_mapped(), d2.is_mapped()], [local; 2]);
     }
 
     // A document carrying identifier-occurrence spans (#225). One reference to `a`
@@ -828,12 +865,11 @@ mod tests {
     #[test]
     fn accepts_and_indexes_name_refs() {
         let d = from_slice(NAME_REFS_DOC.as_bytes()).unwrap();
-        assert_eq!(d.doc.name_refs.len(), 2);
         // The occurrence at offset 20 resolves to the signal ref, not a node span.
         let r = d.name_ref_at(0, 20).expect("ref at usage offset");
         assert_eq!(r.class, svxprobe_model::NameClass::Signal);
         assert_eq!(r.rel, "a");
-        assert_eq!(d.name_refs_in_file(0).len(), 2);
+        assert_eq!(d.name_refs_in_file(0).count(), 2);
     }
 
     #[test]
@@ -847,9 +883,9 @@ mod tests {
 
         let d1 = from_path(&model).unwrap(); // miss: parses JSON, writes archive
         let d2 = from_path(&model).unwrap(); // hit: served from the rkyv archive
-        assert_eq!(d1.doc.name_refs, d2.doc.name_refs);
-        assert_eq!(d2.doc.name_refs.len(), 2);
-        assert_eq!(d2.name_ref_at(0, 20).map(|r| r.rel.as_str()), Some("a"));
+        assert!(d1.name_refs_in_file(0).eq(d2.name_refs_in_file(0)));
+        assert_eq!(d2.name_refs_in_file(0).count(), 2);
+        assert_eq!(d2.name_ref_at(0, 20).map(|r| r.rel), Some("a"));
     }
 
     #[test]
@@ -868,13 +904,10 @@ mod tests {
         std::fs::write(&model, doc).unwrap();
         for _ in 0..2 {
             let d = from_path(&model).unwrap();
-            assert_eq!(d.nodes()[0].def_name.as_deref(), Some("top"));
-            assert_eq!(d.nodes()[1].def_name, None);
-            assert_eq!(
-                d.nodes()[1].bit_width,
-                Some(1 << 33),
-                "more than a u32 holds"
-            );
+            let [top, a] = [0, 1].map(|id| d.node(id).unwrap());
+            assert_eq!(top.def_name(), Some("top"));
+            assert_eq!(a.def_name(), None);
+            assert_eq!(a.bit_width(), Some(1 << 33), "more than a u32 holds");
         }
         assert!(
             access_cache_checked(&model).is_some(),
@@ -907,6 +940,78 @@ mod tests {
         // Load still succeeds via the JSON — corruption is a miss, never an error.
         let d = from_path(&model).unwrap();
         assert_eq!(d.nodes().len(), 2);
+    }
+
+    #[test]
+    fn a_design_keeps_the_cache_it_was_loaded_from() {
+        // The app rewrites the model, and so its cache, while a design made from the ones
+        // before is still open (#237).
+        let model = scratch("replaced").join("hierarchy.json");
+        std::fs::write(&model, DOC).unwrap();
+        build_cache(&model).unwrap();
+        let old = Design::from_store(load_cache(&model, |_, _| true).expect("a hit"));
+        assert!(old.is_mapped());
+
+        std::fs::write(&model, DOC.replace("t.a", "t.renamed")).unwrap();
+        let new = from_path(&model).unwrap();
+        assert_eq!(new.nodes_at_path("t.renamed"), &[1]);
+        assert_eq!(old.nodes_at_path("t.a"), &[1]);
+        assert_eq!(old.node(1).map(|n| n.path()), Some("t.a"));
+        #[cfg(unix)] // Windows may keep the old cache until it is no longer mapped
+        assert!(load_cache(&model, |_, _| true).is_some(), "the new cache");
+
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+        assert_eq!(old.node(1).map(|n| n.path()), Some("t.a"));
+        assert_eq!(new.node(1).map(|n| n.path()), Some("t.renamed"));
+    }
+
+    #[test]
+    fn a_model_that_changes_during_the_load_does_not_fail_it() {
+        // The harness writes the model in place, so it is cut short while that runs.
+        let model = scratch("changing").join("hierarchy.json");
+        std::fs::write(&model, DOC).unwrap();
+        let source = source_meta(&model).unwrap();
+        let doc = parse(&model).unwrap();
+        std::fs::write(&model, &DOC[..DOC.len() / 2]).unwrap();
+
+        let design = Design::from_store(cache_and_open(&model, source, doc));
+        assert_eq!(design.nodes_at_path("t.a"), &[1]);
+        // The cache is that of the model before, so the next load does not take it.
+        assert!(load_cache(&model, |_, _| true).is_none());
+        std::fs::write(&model, DOC.replace("t.a", "t.renamed")).unwrap();
+        let design = from_path(&model).unwrap();
+        assert_eq!(design.nodes_at_path("t.renamed"), &[1]);
+    }
+
+    #[test]
+    fn a_cache_that_cannot_stay_mapped_is_read_into_memory() {
+        let model = scratch("not_mapped").join("hierarchy.json");
+        std::fs::write(&model, DOC).unwrap();
+        let cache = build_cache(&model).unwrap();
+        let load = || load_cache(&model, |_, _| false).map(Design::from_store);
+        let design = load().expect("a hit");
+        assert!(!design.is_mapped());
+        // Nothing done to the file reaches it, not even what would break a mapping.
+        std::fs::write(&cache, b"cut short").unwrap();
+        assert_eq!(design.nodes_at_path("t.a"), &[1]);
+        assert_eq!(design.node(1).map(|n| n.name()), Some("a"));
+        assert!(load().is_none(), "it is checked as a mapped one is");
+
+        // The same for one that was just written, and is still open at its end.
+        let source = source_meta(&model).unwrap();
+        let (_, file) = write_cache(&model, source, parse(&model).unwrap());
+        let store = open_cache(file.unwrap(), &cache, source, |_, _| false).expect("a hit");
+        assert_eq!(Design::from_store(store).nodes_at_path("t.a"), &[1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_known_local_disk_counts_as_local() {
+        let path = Path::new("/proc/self/stat");
+        assert!(!is_local(&File::open(path).unwrap(), path));
+        // The one place whose file system does not depend on the machine: it is a tmpfs.
+        let path = Path::new("/dev/shm");
+        assert!(is_local(&File::open(path).unwrap(), path));
     }
 
     // --- #155 measurement hooks ---
@@ -1021,12 +1126,11 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let slow = cache.clone();
         std::thread::spawn(move || {
-            write_atomic(&slow, |tmp| {
-                fs::write(tmp, b"slow, first half")?;
+            write_atomic(&slow, |mut tmp| {
+                tmp.write_all(b"slow, first half")?;
                 write_bytes_atomic(&slow, b"quick").unwrap();
                 assert_eq!(fs::read(&slow)?, b"quick");
-                let mut file = File::options().append(true).open(tmp)?;
-                io::Write::write_all(&mut file, b", second half")
+                tmp.write_all(b", second half")
             })
             .unwrap();
             tx.send(()).unwrap();
@@ -1040,8 +1144,8 @@ mod tests {
     #[test]
     fn a_failed_cache_write_leaves_no_temp_file() {
         let dir = scratch("failed-write");
-        let full = write_atomic(&dir.join("c.rkyv"), |tmp| {
-            fs::write(tmp, b"half")?;
+        let full = write_atomic(&dir.join("c.rkyv"), |mut tmp| {
+            tmp.write_all(b"half")?;
             Err(io::Error::other("disk full"))
         });
         assert!(full.is_err());
@@ -1154,12 +1258,18 @@ mod tests {
         std::fs::write(&model, &bytes).unwrap();
 
         // Cold JSON parse vs. warm rkyv-cache load of the same source.
-        let from_json = from_slice(&bytes).unwrap();
+        let mut from_json: Document = serde_json::from_slice(&bytes).unwrap();
+        for n in &mut from_json.nodes {
+            // An archive leaves these out.
+            n.symbol_key.clear();
+            n.drivers.clear();
+            n.loads.clear();
+        }
         build_cache(&model).unwrap();
         let from_cache = from_path(&model).unwrap();
 
-        let v_json = serde_json::to_value(&from_json.doc).unwrap();
-        let v_cache = serde_json::to_value(&from_cache.doc).unwrap();
+        let v_json = serde_json::to_value(&from_json).unwrap();
+        let v_cache = serde_json::to_value(from_cache.to_document()).unwrap();
         assert_eq!(
             v_json, v_cache,
             "cache-loaded Document diverges from the JSON parse"

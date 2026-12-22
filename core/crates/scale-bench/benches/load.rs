@@ -43,7 +43,7 @@ fn bench_load(c: &mut Criterion) {
         });
 
         // cache_hit: write the JSON to a temp file, pre-build the rkyv archive,
-        // then measure the warm load path (mmap → deserialize → index build) that
+        // then measure the warm load path (mmap → index build) that
         // replaces `from_slice`'s JSON parse on repeat launches (#21).
         let tmp = std::env::temp_dir().join(format!("scale_bench_cache_{name}"));
         let _ = std::fs::remove_dir_all(&tmp);
