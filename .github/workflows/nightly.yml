@@ -169,3 +169,48 @@ jobs:
               || { echo "::error::wrapper is missing $v"; exit 1; }
           done
 
+  # Most jobs above may fail while the run stays green, and nobody looks at a green run.
+  # So one open issue lists what fails. It is updated every night, with a comment only when
+  # a job starts to fail, and is left for a person to close.
+  report:
+    name: Report failed jobs
+    needs: [repro-tier1, stress-tier2, scale-bench, nix-harness, nix-app]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    # Two runs that end together must not both open an issue.
+    concurrency: nightly-report
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TITLE: Nightly checks are failing
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # Not from `needs`: it calls a failed job with continue-on-error a success.
+          # This job itself has no conclusion yet.
+          failed=$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion != null and .conclusion != "success" and .conclusion != "skipped")
+                  | "- \(.name)"')
+          [ -n "$failed" ] || { echo "nothing failed"; exit 0; }
+          printf 'These nightly jobs failed in the last run with a failure, %s:\n\n%s\n\n%s\n' \
+            "$RUN" "$failed" "Close this issue when they pass again. The next failure opens a new one." > body
+
+          issue=$(gh api "repos/$REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+            --jq 'map(select(.title == env.TITLE and .pull_request == null)) | .[0].number // empty')
+          if [ -z "$issue" ]; then
+            gh api "repos/$REPO/issues" -f title="$TITLE" -F body=@body \
+              -f 'labels[]=bug' -f 'labels[]=effort: small' --jq .html_url
+            exit 0
+          fi
+          gh api "repos/$REPO/issues/$issue" --jq .body | tr -d '\r' > old
+          gh api -X PATCH "repos/$REPO/issues/$issue" -F body=@body --jq .html_url
+          new=$(grep -vxFf old <<< "$failed" || true)
+          if [ -n "$new" ]; then
+            printf 'Now failing too, see %s:\n\n%s\n' "$RUN" "$new" > comment
+            gh api "repos/$REPO/issues/$issue/comments" -F body=@comment --jq .html_url
+          fi
