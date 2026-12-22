@@ -183,21 +183,101 @@ export function isUnknown(value: string): boolean {
   return value !== "0" && value !== "1";
 }
 
+// A held value to draw. Changes that fall in one pixel column are merged into a single
+// segment, which holds the last of their values.
 export interface Segment {
   t0: number;
   t1: number;
   value: string;
+  merged: boolean; // stands for several changes
+  last: boolean; // the lane's final value, held to the end of the window
+  // A transition is drawn at t0. A single-bit lane has one only where its level flips: a
+  // sub-bus repeats its value at every change of the parent.
+  edge: boolean;
+  unknown: boolean; // hides an x/z: merged into the column, or narrower than a pixel
 }
 
-// Turn value-change samples into held segments: each value persists until the next
-// change, and the final value holds to `tMax` (so short traces extend to the shared
-// end of the window).
-export function buildSegments(values: ValueChange[], tMax: number): Segment[] {
+// Half-width (px) of a bus transition's crossover, and how far outside the pane a change
+// can sit with its transition still reaching in (the crossover plus its line width).
+const CROSS = 3;
+const REACH = CROSS + 1;
+
+// What a redraw needs to know about a whole lane, worked out once: whether it is digital,
+// and running counts, so a merged column can be asked what it holds without a walk over
+// its changes. Entry i counts the changes before index i.
+interface LaneSummary {
+  digital: boolean;
+  edges: Uint32Array;
+  unknowns: Uint32Array;
+}
+
+// Keyed by the samples array: a trace swap or a new sub-bus always builds a fresh one.
+const summaries = new WeakMap<ValueChange[], LaneSummary>();
+
+function laneSummary(values: ValueChange[]): LaneSummary {
+  const known = summaries.get(values);
+  if (known) return known;
+  const digital = isDigital(values);
+  const edges = new Uint32Array(values.length + 1);
+  const unknowns = new Uint32Array(values.length + 1);
+  let prev: string | null = null;
+  values.forEach(({ value }, i) => {
+    const unknown = digital ? isUnknown(value) : hasUnknownBit(value);
+    const flips = prev !== null && value !== prev && !unknown && !isUnknown(prev);
+    edges[i + 1] = edges[i] + (digital ? +flips : +(i > 0));
+    unknowns[i + 1] = unknowns[i] + +unknown;
+    prev = value;
+  });
+  const summary = { digital, edges, unknowns };
+  summaries.set(values, summary);
+  return summary;
+}
+
+// Whether a bus value has an x/z (or VHDL u/w) bit. Reals and strings are no bit vectors,
+// so they are never unknown.
+function hasUnknownBit(value: string): boolean {
+  return /[xzuw]/i.test(value) && /^[01xzuwlh-]+$/i.test(value);
+}
+
+// The first index at or after `from` whose time satisfies `past`, else the length. Binary
+// search: `past` must stay true once it turns true (samples are time-ordered).
+function firstIndex(values: ValueChange[], past: (t: number) => boolean, from = 0): number {
+  let lo = from;
+  let hi = values.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (past(values[mid].time)) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
+// The segments to draw for `view` on a canvas `w` px wide: from the change that holds at
+// the left edge to the last one that reaches in on the right, at most one per pixel
+// column. Each value persists until the next change, and the final one to the window's end.
+export function buildSegments(values: ValueChange[], view: TimeWindow, w: number): Segment[] {
+  const { edges, unknowns } = laneSummary(values);
+  const xOf = (t: number) => timeToX(t, view.t0, view.t1, w);
+  const end = firstIndex(values, (t) => xOf(t) > w + REACH);
   const segs: Segment[] = [];
-  for (let i = 0; i < values.length; i++) {
+  let i = Math.max(0, firstIndex(values, (t) => xOf(t) > -REACH) - 1);
+  while (i < end) {
     const t0 = values[i].time;
-    const t1 = i + 1 < values.length ? values[i + 1].time : Math.max(tMax, t0);
-    segs.push({ t0, t1, value: values[i].value });
+    const nextCol = Math.floor(xOf(t0)) + 1;
+    const j = firstIndex(values, (t) => xOf(t) >= nextCol, i + 1);
+    const last = j === values.length;
+    const t1 = last ? Math.max(view.t1, t0) : values[j].time;
+    const merged = j - i > 1;
+    segs.push({
+      t0,
+      t1,
+      value: values[j - 1].value,
+      merged,
+      last,
+      edge: edges[j] > edges[i],
+      unknown: unknowns[j] > unknowns[i] && (merged || xOf(t1) - xOf(t0) < 1),
+    });
+    i = j;
   }
   return segs;
 }
@@ -275,12 +355,8 @@ export function panWindow(view: TimeWindow, dt: number, max: number): TimeWindow
 // The value held at time `t` (the last change with time <= t); "" before the first
 // sample. Drives the per-row value-at-marker column. Assumes time-ordered samples.
 export function valueAt(values: ValueChange[], t: number): string {
-  let v = "";
-  for (const c of values) {
-    if (c.time <= t) v = c.value;
-    else break;
-  }
-  return v;
+  const i = firstIndex(values, (time) => time > t);
+  return i > 0 ? values[i - 1].value : "";
 }
 
 // Display units offered in the unit picker, smallest → largest.
@@ -408,19 +484,16 @@ export function sliceBits(binary: string, hi: number, lo: number): string {
   return binary.slice(w - 1 - h, w - l);
 }
 
-// The value-change time closest to `t` (markers snap to edges); null if no samples.
+// The value-change time closest to `t` (markers snap to edges), the earlier of two equally
+// near; null if no samples.
 export function nearestEdge(values: ValueChange[], t: number): number | null {
   if (!values.length) return null;
-  let best = values[0].time;
-  let bestD = Math.abs(best - t);
-  for (const c of values) {
-    const d = Math.abs(c.time - t);
-    if (d < bestD) {
-      bestD = d;
-      best = c.time;
-    }
-  }
-  return best;
+  const i = firstIndex(values, (time) => time >= t);
+  if (i === 0) return values[0].time;
+  const before = values[i - 1].time;
+  if (i === values.length) return before;
+  const after = values[i].time;
+  return after - t < t - before ? after : before;
 }
 
 // The value to show at marker time `t`, trimmed for display. When `t` lands exactly
@@ -434,13 +507,14 @@ export function valueAtMarker(
   showName?: boolean,
 ): string {
   const fmt = (v: string) => displayValue(v, radix, enumMap, showName);
-  const i = values.findIndex((c) => c.time === t);
-  if (i > 0) {
+  const i = firstIndex(values, (time) => time >= t);
+  const onEdge = values[i]?.time === t;
+  if (onEdge && i > 0) {
     const prev = fmt(values[i - 1].value);
     const cur = fmt(values[i].value);
     return prev === cur ? cur : `${prev} -> ${cur}`;
   }
-  if (i === 0) return fmt(values[0].value);
+  if (onEdge) return fmt(values[0].value);
   return fmt(valueAt(values, t));
 }
 
@@ -466,6 +540,8 @@ export function tickMarks(t0: number, t1: number, w: number): Tick[] {
   return ticks;
 }
 
+const UNKNOWN = "#e57373"; // x/z
+
 // Draw one trace into its own canvas, scaled/clipped to the visible window, with the
 // A/B marker lines overlaid.
 export function drawTrack(
@@ -485,9 +561,14 @@ export function drawTrack(
   const xOf = (t: number) => timeToX(t, view.t0, view.t1, w);
   if (values.length) {
     const geom = { hi: 3, lo: h - 3, mid: h / 2, w };
-    const segs = buildSegments(values, view.t1);
-    if (isDigital(values)) drawDigital(ctx, segs, xOf, geom);
+    const segs = buildSegments(values, view, w);
+    if (laneSummary(values).digital) drawDigital(ctx, segs, xOf, geom);
     else drawBus(ctx, segs, xOf, geom, radix, enumMap, showName);
+    // Last, so that no neighbouring transition covers the one column an x/z has.
+    ctx.fillStyle = UNKNOWN;
+    for (const seg of segs) {
+      if (seg.unknown) ctx.fillRect(Math.floor(xOf(seg.t0)), geom.hi, 1, geom.lo - geom.hi);
+    }
   }
   drawMarkerLines(ctx, markers, xOf, w, h);
 }
@@ -575,36 +656,37 @@ function drawDigital(
   g: Geom,
 ): void {
   ctx.lineWidth = 1.5;
-  let prevY: number | null = null;
   for (const seg of segs) {
     const x0 = xOf(seg.t0);
     const x1 = xOf(seg.t1);
+    ctx.strokeStyle = ctx.fillStyle = "#7fd";
+    if (seg.edge && seg.merged) {
+      // The whole pixel, both rails included: a line at t0 would cover parts of pixels and
+      // give a fast clock a pattern it does not have.
+      ctx.fillRect(Math.floor(x0), g.hi - 0.75, 1, g.lo - g.hi + 1.5);
+    } else if (seg.edge) {
+      ctx.beginPath();
+      ctx.moveTo(x0, g.hi);
+      ctx.lineTo(x0, g.lo);
+      ctx.stroke();
+    }
     if (isUnknown(seg.value)) {
       ctx.fillStyle = "rgba(229,115,115,0.30)";
       ctx.fillRect(x0, g.hi, Math.max(1, x1 - x0), g.lo - g.hi);
-      ctx.strokeStyle = "#e57373";
+      ctx.strokeStyle = UNKNOWN;
       ctx.beginPath();
       ctx.moveTo(x0, g.hi);
       ctx.lineTo(x1, g.hi);
       ctx.moveTo(x0, g.lo);
       ctx.lineTo(x1, g.lo);
       ctx.stroke();
-      prevY = null; // an unknown band breaks rail continuity
       continue;
     }
     const y = seg.value === "1" ? g.hi : g.lo;
-    ctx.strokeStyle = "#7fd";
-    if (prevY != null && prevY !== y) {
-      ctx.beginPath();
-      ctx.moveTo(x0, prevY);
-      ctx.lineTo(x0, y);
-      ctx.stroke();
-    }
     ctx.beginPath();
     ctx.moveTo(x0, y);
     ctx.lineTo(x1, y);
     ctx.stroke();
-    prevY = y;
   }
 }
 
@@ -619,15 +701,15 @@ function drawBus(
   enumMap?: Map<number, string>,
   showName?: boolean,
 ): void {
-  const s = 3; // half-width of the transition crossover
+  const s = CROSS;
   ctx.lineWidth = 1.25;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  segs.forEach((seg, i) => {
+  for (const seg of segs) {
     const x0 = xOf(seg.t0);
-    const x1 = i === segs.length - 1 ? g.w : xOf(seg.t1);
-    const a = i === 0 ? x0 : x0 + s;
-    const b = i === segs.length - 1 ? x1 : x1 - s;
+    const x1 = xOf(seg.t1);
+    const a = seg.edge ? x0 + s : x0;
+    const b = seg.last ? x1 : x1 - s;
     ctx.strokeStyle = "#9cf";
     if (b > a) {
       ctx.beginPath();
@@ -637,8 +719,8 @@ function drawBus(
       ctx.lineTo(b, g.lo);
       ctx.stroke();
     }
-    if (i === 0) {
-      // Open the first segment with a left-facing point.
+    if (!seg.edge) {
+      // Open the lane's first segment with a left-facing point.
       ctx.beginPath();
       ctx.moveTo(x0, g.mid);
       ctx.lineTo(a, g.hi);
@@ -646,16 +728,19 @@ function drawBus(
       ctx.lineTo(a, g.lo);
       ctx.stroke();
     }
+    // Too narrow for any label: skip the formatting and measuring.
+    if (visibleLabelX(a, b, g.w, 0) == null) continue;
     const v = displayValue(seg.value, radix, enumMap, showName);
     const label = v.length <= 10 ? v : `${v.slice(0, 9)}…`;
     ctx.fillStyle = "#cfe0ff";
     const labelX = visibleLabelX(a, b, g.w, ctx.measureText(label).width);
     if (labelX != null) ctx.fillText(label, labelX, g.mid);
-  });
+  }
   // Crossover diagonals at each internal transition.
   ctx.strokeStyle = "#9cf";
-  for (let i = 1; i < segs.length; i++) {
-    const x = xOf(segs[i].t0);
+  for (const seg of segs) {
+    if (!seg.edge) continue;
+    const x = xOf(seg.t0);
     ctx.beginPath();
     ctx.moveTo(x - s, g.hi);
     ctx.lineTo(x + s, g.lo);
