@@ -79,6 +79,11 @@ generate ambiguity always has.
 Any miss falls through to the span result, so **a model elaborated without `--name-refs`
 behaves exactly as before.**
 
+**Amended (#327).** `Memory` counts as a leaf signal too, so a click anywhere in its
+declaration, the initializer included, lands on the memory as it does for a `Var`. A `rel` inside a generate loop pins
+one arbitrary iteration, so its hits are widened to the loop's other iterations before the
+picker sees them; [`architecture.md`](../architecture.md) has the rule.
+
 ### 4. The frontend overlays, it does not replace
 
 `names.ts` `applyNameRefs` takes the lexer's rows and the model's spans and **splits only the

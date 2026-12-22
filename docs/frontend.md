@@ -377,7 +377,9 @@ Navigation: a tree row's single click drives the schematic (`jumpToScope`); a do
 reveals the node in source, routed through the selection bus. In the source pane a
 left-click moves the highlight to just the clicked line (a lightweight DOM `.hl`-marker
 shift, not a whole-block re-highlight), while right-click opens the explicit
-schematic/waveform cross-probe menu.
+schematic/waveform cross-probe menu. When the click could mean several copies (generate
+lanes, sibling instances) the ones not chosen are listed in `#picker`; picking one reopens
+the menu on it, and the list closes with the menu.
 
 ## Small pure modules
 

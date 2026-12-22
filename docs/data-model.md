@@ -145,9 +145,11 @@ src_map_index, name_ref_index }`.
   `rel` is the symbol path **relative to the enclosing elaborated instance** (`clk`,
   `g_lane[0].bus.valid`), so one source span serves every instantiation; an out-of-scope
   symbol (a package param) is stored absolute with a leading `/`, a char SV paths never
-  use. Records dedup by `(file, offset)` keeping the shortest `rel` — the innermost
-  enclosing scope. Emitted only by `--name-refs`; adding the field bumped `ingest`'s
-  `RKYV_FORMAT_VERSION` 1 → 2, since the archived `Document` layout changed.
+  use. Inside a generate loop the index is that of one arbitrary iteration — a consumer
+  must not read it as the one the source means (#327). Records dedup by `(file, offset)`
+  keeping the shortest `rel` — the innermost enclosing scope. Emitted only by
+  `--name-refs`; adding the field bumped `ingest`'s `RKYV_FORMAT_VERSION` 1 → 2, since the
+  archived `Document` layout changed.
 
 ## Schematic DTOs (`core/crates/schematic/src/lib.rs`)
 

@@ -461,7 +461,7 @@ body.detached-waveform #wave-pick-btn { display:inline-block; }
    Inherits the label's --canvas halo, which is what keeps it legible over wires. */
 .wire-label .tie { fill:var(--sublabel); font-family:ui-monospace, monospace; }
 
-#picker { position:fixed; right:10px; bottom:10px; background:var(--panel); border:1px solid var(--border); padding:6px; display:none; max-width:340px; }
+#picker { position:fixed; right:10px; bottom:10px; background:var(--panel); border:1px solid var(--border); padding:6px; display:none; max-width:340px; max-height:40vh; overflow:auto; }
 #picker .alt { color:var(--crumb-fg); cursor:pointer; padding:2px; }
 #picker .alt:hover { background:var(--border); }
 

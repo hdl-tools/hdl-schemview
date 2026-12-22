@@ -273,6 +273,7 @@ pub struct NameRef {
     /// Empty means the token names the scope itself (a module definition's name). A
     /// symbol outside that scope (package parameter, cross-hierarchy reference) is
     /// stored absolute with a leading `/` — a character SV paths never contain.
+    /// Inside a generate loop the index is that of one arbitrary iteration (#327).
     pub rel: String,
 }
 
