@@ -80,7 +80,10 @@ force-pushes to `main` and its deletion. Nobody can bypass it, admins included.
 
 ### `ci.yml` — every push and PR (Ubuntu)
 
-- **Rust:** fmt, clippy, test, and the matcher gate on **both FST and VCD**.
+- **Rust:** fmt, clippy, test, and the matcher gate on **both FST and VCD**. The job also
+  installs the Python harness, for the tests that elaborate a designlist the way the app
+  does. Locally they use the harness from `SVXPROBE_ELABORATE` or `PATH` and skip without
+  one; with `SVXPROBE_REQUIRE_HARNESS=1`, which this job sets, they fail instead.
 - **Python:** `ruff`, pytest, schema validation.
 - **RTL `always_ff` driver lint.** VCS rejects a variable written by `always_ff` that has
   any other procedural driver (IEEE 1800 §9.2.2.4) while slang and Verilator accept it —

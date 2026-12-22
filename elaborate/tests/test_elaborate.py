@@ -649,17 +649,29 @@ def test_enum_table_emitted(model: dict) -> None:
     assert lane["type"] == "soc_pkg::lane_state_e"
 
 
+def _enums(tmp_path: Path, src: str) -> dict:
+    """The enum table of module `m`, from a document that also passes the schema."""
+    f = tmp_path / "e.sv"
+    f.write_text(src)
+    model = build_model([str(f)], top="m")
+    validate_model(model)
+    return model["enums"]
+
+
+def _values(enum: dict) -> dict[str, int]:
+    return {m["name"]: m["value"] for m in enum["members"]}
+
+
 def test_enum_values_explicit_and_positional(tmp_path) -> None:
     """Member values come from explicit SV literals, else the positional default
     (first = 0, otherwise prev + 1)."""
-    src = tmp_path / "e.sv"
-    src.write_text(
+    enums = _enums(
+        tmp_path,
         "package q;\n"
         "  typedef enum logic [3:0] { S_IDLE, S_GO = 4'h4, S_DONE, S_ERR = 4'hF } st_e;\n"
         "endpackage\n"
-        "module m; import q::*; st_e s; endmodule\n"
+        "module m; import q::*; st_e s; endmodule\n",
     )
-    enums = build_model([str(src)], top="m")["enums"]
     assert enums["q::st_e"]["members"] == [
         {"name": "S_IDLE", "value": 0},
         {"name": "S_GO", "value": 4},
@@ -668,18 +680,86 @@ def test_enum_values_explicit_and_positional(tmp_path) -> None:
     ]
 
 
-def test_enum_with_nonliteral_member_is_skipped(tmp_path) -> None:
-    """An enum whose member uses a computed initializer is omitted entirely rather
-    than guessed (no fabricated values)."""
-    src = tmp_path / "bad.sv"
-    src.write_text(
-        "package q;\n"
-        "  localparam int K = 1;\n"
-        "  typedef enum logic [1:0] { A = K, B } bad_e;\n"
-        "endpackage\n"
-        "module m; import q::*; bad_e s; endmodule\n"
+@pytest.mark.parametrize(
+    ("decl", "expected"),
+    [
+        ("int { IDLE = 0, ERR = -1 }", {"IDLE": 0, "ERR": 2**32 - 1}),
+        ("logic signed [1:0] { LOW = -2, MID, HIGH }", {"LOW": 2, "MID": 3, "HIGH": 0}),
+        ("logic [3:0] { IDLE, // reset = 0\n RUN /* = 7 */ }", {"IDLE": 0, "RUN": 1}),
+        ("logic [3:0] { NONE = '0, ALL = '1 }", {"NONE": 0, "ALL": 15}),
+        ("logic [3:0] { A0 = K, A1 = A0 + 1, A2 }", {"A0": 5, "A1": 6, "A2": 7}),
+        # The frontend decodes into a double: 2^53 - 1 is the last safe integer.
+        ("logic [63:0] { ZERO, TOP = 64'd9007199254740991 }", {"ZERO": 0, "TOP": 2**53 - 1}),
+        # Only x/z bits have no number; the other states keep their names.
+        ("logic [1:0] { IDLE, BUSY, BAD = 'x, HIZ = 2'b1z }", {"IDLE": 0, "BUSY": 1}),
+    ],
+)
+def test_enum_values_are_the_elaborated_bits(tmp_path, decl: str, expected: dict) -> None:
+    """Values are what slang computed, as the unsigned bits a trace shows (#331)."""
+    enums = _enums(
+        tmp_path, f"module m; localparam int K = 5; typedef enum {decl} st_e; st_e s; endmodule\n"
     )
-    assert "q::bad_e" not in build_model([str(src)], top="m")["enums"]
+    assert _values(enums["m.st_e"]) == expected
+
+
+@pytest.mark.parametrize(
+    "decl",
+    [
+        "logic [63:0] { ZERO, BIG = 64'd9007199254740992 }",
+        "longint { ZERO, NEG = -1 }",
+        "logic [99:0] { ZERO, WIDE = 100'd1 << 90 }",
+        "logic [1:0] { BAD = 'x }",
+        "logic [1:0] { UNKNOWN = no_such_name }",
+        "real { A = 1.0 }",  # illegal, but the rest of the design still loads
+    ],
+)
+def test_enum_without_exact_values_is_omitted(tmp_path, decl: str) -> None:
+    """A value the frontend cannot hold exactly could match a neighbour's name, so the
+    enum is left out; the signal and the rest of the design stay."""
+    f = tmp_path / "e.sv"
+    f.write_text(f"module m; typedef enum {decl} st_e; st_e s; endmodule\n")
+    model = build_model([str(f)], top="m")
+    validate_model(model)
+    assert model["enums"] == {}
+    assert any(n["path"] == "m.s" for n in model["nodes"])
+
+
+def test_enum_that_differs_per_instance_is_omitted(tmp_path) -> None:
+    """The type string names no parameter values, so two specializations share a key.
+    With different values neither table is right for both."""
+    enums = _enums(
+        tmp_path,
+        "module sub #(parameter longint P = 1);\n"
+        "  typedef enum longint { A = P, B } by_param_e; by_param_e s;\n"
+        "  typedef enum logic { OFF, ON } same_e; same_e t;\n"
+        "endmodule\n"
+        "module m; sub #(1) u1(); sub #(2) u2(); sub #(1) u3(); endmodule\n",
+    )
+    assert set(enums) == {"sub.same_e"}
+
+
+@pytest.mark.parametrize("instances", ["sub #(-1) u1(); sub #(2) u2();", "sub #(2) u1(); sub #(-1) u2();"])
+def test_enum_too_large_in_one_instance_is_omitted(tmp_path, instances: str) -> None:
+    enums = _enums(
+        tmp_path,
+        "module sub #(parameter longint P = 1);\n"
+        "  typedef enum longint { A = P, B = 1 } st_e; st_e s;\n"
+        "endmodule\n"
+        f"module m; {instances} endmodule\n",
+    )
+    assert enums == {}
+
+
+@pytest.mark.parametrize("types", [("a_e", "logic [1:0]"), ("logic [1:0]", "a_e")])
+def test_type_parameter_that_is_not_always_an_enum_has_no_table(tmp_path, types: tuple) -> None:
+    enums = _enums(
+        tmp_path,
+        "module fifo #(parameter type T = logic); T s; endmodule\n"
+        "module m; typedef enum logic [1:0] { A0, A1 } a_e; a_e own;\n"
+        f"  fifo #({types[0]}) u1(); fifo #({types[1]}) u2();\n"
+        "endmodule\n",
+    )
+    assert set(enums) == {"m.a_e"}
 
 
 def test_main_surfaces_diagnostics_and_fails_on_empty_design(

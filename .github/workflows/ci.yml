@@ -27,7 +27,20 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       # Tests ingest the committed golden, load the committed FST + VCD traces
       # (Phase 0 round-trip), and run the Phase 1 matcher gate on both formats.
-      - run: cargo test --all
+      # The harness is installed for the tests that elaborate a designlist the way
+      # the app does (#334). They skip without one, so REQUIRE makes that a failure.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install the elaboration harness
+        working-directory: elaborate
+        run: uv sync --frozen
+      - name: Test
+        run: cargo test --all
+        env:
+          SVXPROBE_ELABORATE: ${{ github.workspace }}/elaborate/.venv/bin/svxprobe-elaborate
+          SVXPROBE_REQUIRE_HARNESS: "1"
       # The lean build the packaged app may ask for (#240): no synthetic
       # generator, no embedded fixture, no collector. Everything above runs with
       # default features, so without this step the feature gates would only break

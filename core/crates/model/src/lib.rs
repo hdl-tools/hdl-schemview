@@ -538,8 +538,8 @@ pub struct Document {
     #[serde(default)]
     pub edges: Vec<Edge>,
     /// Normalized enum table, keyed by canonical type string (matching a node's
-    /// `type_`): value→name members for FSM/enum state display. Enums with
-    /// non-literal members are omitted by the harness.
+    /// `type_`): value→name members for FSM/enum state display. The harness omits an
+    /// enum with a value above 2^53 - 1, or whose values differ between instances.
     #[serde(default)]
     pub enums: HashMap<String, EnumDef>,
     /// HLS C/C++ ↔ RTL provenance map (#159). Empty when the design carries no
@@ -563,7 +563,7 @@ pub struct EnumDef {
     pub members: Vec<EnumMember>,
 }
 
-/// One enum member: its declared name and encoded integer value.
+/// One enum member: its declared name and its bits read as an unsigned number.
 #[derive(
     Debug, Clone, Serialize, Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
 )]

@@ -59,7 +59,7 @@
     },
     "enums": {
       "type": "object",
-      "description": "Normalized enum table keyed by canonical type string (matching a node's `type`): the value->name members for FSM/enum state display. Enums with non-literal members are omitted.",
+      "description": "Normalized enum table keyed by canonical type string (matching a node's `type`): the value->name members for FSM/enum state display. A member with x/z bits is left out. An enum is omitted when a value is above 2^53 - 1 (the frontend could not hold it exactly) or when the instances of a parameterized module give one type string different values or types.",
       "additionalProperties": { "$ref": "#/$defs/enumDef" }
     },
     "source_map": {
@@ -117,7 +117,7 @@
             "additionalProperties": false,
             "properties": {
               "name": { "type": "string" },
-              "value": { "type": "integer", "minimum": 0 }
+              "value": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "The member's bits read as an unsigned number: -1 in a 32-bit enum is 4294967295." }
             }
           }
         }

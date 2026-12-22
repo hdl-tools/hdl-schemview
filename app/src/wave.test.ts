@@ -214,6 +214,10 @@ describe("enumName", () => {
     expect(enumName("00", map)).toBe("LANE_RESET");
     expect(enumName("10", map)).toBe("LANE_TRAP");
   });
+  it("names a negative member, which the model stores as its unsigned bits", () => {
+    const signed = new Map([[4294967295, "ERR"]]); // enum int { ERR = -1 }
+    expect(enumName("1".repeat(32), signed)).toBe("ERR");
+  });
   it("returns null for unmapped or unknown (x/z) values", () => {
     expect(enumName("11", map)).toBeNull(); // 3 not in map
     expect(enumName("1x", map)).toBeNull();

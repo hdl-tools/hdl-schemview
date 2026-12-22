@@ -212,44 +212,27 @@ def _in_assertion_else(block: Any) -> bool:
     return False
 
 
-def _parse_sv_int(rhs: str) -> Optional[int]:
-    """Parse a SystemVerilog integer literal (`2'd2`, `4'hA`, `3'b001`, `5`) to an
-    int. Returns None for non-literal initializers (computed expressions) or values
-    with x/z bits — those are not nameable constants, and we never guess."""
-    s = rhs.strip().replace("_", "")
-    m = re.fullmatch(r"(?:\d+)?'[sS]?([dDhHbBoO])([0-9a-fA-FxXzZ?]+)", s)
-    if m:
-        if re.search(r"[xXzZ?]", m.group(2)):
-            return None
-        base = {"d": 10, "h": 16, "b": 2, "o": 8}[m.group(1).lower()]
-        try:
-            return int(m.group(2), base)
-        except ValueError:
-            return None
-    if re.fullmatch(r"[+-]?\d+", s):
-        return int(s)
-    return None
+# The frontend decodes values into doubles, which are exact up to here (2^53 - 1).
+MAX_ENUM_VALUE = 2**53 - 1
 
 
 def _enum_members(enum_type: Any) -> Optional[list[dict[str, Any]]]:
-    """`[{name, value}]` for an enum type, using SystemVerilog semantics: an explicit
-    literal initializer, else the positional default (first = 0, otherwise prev + 1).
-    Returns None if any member has a non-literal initializer (so we never invent a
-    value)."""
+    """`[{name, value}]` for an enum type: the value slang computed for each member, as
+    the unsigned bits a trace shows. Members with x/z bits are left out, since no number
+    names them. Returns None when a value is missing or above `MAX_ENUM_VALUE`, or when
+    no member is left."""
     out: list[dict[str, Any]] = []
-    nxt = 0
     for mem in enum_type:
-        syn = getattr(mem, "syntax", None)
-        text = str(syn) if syn is not None else getattr(mem, "name", "")
-        if "=" in text:
-            value = _parse_sv_int(text.split("=", 1)[1])
-            if value is None:
-                return None
-        else:
-            value = nxt
-        out.append({"name": getattr(mem, "name", ""), "value": value})
-        nxt = value + 1
-    return out
+        bits = mem.value.value
+        if not isinstance(bits, pyslang.SVInt):  # no value, or one of an illegal `enum real`
+            return None
+        if bits.hasUnknown:
+            continue
+        value = int(bits) & ((1 << bits.bitWidth) - 1)
+        if value > MAX_ENUM_VALUE:
+            return None
+        out.append({"name": mem.name, "value": value})
+    return out or None
 
 
 class Elaborator:
@@ -315,8 +298,11 @@ class Elaborator:
         self._unnamed_blocks = _UnnamedBlocks()
         self.nodes: list[dict[str, Any]] = []
         # Normalized enum table: canonical type string -> {width, members}. Filled as
-        # enum-typed signals are walked; referenced by node["type"] (#81).
-        self.enums: dict[str, dict[str, Any]] = {}
+        # enum-typed signals are walked; referenced by node["type"] (#81). None marks a
+        # type string that has no usable table (see `_record_enum`).
+        self.enums: dict[str, Optional[dict[str, Any]]] = {}
+        # Enum types already recorded, since reading a type's members once per signal is slow.
+        self._seen_enums: set[tuple[str, Any]] = set()
         self._file_ids: dict[str, int] = {}
         self.files: list[dict[str, Any]] = []
         # (instance node id, InstanceSymbol) collected for edge extraction.
@@ -650,19 +636,23 @@ class Elaborator:
     def _record_enum(self, type_str: str, t: Any) -> None:
         """If `t` is (an alias of) an enum, record its value->name members once under
         `type_str` (the same string stored on the node), keyed so the frontend can map
-        a signal's value to its state name. Skips enums with non-literal members."""
-        if type_str in self.enums:
-            return
+        a signal's value to its state name. The type string names no parameter values, so
+        it is shared by specializations that may differ, or not all be enums (`parameter
+        type T`): such a string has no table, because one of them would show wrong names."""
         try:
             ct = t.canonicalType
         except Exception:
             return
         if not getattr(ct, "isEnum", False):
+            self.enums[type_str] = None
             return
+        if (type_str, ct) in self._seen_enums:
+            return
+        self._seen_enums.add((type_str, ct))
         members = _enum_members(ct)
-        if members is None:
-            return
-        self.enums[type_str] = {"width": int(getattr(ct, "bitWidth", 0)), "members": members}
+        table = {"width": int(getattr(ct, "bitWidth", 0)), "members": members} if members else None
+        if self.enums.setdefault(type_str, table) != table:
+            self.enums[type_str] = None
 
     @staticmethod
     def _has_edge(timing: Any) -> bool:
@@ -2322,7 +2312,7 @@ class Elaborator:
             "files": self.files,
             "nodes": self.nodes,
             "edges": edges,
-            "enums": self.enums,
+            "enums": {k: e for k, e in self.enums.items() if e is not None},
         }
         # Only emit source_map when the pass ran and found correspondences, so a
         # flag-off (or empty-result) run stays byte-identical to the pre-#159 output.
