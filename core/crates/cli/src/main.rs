@@ -73,11 +73,11 @@ enum Cmd {
         /// (process-level | gate-level). Selecting either this or --fanout
         /// switches away from the legacy extractor, whose output is kept as a
         /// stable contract.
-        #[arg(long)]
+        #[arg(long, requires = "cone")]
         projection: Option<String>,
         /// Max boxes reached through one signal per hop; implies the rebuilt
         /// extractor. Truncation is reported, never silent.
-        #[arg(long)]
+        #[arg(long, requires = "cone")]
         fanout: Option<usize>,
         /// Emit the graph as JSON.
         #[arg(long)]
@@ -546,4 +546,20 @@ fn read_excluded(path: &str) -> Result<Vec<String>> {
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cone_flag_needs_a_cone() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(["svxprobe", "graph", "m.json", "top"].iter().chain(extra))
+        };
+        for flag in [["--projection", "gate-level"], ["--fanout", "3"]] {
+            assert!(parse(&flag).is_err(), "{flag:?} would be ignored");
+            assert!(parse(&[&flag[..], &["--cone", "top.x"]].concat()).is_ok());
+        }
+    }
 }

@@ -128,7 +128,7 @@ hls_min/
   golden/     hierarchy.json — language + source_map (--hls-map) and gate primitives (--gate-level)
 ```
 
-Gated by `cargo test` (`core/crates/ingest/src/lib.rs:631` ingests the golden and checks the
+Gated by `cargo test` (a test in `core/crates/ingest/src/lib.rs` ingests the golden and checks the
 map), **not** by the golden-diff job — `ci.yml`'s reproducibility step regenerates tier-1 only.
 `fixtures/regen.sh` doesn't handle it either; regenerate by hand from the repo root, with the
 flag set this golden was built from (verified to reproduce it byte-for-byte):

@@ -39,8 +39,8 @@
       };
       fullSrc = lib.fileset.toSource {
         root = ./.;
-        # The last one is written and checked by a test in core/crates/gui (#362).
-        fileset = lib.fileset.unions [ ./core ./fixtures ./app/src/dto.samples.ts ];
+        # Tests in core/crates/gui read the last two (#362, #353).
+        fileset = lib.fileset.unions [ ./core ./fixtures ./app/src/dto.samples.ts ./app/index.html ];
       };
       # Also rooted at ./. — see nix/svxprobe-elaborate.nix: the harness tests
       # reach fixtures/ via parents[2], so elaborate/ and fixtures/ have to stay

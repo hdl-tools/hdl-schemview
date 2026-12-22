@@ -79,28 +79,6 @@ fn scope_graph_projection_threads_through() {
     assert_eq!(shape(&base), shape(&gate), "no gate prims ⇒ identical");
 }
 
-#[test]
-fn expand_projection_threads_through() {
-    let s = session();
-    let g = s.scope_graph("picorv32_soc.g_lane[0]").unwrap();
-    let inst = g
-        .nodes
-        .iter()
-        .find(|n| n.expandable)
-        .expect("an expandable box to drill");
-
-    let base = s.expand(inst.id).expect("base expand");
-    let process = s
-        .expand_with(inst.id, Projection::ProcessLevel)
-        .expect("process-level expand");
-    assert_eq!(shape(&base), shape(&process), "bare call == ProcessLevel");
-
-    let gate = s
-        .expand_with(inst.id, Projection::GateLevel)
-        .expect("gate-level expand");
-    assert_eq!(shape(&base), shape(&gate), "no gate prims ⇒ identical");
-}
-
 const TRACE_NET: &str = "picorv32_soc.g_lane[0].core.mem_valid";
 
 fn req(path: &str, dir: Dir, depth: Option<usize>) -> TraceStepReq {

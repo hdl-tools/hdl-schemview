@@ -1,8 +1,8 @@
 name: App
 
 # Cross-platform build of the Tauri desktop app. Path-scoped so it only runs on
-# PRs/pushes that touch the app or the crates it wraps (the repo is private, and
-# the Windows runner bills at 2x minutes). The Windows leg exercises the
+# PRs/pushes that touch the app or the crates it wraps, because it takes far longer
+# than ci.yml. The Windows leg exercises the
 # tauri-build Windows Resource/icon embed — the thing a Linux box can't validate.
 #
 # A `v*` tag additionally drives the `release` job below (#248). The `paths`
@@ -30,8 +30,8 @@ on:
       - ".github/scripts/**"
       - .github/workflows/app.yml
   # `bundle` skips pull_request, so a packaging change can only be proven by
-  # dispatching this workflow on the branch — and a full matrix bills ~49
-  # minutes, nearly all of it the 10x macOS leg, to test something Linux-only.
+  # dispatching this workflow on the branch — and a full matrix is a lot of
+  # runner time to test something Linux-only.
   # This input narrows the matrix for that case. It applies to dispatch ONLY:
   # a push to main and a `v*` tag always build all three, so no release can be
   # cut from a partial matrix.
@@ -141,8 +141,8 @@ jobs:
   # NSIS/AppImage/.app packaging could break unnoticed until release. This job
   # actually bundles, on all three targets.
   #
-  # Not on pull_request: macOS runners bill at 10x on a private repo, and a
-  # full `tauri build` per PR is a poor trade for the fast `cargo build` signal
+  # Not on pull_request: a full `tauri build` on three systems per PR takes a lot
+  # of runner time, a poor trade for the fast `cargo build` signal
   # the `build` job already gives.
   bundle:
     name: Bundle (${{ matrix.os }})
@@ -185,8 +185,8 @@ jobs:
       # Both are reported in one run so a maintainer fixes them in one pass.
       # Checked as a step rather than a `needs:`-ed job because a job skipped by
       # its own `if:` skips everything downstream too; as the first step after
-      # checkout it still aborts all three legs — incl. the 10x-billed macOS one
-      # — within seconds. `^version = ` is anchored on purpose: the dependency
+      # checkout it still aborts all three legs
+      # within seconds. `^version = ` is anchored on purpose: the dependency
       # versions in Cargo.toml are inline in braces, so only [package] matches.
       - name: Tag and manifest versions agree
         if: startsWith(github.ref, 'refs/tags/v')
