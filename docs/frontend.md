@@ -449,6 +449,8 @@ DOM environment:
 
 `log(level, message)` appends a timestamped, level-tagged row (`log-info`/`log-warn`/
 `log-error`) to `#status-log`, auto-scrolls, and on `error` brings the Status tab forward.
+With a third argument the row unfolds to show that text, such as the elaboration errors of a
+loaded design (#338).
 Design-load progress, parse progress and API errors all route here. **In the main window the
 pane is the only destination** — the toolbar carries inputs only, so there is one record
 rather than two. A pop-out cannot show that pane, so `log` switches no tab there and copies

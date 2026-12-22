@@ -3137,18 +3137,27 @@ def build_model(
     ).build()
 
 
-def _error_report(el: Elaborator) -> Optional[str]:
-    """Rendered compile *errors* from the elaboration, or None when clean.
+def _error_report(el: Elaborator) -> tuple[int, str]:
+    """How many compile *errors* the elaboration has, and their rendered text.
     slang reports these as diagnostics, never as an exception — without this a
     caller (the app's designlist flow, CI) gets an empty/partial model with no
-    explanation."""
+    explanation.
+
+    A time scale that only some of the design has is common and leaves nothing out
+    of the model, so it is reported as a warning and not counted."""
+    code = pyslang.Diags.MissingTimeScale
     errors = [d for d in el.comp.getAllDiagnostics() if d.isError()]
-    if not errors:
-        return None
+    engine = pyslang.DiagnosticEngine(el.sm)
+    engine.setSeverity(code, pyslang.DiagnosticSeverity.Warning)
+    client = pyslang.TextDiagnosticClient()
+    engine.addClient(client)
     try:
-        return str(pyslang.DiagnosticEngine.reportAll(el.sm, errors))
+        for d in errors:
+            engine.issue(d)
+        text = client.getString()
     except Exception:
-        return f"{len(errors)} compile error(s) (diagnostic rendering failed)"
+        text = "(diagnostic rendering failed)\n"
+    return sum(d.code != code for d in errors), text
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -3247,15 +3256,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
     model = el.build()
     # Compile errors always render to stderr for visibility, but only an empty
-    # design (nothing elaborated) fails the run: slang flags pedantic errors
-    # (e.g. mixed timescale presence) on designs it still elaborates fully, and
-    # the harness stays best-effort about partial models.
-    report = _error_report(el)
-    if report is not None:
-        print(report, file=sys.stderr, end="")
+    # design (nothing elaborated) fails the run: the harness stays best-effort
+    # about partial models.
+    errors, report = _error_report(el)
+    print(report, file=sys.stderr, end="")
     if not model["design"]:
         where = f" for top '{args.top}'" if args.top else ""
-        hint = " (see diagnostics above)" if report is not None else ""
+        hint = " (see diagnostics above)" if report else ""
         print(f"error: elaboration produced no design{where}{hint}", file=sys.stderr)
         return 1
     text = json.dumps(model, indent=2)
@@ -3268,9 +3275,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         # translate every \n to \r\n and the golden would never match.
         with open(args.out, "w", newline="\n") as f:
             f.write(text + "\n")
+    # Read by the app (error count, #338) and the benchmark (node count).
     print(
         f"elaborated {model['design']}: {len(model['nodes'])} nodes, "
-        f"{len(model['files'])} files",
+        f"{len(model['files'])} files, {errors} errors",
         file=sys.stderr,
     )
     return 0

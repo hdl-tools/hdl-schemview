@@ -49,7 +49,7 @@ OPTIONS:
     -f <filelist.f>     designlist (.f) to elaborate (required with -top)
     -top <name>         top module name (required with -f)
     -I <incdir>         include directory (repeatable)
-    -trace <path>       waveform trace (VCD/FST) to load
+    -trace <path>       waveform trace (VCD/FST) to load (optional)
     -src-root <dir>     source root for the source view (default: .)
     -h, --help          print this help
 

@@ -24,6 +24,7 @@ import {
 import type { FfRole, LabelGeom, LabelPlacement, Pt, TrunkGroup } from "./elk";
 import type {
   Dir,
+  Loaded,
   NameRefDto,
   NodeRef,
   ProbeResponse,
@@ -53,7 +54,7 @@ import {
   type RevealTarget,
   type Selection,
 } from "./bus";
-import { formatLogEntry, type LogLevel } from "./log";
+import { formatLogEntry, loadedMessage, type LogLevel } from "./log";
 import {
   decodeTraceSteps,
   encodeTraceSteps,
@@ -118,8 +119,9 @@ const SVGNS = "http://www.w3.org/2000/svg";
 // 4c) — the single place status/progress/error messages are reported (#228), so
 // the toolbar stays inputs-only. Errors also bring the Status tab forward, so a
 // failure is never hidden behind the Waveform tab. A pop-out has no way to that pane
-// or back, so it shows errors and warnings in a strip of its own (#342).
-function log(level: LogLevel, message: string) {
+// or back, so it shows errors and warnings in a strip of its own (#342). `details` is a
+// longer text that the user can unfold below the message.
+function log(level: LogLevel, message: string, details = "") {
   const entry = formatLogEntry(level, message, new Date());
   const pane = $("status-log");
   const row = document.createElement("div");
@@ -127,9 +129,15 @@ function log(level: LogLevel, message: string) {
   const ts = document.createElement("span");
   ts.className = "log-ts";
   ts.textContent = entry.ts;
-  const msg = document.createElement("span");
+  const msg = document.createElement(details ? "details" : "span");
   msg.className = "log-msg";
-  msg.textContent = entry.message;
+  if (details) {
+    const summary = document.createElement("summary");
+    summary.textContent = entry.message;
+    const text = document.createElement("pre");
+    text.textContent = details;
+    msg.append(summary, text);
+  } else msg.textContent = entry.message;
   row.append(ts, msg);
   pane.appendChild(row);
   pane.scrollTop = pane.scrollHeight; // keep the newest entry in view
@@ -406,7 +414,7 @@ async function load() {
   const srcRoot = (($("srcroot") as HTMLInputElement).value || ".").trim();
   const excluded = loadExcluded();
   try {
-    let top: string;
+    let loaded: Loaded;
     if (loadMode() === "filelist") {
       const filelist = (($("filelist") as HTMLInputElement).value || "").trim();
       const topName = (($("top") as HTMLInputElement).value || "").trim();
@@ -420,7 +428,7 @@ async function load() {
         .map((s) => s.trim())
         .filter(Boolean);
       log("info", `elaborating ${filelist || "designlist"}…`);
-      top = await api.elaborateAndLoad(
+      loaded = await api.elaborateAndLoad(
         filelist,
         topName,
         incdirs,
@@ -443,12 +451,14 @@ async function load() {
       };
     } else {
       log("info", `loading model ${model}…`);
-      top = await api.loadDesign(model, trace, excluded, srcRoot);
+      loaded = await api.loadDesign(model, trace, excluded, srcRoot);
       // Capture the load so a waveform pop-out can load its own session (#170).
       state.loaded = { mode: "model", model, trace, excluded, srcRoot };
     }
     resetDesignState();
-    log("info", `loaded ${top}`);
+    const { top } = loaded;
+    log(...loadedMessage(loaded), loaded.messages);
+    if (noTrace()) log("info", "no trace loaded; add one with Load trace… in the Waveform tab");
     state.stack = [];
     viewCache.clear();
     // A new design invalidates the old traces (signal_refs are model-specific). Reset to
@@ -470,6 +480,10 @@ async function load() {
     log("error", `load failed: ${e}`);
   }
 }
+
+// Whether this window's design was opened without a trace (#339).
+const noTrace = () => state.loaded?.trace === "";
+const whyNotInTrace = () => (noTrace() ? "no trace loaded" : "not in this trace");
 
 // The schematic granularity to request (#157): gate-level dissolves each drilled
 // combinational block into gates/muxes when the Settings toggle is on, else the
@@ -709,7 +723,7 @@ function renderSignalList(sigs: SignalEntry[]) {
       w.textContent = s.width;
       row.appendChild(w);
     }
-    row.title = s.in_trace ? s.path : `${s.path} — not in this trace`;
+    row.title = s.in_trace ? s.path : `${s.path} — ${whyNotInTrace()}`;
     if (s.in_trace) row.onclick = () => void pickSignal(s.path);
     host.appendChild(row);
   }
@@ -900,7 +914,7 @@ function renderPaletteList() {
         ? `${s.path} — expand this signal's fan-in and fan-out`
         : s.in_trace
           ? s.path
-          : `${s.path} — not in this trace`;
+          : `${s.path} — ${whyNotInTrace()}`;
     if (usable) row.onclick = () => void pickPaletteSignal(s.path);
     host.appendChild(row);
   });
@@ -3220,7 +3234,7 @@ function traceFromHereItem(path: string): MenuItem {
 
 async function appendWaveItem(resp: ProbeResponse): Promise<MenuItem> {
   const enabled = resp.wave.in_trace;
-  const suffix = enabled ? "" : " (not in trace)";
+  const suffix = enabled ? "" : ` (${whyNotInTrace()})`;
   const to = (dest: string) =>
     void publish(crossProbeSelection(resp, ["waveform"], selfLabel, dest));
   const dests = await waveformDestinations();
@@ -4866,7 +4880,7 @@ async function restoreWavePane() {
     try {
       // The returned design top is what this pane's signal picker seeds its tree from
       // (#171) — a pop-out has no #hierarchy and no nav stack to read it off.
-      state.top = await loadPaneSession(snap.load, selfLabel);
+      state.top = (await loadPaneSession(snap.load, selfLabel)).top;
     } catch (e) {
       log("error", `pane load failed: ${e}`);
     }
@@ -4945,8 +4959,8 @@ async function refetchLanes(due: (t: WaveTrace) => boolean): Promise<string[]> {
 
 // (Re)load `id`'s backend session on a design (#170) — a pre-elaborated model, or a
 // designlist re-elaborated by the harness. `id` undefined targets the "main" session.
-// Returns the design top.
-function loadPaneSession(spec: LoadSpec, id?: string): Promise<string> {
+// What the elaboration reported needs no repeating: the window it popped out of showed it.
+function loadPaneSession(spec: LoadSpec, id?: string): Promise<Loaded> {
   return spec.mode === "filelist"
     ? api.elaborateAndLoad(
         spec.filelist,

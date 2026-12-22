@@ -177,7 +177,7 @@ def test_string_define_reaches_the_design(
     fl = _write(tmp_path / "x.f", '+define+MSG=\\"hi\\"\ndut.sv\n')
     nodes = _elaborate(tmp_path, "-f", str(fl))
     assert "dut.g_hi.z" in nodes
-    assert "error" not in capsys.readouterr().err
+    assert "error:" not in capsys.readouterr().err
 
 
 def test_lint_honors_defines(tmp_path: Path) -> None:
