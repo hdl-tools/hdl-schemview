@@ -17,7 +17,7 @@ workflow (#246's precedent: two thin wrappers over one matrix diverge).
 
 ## Prerequisites — check these before tagging
 
-A tag push is expensive and mostly unattended, so confirm both first. Neither
+A tag push takes long and is mostly unattended, so confirm both first. Neither
 produces a partial release: they produce **no** release.
 
 - **The `WEBVIEW2_CAB_URL` repository variable must be set** (Settings → Secrets
@@ -36,11 +36,6 @@ produces a partial release: they produce **no** release.
   `Microsoft.WebView2.FixedVersionRuntime.150.0.4078.99.x64` (a ~284 MB `.cab`).
   Re-pinning is an ordinary edit of the variable; the cache key includes the URL,
   so a new one invalidates the cached runtime automatically.
-
-- **Actions quota.** `bundle` builds on all three OSes and macOS bills at 10× on a
-  private repo. A tag pushed with the quota exhausted fails instantly with
-  zero-step jobs and no logs — an unhelpful signature that looks nothing like a
-  code failure, so check the billing page before assuming the workflow is broken.
 
 - **The nightly checks.** Start them by hand and wait for the result, which takes up to an
   hour:
@@ -247,36 +242,27 @@ Two consequences worth knowing before cutting a tag:
 and runs the binary, and asserts both that the dev shell's rustc matches
 `rust-toolchain.toml` and that `flake.lock` is committed and current.
 
-## Caveat — this is a staging point, not a distribution channel
+## Caveat — a release does not carry a design in
 
-The repository is **private**, so release assets are visible only to collaborators.
-If the engineers running the isolated machines are not on the repo, a release does
-not reach them. What it gives is a durable, checksummed place for a maintainer to
-download from and hand-carry — strictly better than 14-day Actions artifacts, but it
-does not by itself solve last-mile delivery. Making that work is a separate,
-undecided question: a public releases repo, an internal mirror, or accepting
-hand-carry.
+Anyone can download a published release. An isolated machine cannot, so someone still has to
+copy the installer across.
 
-Elaboration is likewise **not** in the bundle (#277, tier 2 of #240, gated on a
+Elaboration is **not** in the bundle (#277, tier 2 of #240, gated on a
 PyInstaller spike). Getting a design onto the isolated machine still means
 elaborating a `hierarchy.json` on a connected box and copying it across — see
 `app/README.md` §*Getting a design in*.
 
-## Cost note
+## Runner time
 
-macOS runners bill at **10× minutes** on a private repo, and `bundle` builds on all
-three OSes. That is why the trigger is `tags: ["v*"]` rather than every push to
-`main`, and why tags should be cut deliberately rather than used as scratch markers.
-
-A full matrix costs roughly **49 billed minutes** (macOS ~2 min × 10, Windows
-~12 min × 2, Ubuntu ~5 min × 1). Since `bundle` skips pull requests, a packaging
-change can only be proven by dispatching the workflow on its branch — so
-`workflow_dispatch` takes a `bundle_os` input that narrows the matrix (#260):
+`bundle` builds on all three systems when a push to `main` changes the app or the crates it
+wraps, on every `v*` tag, and on dispatch. It skips pull requests, because the three full
+builds take much longer than the `build` job. A packaging change can therefore only be proven
+by dispatching the workflow on its branch. `workflow_dispatch` takes a `bundle_os` input that
+narrows the matrix (#260):
 
 ```bash
 gh workflow run app.yml --ref feat/my-packaging-branch -f bundle_os=ubuntu-22.04
 ```
 
-That is ~5 billed minutes instead of ~49. The input affects **dispatch only** — a
-push to `main` and a `v*` tag always build all three, so no release can be cut
-from a partial matrix.
+The input affects **dispatch only** — a push to `main` and a `v*` tag always build all three,
+so no release can be cut from a partial matrix.

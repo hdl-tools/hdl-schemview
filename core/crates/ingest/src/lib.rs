@@ -24,7 +24,8 @@ use svxprobe_model::{Design, Document, Node, NodeKind};
 ///   v1 archive would deserialize garbage and must miss.
 /// * v3 — same layout, but validation gained the node-id order check (#304). A hit
 ///   skips validation, so archives written before the check must miss.
-pub const RKYV_FORMAT_VERSION: u32 = 3;
+/// * v4 — `Node` gained `def_name` and `bit_width` (#346).
+pub const RKYV_FORMAT_VERSION: u32 = 4;
 
 /// Hidden directory, beside the model JSON, holding derived rkyv load caches.
 const CACHE_DIR: &str = ".schemview_data";
@@ -849,6 +850,36 @@ mod tests {
         assert_eq!(d1.doc.name_refs, d2.doc.name_refs);
         assert_eq!(d2.doc.name_refs.len(), 2);
         assert_eq!(d2.name_ref_at(0, 20).map(|r| r.rel.as_str()), Some("a"));
+    }
+
+    #[test]
+    fn definition_name_and_bit_width_survive_the_rkyv_cache_round_trip() {
+        // The second load takes the archive (#346).
+        let model = scratch("node_facts_cache").join("hierarchy.json");
+        let doc = DOC
+            .replace(
+                "\"symbol_key\":\"t\"",
+                "\"symbol_key\":\"t\",\"def_name\":\"top\"",
+            )
+            .replace(
+                "\"type\":\"logic\"",
+                "\"type\":\"s_t\",\"bit_width\":8589934592",
+            );
+        std::fs::write(&model, doc).unwrap();
+        for _ in 0..2 {
+            let d = from_path(&model).unwrap();
+            assert_eq!(d.nodes()[0].def_name.as_deref(), Some("top"));
+            assert_eq!(d.nodes()[1].def_name, None);
+            assert_eq!(
+                d.nodes()[1].bit_width,
+                Some(1 << 33),
+                "more than a u32 holds"
+            );
+        }
+        assert!(
+            access_cache_checked(&model).is_some(),
+            "there is an archive"
+        );
     }
 
     #[test]

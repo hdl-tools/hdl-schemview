@@ -232,7 +232,7 @@ A `Hierarchy | Trace` segmented control in the schematic `.tab-aux`, wired from 
   most a quarter of the glyph's width — so an assign's 16px-wide square does not have its
   body clicks swallowed. Right-click cross-probes by **`SchPort.path`**, not by pin id:
   a synthesized logic-box pin id comes from `PinAlloc` at `1 << 30` and is not a node id,
-  so `crossProbe` would resolve nothing and silently do nothing (`probeHandler` is the
+  so `crossProbe` would resolve nothing and silently do nothing (`stampProbe` is the
   one place that rule lives).
 - `drawPinAffordances` draws the ◀/▶ expand button and the `+N` badge from `SchPort.more`,
   as **one helper called from each pin loop** rather than a copy per box shape (the loops
@@ -423,6 +423,10 @@ background, so the user can act in between and answers can arrive out of order:
   any open menu, because its lane may be gone.
 - `SourcePane.gen` and `sourceJump` drop a source render or jump when a newer one was asked
   for while its file was being read.
+
+**A file's lines are built once.** `SourcePane.drawn` says which `state.source` entry and name
+spans the pane shows. A jump within that file only moves the highlight (#359).
+`resetDesignState` clears it, because file numbers are reused.
 
 **Highlighting is by line number, not byte offset.** `SourceLoc` carries `line` and
 `end_line`, and `highlightLineRange` lights `line..=end_line`, so Show-in-source lands on

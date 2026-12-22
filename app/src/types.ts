@@ -57,7 +57,8 @@ export interface SchPort {
   side: Side;
   /** Canonical model path of the signal this pin represents; right-click cross-probes it. */
   path?: string;
-  /** Bit-range like "[31:0]" for a bus pin, absent for a scalar. */
+  /** Bit-range like "[31:0]" for a bus pin (whole width for a struct). Absent for a scalar, and
+   *  for a typedef whose range the model does not state. */
   width?: string;
   /**
    * Structural role of a synthesized FF/latch/memory/gate pin — a model fact
@@ -124,10 +125,12 @@ export interface SchNode {
   path: string;
   expandable: boolean;
   ports: SchPort[];
-  /** Module/definition type of an instance (e.g. "picorv32"). */
+  /** Name of an instance's module or interface definition (e.g. "picorv32"). */
   module?: string;
   /** Memory only (#112): word count of the array (e.g. 512 for `ram [0:511]`). */
   memDepth?: number;
+  /** Memory only (#346): bits per word; absent where the model does not state it. */
+  memWidth?: number;
   /** Memory only (#112): `$readmemh` source-file arg text; presence shows the INIT tab. */
   initSource?: string;
   /** Literal of a constant-source node (e.g. "32'd0"); drives one tied input. */
@@ -219,7 +222,7 @@ export interface SignalEntry {
    * reports "Var" — it names the object a click actually selects.
    */
   kind: "Port" | "Net" | "Var" | "Memory";
-  /** Bit-range like "[31:0]" (enum-width fallback included); absent for a scalar. */
+  /** Bit-range like "[31:0]", absent as on a schematic pin. */
   width?: string;
   /** Whether this pane's trace carries it; false → the row shows dimmed, not pruned. */
   in_trace: boolean;

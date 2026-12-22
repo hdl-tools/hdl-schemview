@@ -15,6 +15,7 @@ import {
   labelGeometry,
   layout,
   MEM_LABEL_PAD,
+  memSize,
   nearestPin,
   nodeId,
   paneAxis,
@@ -72,6 +73,7 @@ import {
 import { blocksSpaceHotkey, panTarget, shouldStartPan } from "./pan";
 import { highlightLineRange, splitLines } from "./source";
 import { tokenizeLines } from "./syntax";
+import type { Token } from "./syntax";
 import { applyNameRefs } from "./names";
 import { lineColumn } from "./srcoffset";
 import {
@@ -172,6 +174,8 @@ interface ViewState {
 
 interface CachedSource {
   lines: string[];
+  /** The lines' tokens, made on the first draw. */
+  lexed?: Token[][];
   nameRefs?: NameRefDto[];
 }
 
@@ -394,6 +398,7 @@ function resetDesignState() {
   state.sourceView = null;
   for (const pane of [RTL_PANE, CSRC_PANE]) {
     $(pane.hostId).innerHTML = "";
+    pane.drawn = undefined;
     pane.setFile(null);
   }
   $("csrc-file").innerHTML = "";
@@ -2702,16 +2707,6 @@ function renderAssign(parent: SVGElement, c: any, node: SchNode, id: number) {
   parent.appendChild(g);
 }
 
-// Element bit-width of a memory from any of its data pins (`[31:0]` -> 32), for
-// the "depth×width" sublabel. `null` if no pin carries a width.
-function memWidth(node: SchNode): number | null {
-  for (const p of node.ports) {
-    const m = p.width?.match(/\[(\d+):(\d+)\]/);
-    if (m) return Math.abs(Number(m[1]) - Number(m[2])) + 1;
-  }
-  return null;
-}
-
 // A memory array (#112): an array-stack box — offset back-cards and word-row
 // dividers so it reads as a RAM, not a plain box or an FF — with addr/din inputs
 // labelled down the west wall, dout output(s) on the east, a depth×width
@@ -2769,15 +2764,15 @@ function renderMemory(parent: SVGElement, c: any, node: SchNode, id: number) {
   t.textContent = node.label;
   g.appendChild(t);
 
-  if (node.memDepth != null) {
-    const bits = memWidth(node);
+  const size = memSize(node);
+  if (size != null) {
     const s = document.createElementNS(SVGNS, "text");
     s.setAttribute("class", "box-sublabel" + selCls);
     s.setAttribute("x", String(W / 2));
     s.setAttribute("y", "24");
     s.setAttribute("text-anchor", "middle");
     s.style.pointerEvents = "none";
-    s.textContent = bits ? `${node.memDepth}×${bits}` : `[0:${node.memDepth - 1}]`;
+    s.textContent = size;
     g.appendChild(s);
   }
 
@@ -3481,6 +3476,8 @@ interface SourcePane {
    *  only — the model never parses C, so it carries no name refs (ADR 0006). */
   semantic: boolean;
   setFile: (file: number | null) => void;
+  /** What its lines were built from, if it has any. */
+  drawn?: { text: CachedSource; names?: NameRefDto[] };
   /** Counts renders: the last one asked for wins, whichever file is read first (#337). */
   gen: number;
 }
@@ -3536,7 +3533,6 @@ function drawSource(
   line: number,
   endLine?: number,
 ) {
-  const { lines } = cached;
   pane.setFile(file);
   // Remember the RTL pane's view so the Settings toggle can re-render in place.
   if (pane.semantic) state.sourceView = { file, line, endLine };
@@ -3548,25 +3544,45 @@ function drawSource(
   // def_range offset basis (set at elaboration) differs from the on-disk source.
   const [hlStart, hlEnd] = highlightLineRange(line, endLine);
 
-  // Lexical syntax highlighting (#223). Tokenized once per render from the same cached
-  // lines, so `lineTokens[i]` lines up with `lines[i]`. Each token renders as a bare text
-  // node (`plain`) or a themed `.tok-*` span; the concatenation is the original line, so
+  const names = pane.semantic && loadSemanticNames() ? cached.nameRefs : undefined;
+  if (pane.drawn?.text !== cached || pane.drawn.names !== names) {
+    drawLines($(pane.hostId), cached, fileLangs.get(file), names);
+    pane.drawn = { text: cached, names };
+  }
+  highlightLines($(pane.hostId), hlStart, hlEnd);
+  $(pane.hostId).querySelector(".hl")?.scrollIntoView({ block: "center" });
+}
+
+/** Move the highlight to the lines `start..=end`, counted from 0. */
+function highlightLines(host: HTMLElement, start: number, end: number) {
+  host.querySelectorAll(".line.hl").forEach((el) => el.classList.remove("hl"));
+  for (let i = start; i <= end; i++) host.children[i]?.classList.add("hl");
+}
+
+// Building a large file's lines takes a second or more, so it is done only when a pane
+// shows another file or other colours (#359).
+function drawLines(
+  host: HTMLElement,
+  cached: CachedSource,
+  lang: string | null | undefined,
+  names: NameRefDto[] | undefined,
+) {
+  const { lines } = cached;
+  // Lexical syntax highlighting (#223). Tokenized from the same cached lines, so
+  // `lineTokens[i]` lines up with `lines[i]`. Each token renders as a bare text node
+  // (`plain`) or a themed `.tok-*` span; the concatenation is the original line, so
   // `sourcePositionAt` still finds the column (via `lineColumn`).
   // Semantic name coloring (#225) then splits `plain` tokens at the model's identifier
   // spans — lexer authoritative for lexical classes, model for names. Skipped when the
   // pane is lexical-only, the toggle is off, or the model carries no refs; the concat
   // invariant `lineColumn` relies on holds either way (applyNameRefs preserves it).
-  const lexed = tokenizeLines(lines.join("\n"), fileLangs.get(file));
-  const lineTokens =
-    pane.semantic && loadSemanticNames() && cached.nameRefs?.length
-      ? applyNameRefs(lexed, cached.nameRefs)
-      : lexed;
+  const lexed = (cached.lexed ??= tokenizeLines(lines.join("\n"), lang));
+  const lineTokens = names?.length ? applyNameRefs(lexed, names) : lexed;
 
-  const host = $(pane.hostId);
   host.innerHTML = "";
   lines.forEach((text, i) => {
     const div = document.createElement("div");
-    div.className = "line" + (i >= hlStart && i <= hlEnd ? " hl" : "");
+    div.className = "line";
     div.dataset.lineIndex = String(i);
     div.innerHTML = `<span class="ln">${i + 1}</span>`;
     const toks = lineTokens[i];
@@ -3586,7 +3602,6 @@ function drawSource(
     }
     host.appendChild(div);
   });
-  host.querySelector(".hl")?.scrollIntoView({ block: "center" });
 }
 
 const RULER_H = 16;

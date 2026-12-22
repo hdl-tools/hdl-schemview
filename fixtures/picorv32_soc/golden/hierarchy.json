@@ -62,7 +62,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "picorv32_soc"
     },
     {
       "id": 1,
@@ -474,7 +475,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "mem_if"
     },
     {
       "id": 14,
@@ -919,7 +921,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "bit_width": 2
     },
     {
       "id": 27,
@@ -1338,7 +1341,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "picorv32"
     },
     {
       "id": 29,
@@ -4935,6 +4939,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 32,
       "mem_depth": 32
     },
     {
@@ -4964,7 +4969,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "bit_width": 32
     },
     {
       "id": 154,
@@ -14137,7 +14143,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "soc_mem"
     },
     {
       "id": 380,
@@ -14245,7 +14252,8 @@
       "const": null,
       "modport": "mem",
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "mem_if"
     },
     {
       "id": 383,
@@ -14594,6 +14602,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 32,
       "mem_depth": 512,
       "init_source": "INIT_FILE"
     },
@@ -14817,7 +14826,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "mem_if"
     },
     {
       "id": 401,
@@ -15262,7 +15272,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "bit_width": 2
     },
     {
       "id": 414,
@@ -15681,7 +15692,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "picorv32"
     },
     {
       "id": 416,
@@ -19278,6 +19290,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 32,
       "mem_depth": 32
     },
     {
@@ -19307,7 +19320,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "bit_width": 32
     },
     {
       "id": 541,
@@ -28480,7 +28494,8 @@
       "const": null,
       "modport": null,
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "soc_mem"
     },
     {
       "id": 767,
@@ -28588,7 +28603,8 @@
       "const": null,
       "modport": "mem",
       "drivers": [],
-      "loads": []
+      "loads": [],
+      "def_name": "mem_if"
     },
     {
       "id": 770,
@@ -28937,6 +28953,7 @@
       "modport": null,
       "drivers": [],
       "loads": [],
+      "bit_width": 32,
       "mem_depth": 512,
       "init_source": "INIT_FILE"
     },

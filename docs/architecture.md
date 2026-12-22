@@ -86,7 +86,8 @@ remove, separately from the validation it would keep. The `unchecked` one is `un
 
 VCD / FST / GHW trace loading via [wellen](https://github.com/ekiwi/wellen), lazy
 per-signal. Opening a VCD or GHW reads the whole file, so a session opens its trace once and
-keeps it (#336).
+keeps it (#336). wellen panics on some damaged files; `guarded` turns that into an error that
+names the trace (#357).
 
 `signal_values` answers with every change of one signal, as an array of times and one of
 texts: with an object per change, a signal of a million changes took up to three times the
@@ -241,8 +242,8 @@ only a box that anchors a wire needs the (quadratic) `boundary_of` pass.
   they cannot drift on what counts as a connection.
 - `is_navigable_scope` is the single scope-root predicate, `pub` and reused verbatim by
   `gui::is_tree_scope`, so the tree prunes exactly the blocks the schematic won't open.
-  `is_bare_interface` and `pin_width` are `pub` for the same reason — the signal picker
-  annotates rows with the same width rule the schematic annotates pins with.
+  `is_bare_interface`, `module_of` and `pin_width` are `pub` for the same reason — the tree
+  names modules, and the signal picker annotates rows, by the rules the schematic uses.
 
 ### `gui` — `svxprobe-gui`
 
@@ -343,10 +344,8 @@ to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.
 | `load_trace` | `trace` | `()` — swaps the trace, reusing the ingested design |
 | `unload_design` | — | `()` — drops the session; idempotent |
 | `scope_graph` | `scope, projection?` | `SchematicGraph` |
-| `expand_node` | `node` (id), `projection?` | `SchematicGraph` |
 | `hierarchy_tree` | `scope, depth` | `TreeNode` (lazy; `expandable` beyond `depth`) |
 | `scope_signals` | `scope` | `SignalEntry[]` |
-| `cone` | `net` (id), `dir, depth` | `SchematicGraph` |
 | `trace_graph` | `steps: [{path, dir, depth?, fanout?}], limits?, projection?` | `SchematicGraph` |
 | `probe_node` | `path, context?` | `ProbeResponse \| null` |
 | `probe_signal` | `fullName, context?` | `ProbeResponse \| null` |

@@ -451,8 +451,6 @@ body.detached #notices { flex:0 0 auto; display:flex; align-items:flex-start; ba
 .gate-notch { fill:none; stroke:var(--gate-stroke); stroke-width:1.3; }
 /* Short input lead from the wall to a gate's actual left edge / input bubble. */
 .gate-lead { stroke:var(--gate-stroke); stroke-width:1.3; }
-/* Mux select input stub on the south wall. */
-.pin.pin-sel { fill:var(--pin-en); stroke:none; }
 /* Selection stroke wins over every per-kind stroke above (declared last). */
 .box.sel { stroke:var(--sel); stroke-width:2.5; }
 .ff-clk { fill:none; stroke:var(--label); stroke-width:1.3; }

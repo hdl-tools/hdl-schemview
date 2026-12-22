@@ -65,15 +65,11 @@ export const api = {
   // the payload, so the Rust `Option<Projection>` resolves to ProcessLevel.
   scopeGraph: (scope: string, sessionId?: string, projection?: Projection) =>
     invoke<SchematicGraph>("scope_graph", { sessionId, scope, projection }),
-  expandNode: (node: number, sessionId?: string, projection?: Projection) =>
-    invoke<SchematicGraph>("expand_node", { sessionId, node, projection }),
   hierarchyTree: (scope: string, depth: number, sessionId?: string) =>
     invoke<TreeNode>("hierarchy_tree", { sessionId, scope, depth }),
   // The signals inside a scope, for a waveform pane's signal picker (#171).
   scopeSignals: (scope: string, sessionId?: string) =>
     invoke<SignalEntry[]>("scope_signals", { sessionId, scope }),
-  cone: (net: number, dir: string, depth: number, sessionId?: string) =>
-    invoke<SchematicGraph>("cone", { sessionId, net, dir, depth }),
   // The schematic trace mode's graph (#244 PR2). The pane owns the step list and
   // sends all of it every time, getting a whole graph back: pin ids are minted per
   // call, so ids from two calls cannot be merged — re-deriving is what keeps one

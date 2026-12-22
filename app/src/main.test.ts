@@ -179,6 +179,52 @@ async function bootPage(url = "index.html") {
   await flush();
 }
 
+describe("jumping within a source file (#359)", () => {
+  const at = (line: number, end_line?: number, file = 0) =>
+    ({ ...probe(file), source: { file, line, end_line } }) as unknown as ProbeResponse;
+  const lines = () => [...$("source").querySelectorAll<HTMLElement>(".line")];
+  const lit = () => lines().flatMap((l, i) => (l.classList.contains("hl") ? [i + 1] : []));
+
+  beforeEach(() => {
+    texts = { 0: "module a;\nwire x;\nwire y;\nendmodule", 1: "module b;" };
+  });
+
+  it("moves the highlight and keeps the lines", async () => {
+    await showInSource(at(1, 4));
+    expect(lit()).toEqual([1, 2, 3, 4]);
+    const first = lines();
+    await showInSource(at(2));
+    expect(lit()).toEqual([2]);
+    lines()[3].click();
+    expect(lit()).toEqual([4]);
+    await showInSource(at(3));
+    expect(lit()).toEqual([3]);
+    lines().forEach((l, i) => expect(l).toBe(first[i]));
+  });
+
+  it("shows another file, and the first one again", async () => {
+    await showInSource(at(2));
+    await showInSource(at(1, undefined, 1));
+    expect(shown("source")).toEqual(["module b;"]);
+    await showInSource(at(3));
+    expect(shown("source")).toHaveLength(4);
+    expect(lit()).toEqual([3]);
+  });
+
+  it("redraws when the name colours are switched", async () => {
+    api.nameRefs.mockResolvedValue([{ line: 2, col: 6, len: 1, cls: "signal" }]);
+    await showInSource(at(2));
+    const coloured = () => $("source").querySelectorAll(".tok-name-signal").length;
+    const box = $("set-semantic-names") as HTMLInputElement;
+    const before = coloured();
+    box.click();
+    expect(coloured()).toBe(1 - before);
+    expect(lit()).toEqual([2]);
+    box.click();
+    expect(coloured()).toBe(before);
+  });
+});
+
 describe("loading a design over another (#325)", () => {
   it("shows the file's new text on the next source jump", async () => {
     await showInSource(probe(0));
@@ -315,6 +361,19 @@ describe("loading a design over another (#325)", () => {
     await load();
     await vi.waitFor(() => expect(box()).not.toBeNull());
     expect($("schematic").querySelector(".sel")).toBeNull();
+  });
+
+  it("labels a memory with its depth and word width (#346)", async () => {
+    const ports = [
+      { id: 71, name: "rs1", side: "west", role: "addr", width: "[4:0]" },
+      { id: 72, name: "rd", side: "west", role: "din", width: "[7:0]" },
+    ];
+    const ram = { id: 7, kind: "Memory", label: "regs", path: "top.regs", expandable: false, ports };
+    const nodes = [{ ...ram, memDepth: 32, memWidth: 64 }];
+    api.scopeGraph.mockImplementation(async (root: string) => ({ root, nodes, edges: [] }));
+    await load();
+    const size = () => $("schematic").querySelector(".box-sublabel")?.textContent;
+    await vi.waitFor(() => expect(size()).toBe("32×64"));
   });
 
   it("does not replay the previous design's trace steps", async () => {

@@ -90,6 +90,7 @@ fn graph() -> SchematicGraph {
         modport: None,
         parent: None,
         mem_depth: None,
+        mem_width: None,
         init_source: None,
     };
     let full = SchNode {
@@ -99,6 +100,7 @@ fn graph() -> SchematicGraph {
         modport: text("mem"),
         parent: Some(1),
         mem_depth: Some(512),
+        mem_width: Some(32),
         init_source: text("a.hex"),
         ..plain.clone()
     };

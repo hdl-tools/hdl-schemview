@@ -20,8 +20,7 @@ pub use startup::{StartupArgs, StartupError};
 use svxprobe_matcher::MatchOptions;
 use svxprobe_model::{Design, Dir, EnumMember, NameRef, NodeId, NodeKind};
 use svxprobe_schematic::{
-    cone, expand, expand_with, is_navigable_scope, module_of, pin_width, scope_graph,
-    scope_graph_with, trace_graph, TraceStep,
+    is_navigable_scope, module_of, pin_width, scope_graph, scope_graph_with, trace_graph, TraceStep,
 };
 // Re-exported so the shell and tests name the projection + graph DTOs through the
 // session crate (the Tauri layer's single import surface), not the schematic crate.
@@ -59,7 +58,7 @@ pub fn harness_missing_message() -> String {
          Two ways forward:\n\
          \x20 1. Install the harness on this machine (see elaborate/README.md), then reload.\n\
          \x20 2. Elaborate on a connected machine and copy the resulting hierarchy.json here,\n\
-         \x20    then open it with 'Load model' instead of a designlist.\n\
+         \x20    then set the load mode to 'model JSON', choose that file and press Load.\n\
          \n\
          Option 2 is the supported workflow for an isolated environment; see app/README.md."
     )
@@ -382,8 +381,8 @@ pub struct SignalEntry {
     /// backing `Var` above its `Port`, so a module port reports `Var` — that names
     /// the node a click actually selects, which is the point.
     pub kind: NodeKind,
-    /// Declared bit-range (`[31:0]`), enum width fallback included; `None` for a
-    /// scalar. Annotated by the schematic's own `pin_width`.
+    /// Bit-range (`[31:0]`), or `None` for a scalar. Annotated by the schematic's own
+    /// `pin_width`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<String>,
     /// Whether this session's trace carries the signal. False → the frontend dims the
@@ -650,17 +649,6 @@ impl Session {
         self.cross.design().doc.design.clone()
     }
 
-    /// Top-level scopes to seed the schematic (the design top).
-    pub fn list_scopes(&self) -> Vec<NodeRef> {
-        let top = &self.cross.design().doc.design;
-        self.cross
-            .design()
-            .nodes_at_path(top)
-            .iter()
-            .map(|&id| self.node_ref(id))
-            .collect()
-    }
-
     pub fn scope_graph(&self, scope: &str) -> Option<SchematicGraph> {
         scope_graph(self.cross.design(), scope)
     }
@@ -752,7 +740,7 @@ impl Session {
             path: n.path.clone(),
             name: n.name.clone(),
             kind: n.kind,
-            width: pin_width(design, &n.type_),
+            width: pin_width(design, n),
             in_trace: matches!(self.cross.to_wave(&r.selection), WaveTarget::Linked { .. }),
         })
     }
@@ -775,26 +763,6 @@ impl Session {
             expandable: !kids.is_empty(),
             children,
         })
-    }
-
-    pub fn expand(&self, node: NodeId) -> Option<SchematicGraph> {
-        expand(self.cross.design(), node)
-    }
-
-    /// [`expand`] at an explicit [`Projection`] (#157 PR4) — the drill-down twin of
-    /// [`scope_graph_with`]. The bare method is this at [`Projection::ProcessLevel`].
-    pub fn expand_with(&self, node: NodeId, projection: Projection) -> Option<SchematicGraph> {
-        expand_with(self.cross.design(), node, projection)
-    }
-
-    pub fn cone(&self, net: NodeId, dir: &str, depth: usize) -> SchematicGraph {
-        use svxprobe_model::Dir;
-        let d = match dir {
-            "in" => Dir::In,
-            "out" => Dir::Out,
-            _ => Dir::Inout,
-        };
-        cone(self.cross.design(), net, d, depth)
     }
 
     /// The schematic trace mode's graph (#244 PR2): the accumulated fan-in/out of
@@ -888,10 +856,10 @@ impl Session {
         Ok(refs.filter_map(dto).collect())
     }
 
-    pub fn signal_values(&mut self, signal_ref: u32) -> SignalValues {
+    pub fn signal_values(&mut self, signal_ref: u32) -> Result<SignalValues> {
         match &mut self.wave {
             Some(wave) => wave.signal_values(signal_ref),
-            None => SignalValues::default(),
+            None => Ok(SignalValues::default()),
         }
     }
 
@@ -1149,7 +1117,10 @@ mod tests {
         // available on a locked-down machine (ADR 0009 tier 1).
         assert!(m.contains("elaborate/README.md"), "how to install");
         assert!(m.contains("hierarchy.json"), "the copy-a-model workflow");
-        assert!(m.contains("Load model"), "names the UI action to use");
+        // The controls it names exist.
+        let html = include_str!("../../../../app/index.html");
+        assert!(m.contains("'model JSON'") && html.contains(">model JSON</option>"));
+        assert!(m.contains("press Load.") && html.contains(">Load</button>"));
         assert!(
             m.contains("app/README.md"),
             "where the workflow is documented"
