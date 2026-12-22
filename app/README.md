@@ -100,7 +100,7 @@ proprietary NVIDIA driver.) On NixOS, run `./result/bin/hdl-schemview` directly.
 
 ```bash
 cd app
-npm install
+npm ci
 npm run tauri dev        # launches the desktop window
 # or build a bundle:
 npm run tauri build
@@ -113,11 +113,17 @@ In the window, the load bar offers two modes:
 | **Model JSON** | `model` (an already-elaborated `hierarchy.json`) |
 | **Designlist** | `filelist` (`.f`), `top`, `incdir` (`;`-separated), and `hlssrc` — *C/C++ sources or dirs*, `;`-separated, for an HLS design |
 
-Both then take `trace` and `srcroot`. The model/trace/source-root fields are prefilled
+Both then take `trace` (optional) and `srcroot`. The model/trace/source-root fields are prefilled
 for the bundled fixture; click **Load**. Paths resolve relative to the app's working
 directory — use absolute paths if unsure. **`srcroot` must be the directory the model
 was elaborated from**, since the source view resolves `srcroot` + each file's recorded
 relative path.
+
+**Without a trace**, source and schematic work as usual and the waveform actions are
+disabled. Use **Load trace…** in the Waveform tab once you have one.
+
+If a design has elaboration errors, such as a missing module, it still loads as far as
+possible. The Status tab then says how many there are; click that line to read them.
 
 ## Command line
 

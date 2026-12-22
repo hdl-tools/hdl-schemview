@@ -20,8 +20,8 @@ pub enum Rule {
     /// Paired a local of an unnamed procedural block, e.g. `unnamedblk3.i`, with the
     /// model's (see the matcher's `block` module). Never set by [`classify`] either.
     UnnamedBlock,
-    /// Resolved an interface modport-port view to the interface instance by
-    /// dropping the holding-instance segment (see the matcher's alias fallback).
+    /// Followed an interface port to the interface it is connected to (see the matcher's
+    /// `interface` module). Never set by [`classify`] either.
     InterfaceAlias,
 }
 

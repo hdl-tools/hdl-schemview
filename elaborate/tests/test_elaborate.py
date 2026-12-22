@@ -781,7 +781,26 @@ def test_main_surfaces_diagnostics_and_fails_on_empty_design(
     err = capsys.readouterr().err
     assert rc == 0, err
     assert "undeclared" in err, err
+    # The app reads the number off this line (#338).
+    errors = sum(": error: " in line for line in err.splitlines())
+    last = err.splitlines()[-1]
+    assert errors and last.endswith(f" files, {errors} errors"), err
     assert out.exists(), "partial model is still written (best-effort)"
+
+    good = tmp_path / "good.sv"
+    good.write_text("module good; endmodule\n")
+    assert main([str(good), "--top", "good", "-o", str(out)]) == 0
+    assert capsys.readouterr().err == "elaborated good: 1 nodes, 1 files, 0 errors\n"
+
+    # Common, and nothing is left out of the model for it: said, but not an error.
+    mixed = tmp_path / "mixed.sv"
+    mixed.write_text(
+        "module a; endmodule\n`timescale 1ns/1ps\nmodule b; a u_a(); endmodule\n"
+    )
+    assert main([str(mixed), "--top", "b", "-o", str(out)]) == 0
+    err = capsys.readouterr().err
+    assert "warning: design element does not have a time scale" in err
+    assert err.endswith(" files, 0 errors\n"), err
 
     # A top that elaborates nothing fails loudly instead of emitting a blank model.
     out2 = tmp_path / "out2.json"
@@ -1345,6 +1364,98 @@ def test_port_expression_on_an_interface_and_from_its_members(tmp_path) -> None:
     assert nodes["t.m0.u.a"] == {
         ("t.m0.bi.v", "in", None), ("t.x.v", "in", None), ("t.m0.u.a", "out", None),
     }
+
+
+_BUS_IF = (
+    "interface bus_if; logic valid, ready;\n"
+    "  modport s(input valid, output ready); endinterface\n"
+)
+
+
+def _interface_ends(m: dict) -> dict[str, list[str]]:
+    """Interface node path -> paths of the interfaces its edges lead to."""
+    byid = {n["id"]: n for n in m["nodes"]}
+    ends: dict[str, list[str]] = {}
+    for e in m["edges"]:
+        port, end = byid[e["port"]], byid[e["endpoint"]]
+        if port["kind"] == end["kind"] == "Interface":
+            ends.setdefault(port["path"], []).append(end["path"])
+    return ends
+
+
+def test_every_interface_port_leads_to_its_instance(tmp_path) -> None:
+    """#341: the edge of an interface port ends at the interface instance itself, with or
+    without a modport, for a generic port, in a generate loop and through several levels."""
+    m = _model_for(
+        _BUS_IF
+        + "module leaf(bus_if.s l); logic x; assign x = l.valid; endmodule\n"
+        "module mid(bus_if b); leaf u(.l(b)); endmodule\n"
+        "module gen(interface g); logic x; assign x = g.valid; endmodule\n"
+        "interface wrap(bus_if b); logic q; assign q = b.valid; endinterface\n"
+        "module m;\n"
+        "  bus_if ifs(); bus_if ifa [0:1] ();\n"
+        "  mid u(.b(ifs)); gen g(.g(ifs)); leaf v(.l(ifs.s)); wrap w(.b(ifs));\n"
+        "  for (genvar i = 0; i < 2; i++) begin : gl mid u(.b(ifa[i])); end\n"
+        "endmodule\n",
+        tmp_path,
+    )
+    assert _interface_ends(m) == {
+        "m.u.b": ["m.ifs"],
+        "m.u.u.l": ["m.ifs"],
+        "m.g.g": ["m.ifs"],
+        "m.v.l": ["m.ifs"],
+        "m.w.b": ["m.ifs"],
+        "m.gl[0].u.b": ["m.ifa[0]"],
+        "m.gl[0].u.u.l": ["m.ifa[0]"],
+        "m.gl[1].u.b": ["m.ifa[1]"],
+        "m.gl[1].u.u.l": ["m.ifa[1]"],
+    }
+
+
+def test_interface_ports_of_an_instance_array(tmp_path) -> None:
+    """#341: each instance of an array gets its own element, and so do its modport pins."""
+    m = _model_for(
+        _BUS_IF
+        + "module leaf(bus_if.s l); logic x; assign x = l.valid; endmodule\n"
+        "module m; bus_if ifa [0:1] (); bus_if ifs ();\n"
+        "  leaf u [1:0] (.l(ifa)); leaf v [0:1] (.l(ifs)); endmodule\n",
+        tmp_path,
+    )
+    assert _interface_ends(m) == {
+        "m.u[1].l": ["m.ifa[0]"],
+        "m.u[0].l": ["m.ifa[1]"],
+        "m.v[0].l": ["m.ifs"],
+        "m.v[1].l": ["m.ifs"],
+    }
+    by = {n["path"]: n for n in m["nodes"]}
+    pins = [m["nodes"][c]["path"] for c in by["m.u[0].l"]["children"]]
+    assert pins == ["m.ifa[1].valid", "m.ifa[1].ready"]
+
+
+def test_interface_array_port_has_a_node_per_element(tmp_path) -> None:
+    """#341: the elements of an array port lead to different interfaces, so each is a node
+    of its own, named by the port's index and not the instance's."""
+    m = _model_for(
+        _BUS_IF
+        + "module sub(bus_if.s a [3:2]); endmodule\n"
+        "module two(bus_if a [0:1][0:1]); endmodule\n"
+        "module m; bus_if ifa [0:3] (); bus_if ifb [0:1][0:1] ();\n"
+        "  sub u(.a(ifa[1:2])); two v(.a(ifb)); endmodule\n",
+        tmp_path,
+    )
+    assert _interface_ends(m) == {
+        "m.u.a[3]": ["m.ifa[1]"],
+        "m.u.a[2]": ["m.ifa[2]"],
+        "m.v.a[0][0]": ["m.ifb[0][0]"],
+        "m.v.a[0][1]": ["m.ifb[0][1]"],
+        "m.v.a[1][0]": ["m.ifb[1][0]"],
+        "m.v.a[1][1]": ["m.ifb[1][1]"],
+    }
+    by = {n["path"]: n for n in m["nodes"]}
+    assert "m.u.a" not in by
+    assert (by["m.u.a[3]"]["name"], by["m.u.a[3]"]["modport"]) == ("a[3]", "s")
+    pins = [m["nodes"][c]["path"] for c in by["m.u.a[3]"]["children"]]
+    assert pins == ["m.ifa[1].valid", "m.ifa[1].ready"]
 
 
 def test_port_expression_with_a_memory_element(tmp_path) -> None:

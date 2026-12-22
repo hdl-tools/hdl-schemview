@@ -45,7 +45,7 @@ The Rust version compounds it but is not the root cause: the app leg picks up th
 default stable toolchain (1.97.1), not the repo pin, because `rustup toolchain install` runs
 with `working-directory: core` and `app/src-tauri/` has no `rust-toolchain.toml`. Pinning that
 would move the floor, not remove it; the next stable that adopts a 2.39-gated libc call brings
-it straight back.
+it straight back. (Update, #349: the pin is now at the repo root and covers the app too.)
 
 ## Decision
 

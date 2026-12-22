@@ -35,7 +35,8 @@ npm run tauri dev   # Tauri window + Vite HMR
 
 | Tool | Pin | Where |
 | --- | --- | --- |
-| Rust | 1.94 | `core/rust-toolchain.toml` — the Nix flake reads this file at eval time, so `nix develop`'s rustc cannot drift from the rustup pin |
+| Rust | 1.94 | `rust-toolchain.toml` at the repo root, so `core/` and the app both use it — the Nix flake reads this file at eval time, so `nix develop`'s rustc cannot drift from the rustup pin |
+| Rust and npm packages | `core/Cargo.lock`, `app/src-tauri/Cargo.lock`, `app/package-lock.json` | CI builds with `--locked` and `npm ci`, which fail if a lockfile is out of date. A dependency added in `core/` can need the app's lockfile updated too: run `cargo build` in both |
 | nixpkgs | committed `flake.lock` | Without it the "pinned Verilator" claim would be false |
 | pyslang / Python / Verilator | see [fixtures.md](fixtures.md) | |
 
@@ -93,15 +94,16 @@ force-pushes to `main` and its deletion. Nobody can bypass it, admins included.
   reports a stale golden.
 - Also gates the lean feature shape: `cargo check -p scale-bench --no-default-features`.
 
-### `app.yml` — when `app/` or `core/crates/` change
+### `app.yml` — when `app/`, `core/crates/`, `core/Cargo.toml` or `.github/scripts/` change
 
-Three jobs:
+Four jobs:
 
 | Job | Runs | Notes |
 | --- | --- | --- |
 | `build` | Ubuntu + Windows | `npm test` + `npm run build` + `cargo build` — the fast PR signal. The command tests (`cargo test --lib`) run on Ubuntu only |
 | `bundle` | Ubuntu + Windows + macOS | A real `tauri build`, uploading each artifact. `cargo build` never exercises the bundler, so NSIS/AppImage/`.app` breakage would otherwise surface only at release |
-| `release` | on a `v*` **tag** push only | `needs: [build, bundle]`, so a red test suite or one failed OS leg blocks it — no partial releases |
+| `checks` | on a `v*` **tag** push only | All of `ci.yml`, called as a workflow |
+| `release` | on a `v*` **tag** push only | `needs: [checks, build, bundle]`, so a red check, a red test suite or one failed OS leg blocks it — no partial releases |
 
 **`bundle` skips pull requests**, because macOS bills at 10× minutes on a private repo. A
 packaging change is proven by dispatching the workflow on its branch instead;
@@ -142,7 +144,7 @@ launcher finds them.
    filter and dies on `-F:`. This broke every Windows bundle until it was pinned.
 
 The Windows fixed-runtime payload needs the `WEBVIEW2_CAB_URL` repo variable. Since
-`release` is `needs: [build, bundle]`, an unset variable fails the Windows leg and
+`release` needs every `bundle` leg, an unset variable fails the Windows leg and
 publishes nothing, rather than shipping a partial release.
 
 On a tag, `bundle`'s first step asserts that the tag and all three manifests
@@ -152,12 +154,14 @@ that config; the other two are cosmetic. Both are reported in one run and both f
 
 `release` stages just the installers flat (`.exe`/`.AppImage`/`.deb`/`.rpm`/`.dmg` — the
 macOS `.app` is a directory of thousands of files), writes `SHA256SUMS`, and creates a
-**draft** release for a human to check and publish. Its `contents: write` is **job-level**,
-so the PR-running jobs keep the workflow's default read token.
+**draft** release for a human to check and publish. It drafts nothing if the tag no longer
+points at the commit it built, and pushing a tag again cancels the older run. Its
+`contents: write` is **job-level**, so the PR-running jobs keep the workflow's default read
+token.
 
 ### `nightly.yml` — scheduled
 
-Five jobs, none of which gate a PR: `repro-tier1` (trace regeneration
+Five check jobs, none of which gate a PR: `repro-tier1` (trace regeneration
 under the flake-pinned Verilator, #314),
 `stress-tier2` (Ibex, `continue-on-error`), `scale-bench` (the scalability collector,
 `continue-on-error`, uploading a `scale-bench-metrics` artifact), and `nix-harness`
@@ -168,14 +172,19 @@ because it compiles slang from source with no binary cache), and `nix-app`
 wrapper carries the GTK runtime environment). The benchmark job runs
 `--online`, since CI's cold registry cache makes the default `--offline` fail.
 
-### `nix.yml` — on `flake.*` / `core/**` changes (Ubuntu)
+A failure with `continue-on-error` leaves the run green, so a last job, `report`, keeps one
+issue open, *Nightly checks are failing*, with the jobs that failed last. It reads their
+real results from the API, comments only when another job starts to fail, and never closes
+the issue. It runs on `main` only.
+
+### `nix.yml` — on `flake.*` / `core/**` / `nix/**` changes (Ubuntu)
 
 `nix flake check` (which builds `packages.*` and runs `checks.{fmt,clippy,test}`,
 deliberately re-running `ci.yml`'s Rust gate *through the flake* — that is the thing which
 rots), then `nix build` + `--help` so the binary is proven to run and not merely to link.
 
 It also asserts the two invariants the flake exists for: `nix develop`'s rustc matches
-`core/rust-toolchain.toml`, and `flake.lock` is committed and current — checked with
+`rust-toolchain.toml`, and `flake.lock` is committed and current — checked with
 `git ls-files --error-unmatch` **and** `git diff --exit-code`, because an *untracked* lock
 never shows in a diff, so the tracked test is the one that catches "no lock at all". The
 job uploads `flake.lock` on `always()`, since the step that most often needs that artifact
@@ -185,8 +194,12 @@ is the one that just failed.
 
 - **No heuristics.** Resolve through model indices; the elaborated hierarchy is the single
   source of truth. See [architecture.md](architecture.md).
-- **DTO sync.** Rust serde ↔ `app/src/types.ts` ↔ `elaborate/svxprobe_elaborate/schema/model.schema.json` —
-  the TS layer desyncs *silently*. See [data-model.md](data-model.md).
+- **DTO sync, in part.** CI checks that the frontend and backend agree on command and
+  argument names (`app/src/api.test.ts`) and on the fields of everything they exchange
+  (`core/crates/gui/tests/dto_samples.rs` writes `app/src/dto.samples.ts`, which `tsc`
+  checks against `types.ts`). It does not check the *types* of command arguments, an
+  optional field that is left in `types.ts` after the backend dropped it, or
+  `elaborate/svxprobe_elaborate/schema/model.schema.json`. See [data-model.md](data-model.md).
 - **Docs are part of the change.** A PR that alters architecture, commands, DTOs, gates or
   workflow updates the relevant docs in the same PR, not as a follow-up. A decision with
   lasting consequences gets an ADR in [decisions/](decisions/).
