@@ -111,7 +111,7 @@ workflows — including the packaging traps they encode — is in
 [`docs/development.md`](docs/development.md).
 
 **Docs are part of the change, not a follow-up.** If your PR alters architecture, commands,
-DTOs, gates, or workflow, update the relevant `docs/*` (and `CLAUDE.md` if the routing
+DTOs, gates, or workflow, update the relevant `docs/*` (and `AGENTS.md` if the routing
 changes) in the same PR. A decision with lasting consequences gets an ADR in
 [`docs/decisions/`](docs/decisions) — add its row to the
 [index](docs/decisions/README.md).
@@ -120,7 +120,7 @@ changes) in the same PR. A decision with lasting consequences gets an ADR in
 
 Follow [Conventional Commits](https://www.conventionalcommits.org/): a `type:`
 prefix and a concise, imperative summary. The full type table lives in
-[`CLAUDE.md`](CLAUDE.md#commit-messages).
+[`AGENTS.md`](AGENTS.md#commit-messages).
 
 ```
 feat: render inferred always_ff as a flip-flop symbol

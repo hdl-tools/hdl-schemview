@@ -50,6 +50,5 @@ app/src-tauri/webview2-runtime/
 .mcp.json
 .opencode.json
 .windsurfrules
-AGENTS.md
 GEMINI.md
 QODER.md

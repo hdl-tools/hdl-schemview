@@ -9,7 +9,7 @@
 
 ## Type of change
 
-<!-- Match the Conventional Commit type of your commits (see CLAUDE.md). Check one. -->
+<!-- Match the Conventional Commit type of your commits (see AGENTS.md). Check one. -->
 
 - [ ] `feat` — new feature for the user
 - [ ] `fix` — bug fix for the user
