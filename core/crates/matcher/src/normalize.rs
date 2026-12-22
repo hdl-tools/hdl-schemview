@@ -17,6 +17,9 @@ pub enum Rule {
     /// or only the model has (see the matcher's `genblk` module). Never set by
     /// [`classify`], which cannot see the model.
     GenBlockFlatten,
+    /// Paired a local of an unnamed procedural block, e.g. `unnamedblk3.i`, with the
+    /// model's (see the matcher's `block` module). Never set by [`classify`] either.
+    UnnamedBlock,
     /// Resolved an interface modport-port view to the interface instance by
     /// dropping the holding-instance segment (see the matcher's alias fallback).
     InterfaceAlias,

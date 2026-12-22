@@ -3,82 +3,12 @@
 
 use std::path::Path;
 
-use svxprobe_matcher::{run_match, MatchOptions, MatchReport, Rule};
-use svxprobe_model::{Design, WaveSignalRef};
-use svxprobe_wave::{LoadedWave, WaveVar};
+mod common;
 
-/// A model from `(kind, path)` pairs, parents first.
-fn model(nodes: &[(&str, &str)]) -> Design {
-    let id_of = |path: &str| nodes.iter().position(|&(_, p)| p == path);
-    let nodes: Vec<String> = nodes
-        .iter()
-        .enumerate()
-        .map(|(id, (kind, path))| {
-            let (parent, name) = path.rsplit_once('.').unwrap_or(("", path));
-            let parent = id_of(parent).map_or("null".to_string(), |p| p.to_string());
-            format!(
-                r#"{{"id":{id},"kind":"{kind}","name":"{name}","path":"{path}","parent":{parent},"symbol_key":"{path}"}}"#
-            )
-        })
-        .collect();
-    let doc = format!(
-        r#"{{"schema_version":1,"design":"top","files":[],"nodes":[{}]}}"#,
-        nodes.join(",")
-    );
-    svxprobe_ingest::from_slice(doc.as_bytes()).unwrap()
-}
-
-/// Trace signals under `tb.dut`, whose `var_ref` is their position in `names`.
-fn trace(names: &[&str]) -> Vec<WaveVar> {
-    names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| WaveVar {
-            var_ref: i as u32,
-            signal_ref: i as u32,
-            full_name: format!("tb.dut.{name}"),
-            is_parameter: false,
-        })
-        .collect()
-}
-
-fn run(design: &mut Design, signals: &[WaveVar]) -> MatchReport {
-    let opts = MatchOptions {
-        excluded_scopes: vec!["tb".into()],
-        anchor: Some(vec!["tb".into(), "dut".into()]),
-    };
-    run_match(design, signals, &opts)
-}
-
-/// Path of the node each of `names` is linked to, `None` if it is not.
-fn links(design: &Design, names: &[&str]) -> Vec<Option<String>> {
-    (0..names.len() as u64)
-        .map(|i| {
-            let id = design.wave_index.node_of(WaveSignalRef(i))?;
-            Some(design.node(id)?.path.clone())
-        })
-        .collect()
-}
-
-/// Match `names` in both orders, assert that the order does not matter, and return
-/// the links in the order of `names`.
-fn link(nodes: &[(&str, &str)], names: &[&str]) -> (Vec<Option<String>>, MatchReport) {
-    let mut forward = model(nodes);
-    let report = run(&mut forward, &trace(names));
-    let got = links(&forward, names);
-
-    let reversed: Vec<&str> = names.iter().rev().copied().collect();
-    let mut backward = model(nodes);
-    run(&mut backward, &trace(&reversed));
-    let mut back = links(&backward, &reversed);
-    back.reverse();
-    assert_eq!(got, back, "links depend on the signal order");
-    (got, report)
-}
-
-fn to(path: &str) -> Option<String> {
-    Some(path.to_string())
-}
+use common::{link, model, to};
+use svxprobe_matcher::{run_match, MatchOptions, Rule};
+use svxprobe_model::WaveSignalRef;
+use svxprobe_wave::LoadedWave;
 
 /// Header written by Verilator 5.040 for a `top` with an outer `cnt`, an unnamed
 /// `if` block declaring its own `cnt` and a memory, and an `if (E) if (F) begin`

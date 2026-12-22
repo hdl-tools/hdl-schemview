@@ -239,10 +239,10 @@ struct CacheArchive {
 // change the mapping). It lives beside the model JSON, like the model cache.
 
 /// Bumped whenever the wave_index archive layout changes incompatibly (#153) or the
-/// matcher links signals differently (#323), since a fresh archive would otherwise
+/// matcher links signals differently (#323, #322), since a fresh archive would otherwise
 /// keep serving the old links; independent of [`RKYV_FORMAT_VERSION`], which gates
 /// the model cache.
-pub const WAVE_INDEX_FORMAT_VERSION: u32 = 2;
+pub const WAVE_INDEX_FORMAT_VERSION: u32 = 3;
 
 /// `<model dir>/.schemview_data/<model name>.<trace name>.waveidx.rkyv`. Keyed by
 /// both file names so distinct model/trace pairs in one dir don't collide.
@@ -369,15 +369,14 @@ fn validate(doc: &Document) -> Result<()> {
 ///
 /// Cross-probe and the schematic resolve names to objects, so an accidental
 /// name overlap can silently resolve to the wrong node. A scope is the parent node
-/// *plus* the path without its last segment: a named procedural block has no node of
-/// its own, so its locals are children of the module and only their path says which
-/// block declares them (#322). The one legitimate
-/// same-name case is the **port/backing-net dual-node pattern** — a `Port` and
-/// its same-path `Net`/`Var`, i.e. the equivalence set `nodes_at_path` returns —
-/// which is whitelisted. Only real SV declarations (`Instance`/`Net`/`Port`/
-/// `Var`) are checked; synthetic logic nodes (`Ff`/`Comb`/`Latch`/`Assign`) and
-/// unnamed generate blocks carry generic, path-distinguished labels rather than
-/// identifiers, so they are exempt.
+/// *plus* the path without its last segment: a procedural block has no node of its own,
+/// so its locals are children of the module and only their path says which block
+/// declares them, by its name or as `$blkN` (#322). The one legitimate same-name case is
+/// the **port/backing-net dual-node pattern** — a `Port` and its same-path `Net`/`Var`,
+/// i.e. the equivalence set `nodes_at_path` returns — which is whitelisted. Only real SV
+/// declarations (`Instance`/`Net`/`Port`/`Var`) are checked; synthetic logic nodes
+/// (`Ff`/`Comb`/`Latch`/`Assign`) and unnamed generate blocks carry generic,
+/// path-distinguished labels rather than identifiers, so they are exempt.
 fn check_name_uniqueness(doc: &Document) -> Result<()> {
     let is_decl = |k: NodeKind| {
         matches!(

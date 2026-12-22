@@ -99,12 +99,12 @@ fn named_block_locals_match_their_own_block() {
              "children":[1,2,3,4],"symbol_key":"t"},
             {"id":1,"kind":"Var","name":"tmp","path":"t.tmp","parent":0,
              "children":[],"symbol_key":"t.tmp"},
-            {"id":2,"kind":"Var","name":"i","path":"t.q_reg.i","parent":0,
-             "children":[],"symbol_key":"t.q_reg.i"},
+            {"id":2,"kind":"Var","name":"i","path":"t.q_reg.$blk1.i","parent":0,
+             "children":[],"symbol_key":"t.q_reg.$blk1.i"},
             {"id":3,"kind":"Var","name":"tmp","path":"t.r_reg.tmp","parent":0,
              "children":[],"symbol_key":"t.r_reg.tmp"},
-            {"id":4,"kind":"Var","name":"i","path":"t.r_reg.i","parent":0,
-             "children":[],"symbol_key":"t.r_reg.i"}
+            {"id":4,"kind":"Var","name":"i","path":"t.r_reg.$blk1.i","parent":0,
+             "children":[],"symbol_key":"t.r_reg.$blk1.i"}
         ]
     }"#;
     let mut design = svxprobe_ingest::from_slice(MODEL.as_bytes()).unwrap();
