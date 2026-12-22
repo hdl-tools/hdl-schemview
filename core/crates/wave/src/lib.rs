@@ -5,7 +5,9 @@
 //! values are decoded one signal at a time, but opening a VCD or GHW reads the
 //! whole file; only FST leaves the value data on disk.
 
-use anyhow::{Context, Result};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use anyhow::{anyhow, Context, Result};
 use wellen::simple::Waveform;
 use wellen::{Hierarchy, LoadOptions, SignalRef, VarType};
 
@@ -45,6 +47,7 @@ fn unit_str(u: wellen::TimescaleUnit) -> &'static str {
 /// Open a trace once and keep it: for VCD and GHW that source is the whole trace in
 /// memory, so a second open costs as much as the first.
 pub struct LoadedWave {
+    path: String,
     wave: Waveform,
 }
 
@@ -77,6 +80,19 @@ fn is_parameter(t: VarType) -> bool {
     )
 }
 
+/// Call into wellen. It panics on some damaged traces, such as a VCD that ends right after
+/// its header (#357), where the caller needs an error that names the file.
+fn guarded<T>(path: &str, call: impl FnOnce() -> T) -> Result<T> {
+    // What a panic leaves half done is wellen's cache of loaded signals, and a signal gets
+    // there only once it is complete.
+    catch_unwind(AssertUnwindSafe(call)).map_err(|panic| {
+        let text = panic.downcast_ref::<String>().map(String::as_str);
+        let text = text.or(panic.downcast_ref::<&str>().copied());
+        let reason = text.unwrap_or("unknown reason");
+        anyhow!("cannot read trace '{path}', it may be damaged: {reason}")
+    })
+}
+
 impl LoadedWave {
     /// Open a waveform file, auto-detecting the format from its contents.
     pub fn open(path: &str) -> Result<Self> {
@@ -87,10 +103,12 @@ impl LoadedWave {
         if !meta.is_file() {
             anyhow::bail!("trace path '{path}' is not a file");
         }
-        let wave = wellen::simple::read_with_options(path, &LoadOptions::default())
-            .map_err(|e| anyhow::anyhow!("{e:?}"))
+        let read = || wellen::simple::read_with_options(path, &LoadOptions::default());
+        let wave = guarded(path, read)?
+            .map_err(|e| anyhow!("{e:?}"))
             .with_context(|| format!("opening waveform {path}"))?;
-        Ok(Self { wave })
+        let path = path.to_string();
+        Ok(Self { path, wave })
     }
 
     /// Number of scopes (modules/blocks/interfaces) in the hierarchy, recursively.
@@ -143,13 +161,13 @@ impl LoadedWave {
     /// Load a signal (by its wellen signal-ref index) and return its value
     /// changes over the whole trace as (time, value-string) pairs. Lazy: only
     /// the requested signal is materialized.
-    pub fn signal_values(&mut self, signal_ref: u32) -> Vec<ValueChange> {
+    pub fn signal_values(&mut self, signal_ref: u32) -> Result<Vec<ValueChange>> {
         let Some(sr) = SignalRef::from_index(signal_ref as usize) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        self.wave.load_signals(&[sr]);
+        guarded(&self.path, || self.wave.load_signals(&[sr]))?;
         let times = self.wave.time_table().to_vec();
-        match self.wave.get_signal(sr) {
+        Ok(match self.wave.get_signal(sr) {
             Some(sig) => sig
                 .iter_changes()
                 .filter_map(|(idx, val)| {
@@ -160,7 +178,7 @@ impl LoadedWave {
                 })
                 .collect(),
             None => Vec::new(),
-        }
+        })
     }
 
     pub fn summary(&self) -> WaveSummary {

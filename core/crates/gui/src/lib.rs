@@ -888,10 +888,10 @@ impl Session {
         Ok(refs.filter_map(dto).collect())
     }
 
-    pub fn signal_values(&mut self, signal_ref: u32) -> Vec<ValueChange> {
+    pub fn signal_values(&mut self, signal_ref: u32) -> Result<Vec<ValueChange>> {
         match &mut self.wave {
             Some(wave) => wave.signal_values(signal_ref),
-            None => Vec::new(),
+            None => Ok(Vec::new()),
         }
     }
 

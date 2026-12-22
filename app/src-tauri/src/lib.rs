@@ -385,7 +385,7 @@ fn signal_values(
     session_id: Option<String>,
     signal_ref: u32,
 ) -> CmdResult<Vec<ValueChange>> {
-    with_session(&state, session_id, |s| Ok(s.signal_values(signal_ref)))
+    with_session(&state, session_id, |s| s.signal_values(signal_ref).map_err(fmt_err))
 }
 
 /// The file's text, with U+FFFD for whatever is not UTF-8. The same text until the next
@@ -763,8 +763,8 @@ mod tests {
         block[8] = 55;
         std::fs::write(&bad, block).unwrap();
         let bad = bad.to_string_lossy().into_owned();
-        let e = block_on(load_trace(app.state(), None, bad)).unwrap_err();
-        assert!(e.contains("panicked"), "{e}");
+        let e = block_on(load_trace(app.state(), None, bad.clone())).unwrap_err();
+        assert!(e.contains(&bad), "{e}");
         assert_eq!(clk(app.handle()), FST_CLK);
         std::fs::remove_dir_all(dir).unwrap();
 

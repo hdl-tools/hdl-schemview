@@ -86,7 +86,8 @@ remove, separately from the validation it would keep. The `unchecked` one is `un
 
 VCD / FST / GHW trace loading via [wellen](https://github.com/ekiwi/wellen), lazy
 per-signal. Opening a VCD or GHW reads the whole file, so a session opens its trace once and
-keeps it (#336).
+keeps it (#336). wellen panics on some damaged files; `guarded` turns that into an error that
+names the trace (#357).
 
 ### `matcher` — `svxprobe-matcher`
 
