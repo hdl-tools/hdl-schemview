@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
 use svxprobe_gui::{
-    ConeLimits, HarnessReport, NameRefDto, ProbeResponse, Projection, Session, SignalEntry, SourceFile,
-    StartupArgs, StartupError, TraceStepReq, TreeNode,
+    ConeLimits, HarnessReport, NameRefDto, ProbeResponse, Projection, Session, SignalEntry,
+    SourceFile, StartupArgs, StartupError, TraceStepReq, TreeNode,
 };
 
 mod bench;
@@ -764,7 +764,7 @@ mod tests {
 
         // Another window is not held up.
         assert_eq!(
-            block_on(load(app.handle(), "waveform-2")).unwrap(),
+            block_on(load(app.handle(), "waveform-2")).unwrap().top,
             "picorv32_soc"
         );
 
