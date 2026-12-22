@@ -251,7 +251,7 @@ fn probe_signal_links_all_views() {
     assert!(src.path.ends_with("mem_if.sv"));
     // Waveform target present and loadable.
     assert!(r.wave.in_trace);
-    let changes = s.signal_values(r.wave.signal_ref);
+    let changes = s.signal_values(r.wave.signal_ref).unwrap();
     assert!(changes.len() > 2, "bus.valid should toggle");
 }
 
@@ -328,7 +328,7 @@ fn load_trace_reuses_the_design_and_queries_the_new_trace() {
         .expect("resolves in the VCD");
     assert!(r.wave.in_trace);
     assert!(
-        s.signal_values(r.wave.signal_ref).len() > 2,
+        s.signal_values(r.wave.signal_ref).unwrap().len() > 2,
         "bus.valid toggles"
     );
 }
@@ -350,7 +350,7 @@ fn a_design_opens_without_a_trace_and_links_one_loaded_later() {
     assert!(!probe.wave.in_trace);
     assert!(s.scope_signals(scope).unwrap().iter().all(|e| !e.in_trace));
     assert_eq!(s.trace_timescale(), None);
-    assert!(s.signal_values(1).is_empty());
+    assert!(s.signal_values(1).unwrap().is_empty());
     let cached: Vec<_> = std::fs::read_dir(dir.join(".schemview_data"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -360,7 +360,7 @@ fn a_design_opens_without_a_trace_and_links_one_loaded_later() {
     s.load_trace(&fixture("traces/picorv32_soc.fst")).unwrap();
     let wave = s.probe_node("picorv32_soc.clk", None).unwrap().wave;
     assert!(wave.in_trace);
-    assert!(s.signal_values(wave.signal_ref).len() > 2);
+    assert!(s.signal_values(wave.signal_ref).unwrap().len() > 2);
     assert!(s.trace_timescale().is_some());
 
     assert!(s.load_trace("").is_err(), "a trace swap needs a trace");
@@ -441,7 +441,7 @@ fn load_trace_failure_leaves_the_session_intact() {
         .expect("still resolves against the original trace");
     assert!(r.wave.in_trace);
     assert!(
-        s.signal_values(r.wave.signal_ref).len() > 2,
+        s.signal_values(r.wave.signal_ref).unwrap().len() > 2,
         "the original trace's values are still loadable"
     );
 }
@@ -479,6 +479,7 @@ fn a_session_answers_for_its_old_trace_until_the_new_one_is_swapped_in() {
     assert!(!reset_linked(&mut s), "the new trace has no reset");
     let times: Vec<u64> = s
         .signal_values(new.signal_ref)
+        .unwrap()
         .iter()
         .map(|v| v.time)
         .collect();
@@ -512,7 +513,7 @@ fn assert_serves_the_overwritten_trace(s: &mut Session, trace: &str) {
         "the match should have overwritten the trace, or this test proves nothing"
     );
     let r = s.probe_signal("tb.dut.g_lane[0].bus.valid", None).unwrap();
-    assert!(s.signal_values(r.wave.signal_ref).len() > 2);
+    assert!(s.signal_values(r.wave.signal_ref).unwrap().len() > 2);
 }
 
 #[cfg(unix)]
@@ -998,6 +999,7 @@ fn elaborate_and_load_names_a_negative_enum_value() {
     let members = wave.enum_map.expect("the enum has a table");
     let shown: Vec<&str> = s
         .signal_values(wave.signal_ref)
+        .unwrap()
         .iter()
         .map(|c| u64::from_str_radix(&c.value, 2).unwrap())
         .map(|bits| members.iter().find(|m| m.value == bits).unwrap())

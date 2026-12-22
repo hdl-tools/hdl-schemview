@@ -1,5 +1,6 @@
 //! Load the committed tier-1 traces (both FST and VCD) via wellen.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use svxprobe_wave::LoadedWave;
@@ -73,4 +74,41 @@ fn fst_and_vcd_agree() {
         vcd.scope_count(),
         "scope count differs across formats"
     );
+}
+
+/// Write `bytes` to a temporary trace of this name and return its path.
+fn damaged(name: &str, bytes: &[u8]) -> String {
+    let path = std::env::temp_dir().join(format!("svxprobe-{}-{name}", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_vcd_that_ends_after_its_header_is_a_clean_error() {
+    // What is left of a simulation killed before its first time step (#357).
+    let path = damaged(
+        "header.vcd",
+        b"$scope module tb $end\n$var wire 1 ! clk $end\n$upscope $end\n$enddefinitions $end",
+    );
+    let Err(err) = LoadedWave::open(&path) else {
+        panic!("a trace without its body must not open");
+    };
+    assert!(format!("{err:#}").contains(&path), "{err:#}");
+}
+
+#[test]
+fn a_damaged_signal_is_a_clean_error_and_the_others_load() {
+    let mut bytes = std::fs::read(trace("fst")).unwrap();
+    bytes[10695] ^= 0xff; // in the values of a few signals
+    let path = damaged("values.fst", &bytes);
+    let mut wave = LoadedWave::open(&path).expect("the header is intact");
+    let refs: BTreeSet<u32> = wave.signals().iter().map(|s| s.signal_ref).collect();
+    let (good, bad): (Vec<_>, Vec<_>) = (refs.iter())
+        .map(|&r| wave.signal_values(r))
+        .partition(Result::is_ok);
+    assert!(!bad.is_empty() && good.len() > 100 * bad.len());
+    for err in bad.into_iter().map(Result::unwrap_err) {
+        assert!(format!("{err:#}").contains(&path), "{err:#}");
+    }
+    assert!(good.into_iter().all(|v| !v.unwrap().is_empty()));
 }

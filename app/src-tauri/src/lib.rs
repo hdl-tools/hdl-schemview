@@ -385,7 +385,7 @@ fn signal_values(
     session_id: Option<String>,
     signal_ref: u32,
 ) -> CmdResult<Vec<ValueChange>> {
-    with_session(&state, session_id, |s| Ok(s.signal_values(signal_ref)))
+    with_session(&state, session_id, |s| s.signal_values(signal_ref).map_err(fmt_err))
 }
 
 /// The file's text, with U+FFFD for whatever is not UTF-8. The same text until the next
