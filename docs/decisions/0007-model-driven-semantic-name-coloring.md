@@ -84,6 +84,9 @@ declaration, the initializer included, lands on the memory as it does for a `Var
 one arbitrary iteration, so its hits are widened to the loop's other iterations before the
 picker sees them; [`architecture.md`](../architecture.md) has the rule.
 
+**Amended (#345).** Only names that are written in a source file have a record. In code from
+a macro those are the macro's arguments, at the place where the user wrote them.
+
 ### 4. The frontend overlays, it does not replace
 
 `names.ts` `applyNameRefs` takes the lexer's rows and the model's spans and **splits only the

@@ -86,6 +86,17 @@ Node {
 | `const_value` | A literal or resolved parameter value the model **states** (`32'd0`), on the node the value belongs to: a `Port` input tied to a literal, a `Const`/`Param` gate operand (#199), or an `Assign`/`Comb` block whose whole expression is a literal — one assignment, no data reads — which ties the net that block drives (#298). Absent when the value is computed or net-driven; a net never carries one itself |
 | `reset` / `enable` | Canonical paths of an inferred FF's async-reset signal and an inferred latch's gating signal. **Structural facts, never name guesses:** the reset is the timing-control edge whose signal the process body *also* reads (and `type_` then names the true clock); the enable is the sole signal read by the body's top-level conditional. Ambiguity ⇒ absent, so a sync reset stays untagged |
 
+### Positions of code from a macro
+
+Every position is one in a source file as written (#345). Code that a macro makes has none
+of its own, so its node gets the range of the macro call. For nested macros that is the
+outermost call, the one written in the file. Text written as a macro argument keeps the
+position it has there; a default argument is text of the macro.
+
+So all that one call creates shares one range. A click on the call selects the scope it
+creates, else its register, else other logic, else a signal, and lists the others as
+alternatives. Gates are left out when their process has the same range.
+
 ### A module port is two nodes
 
 A module port is **two `Node`s sharing one canonical `path`, with no edge between them**, and
@@ -158,7 +169,9 @@ src_map_index, name_ref_index }`.
   `g_lane[0].bus.valid`), so one source span serves every instantiation; an out-of-scope
   symbol (a package param) is stored absolute with a leading `/`, a char SV paths never
   use. Inside a generate loop the index is that of one arbitrary iteration — a consumer
-  must not read it as the one the source means (#327). Records dedup by `(file, offset)`
+  must not read it as the one the source means (#327). A name that stands only in a macro's
+  own text, or that token pasting (``` `` ```) made, is written nowhere in the files and has
+  no record; a macro argument has one (#345). Records dedup by `(file, offset)`
   keeping the shortest `rel` — the innermost enclosing scope. Emitted only by
   `--name-refs`; adding the field bumped `ingest`'s `RKYV_FORMAT_VERSION` 1 → 2, since the
   archived `Document` layout changed.

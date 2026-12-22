@@ -9,7 +9,7 @@
 //! The engine is headless and in-process: views call these methods and render the
 //! results. It reuses the Phase 1 matcher to populate the node ↔ signal index.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
@@ -434,11 +434,18 @@ impl CrossProbe {
             .filter_map(|&id| self.overlapping_width(id, file, lo, hi).map(|w| (id, w)))
             .collect();
         let min_w = widths.iter().map(|&(_, w)| w).min()?;
-        let inner: Vec<NodeId> = widths
+        let mut inner: Vec<NodeId> = widths
             .into_iter()
             .filter(|&(_, w)| w == min_w)
             .map(|(id, _)| id)
             .collect();
+        // All that a macro call creates has the range of the call (#345). A gate is then
+        // just a part of its process, not another object the click could mean.
+        let tied: HashSet<NodeId> = inner.iter().copied().collect();
+        inner.retain(|&id| {
+            let parent = self.lineage(id).nth(1);
+            !parent.is_some_and(|p| is_process(p.kind) && tied.contains(&p.id))
+        });
         Some(self.resolve_candidates(inner))
     }
 
@@ -586,21 +593,36 @@ impl CrossProbe {
 
     /// Pick the candidate sharing the innermost scope with the active context: one inside
     /// it, or the nearest one around it when the context is deeper (`g_lane[1].core` for a
-    /// signal of the lane). The first (deterministic) on a tie or without a context.
+    /// signal of the lane). On a tie or without a context, what one macro call creates is
+    /// ranked (#345): a scope, then a register, then the rest. Otherwise the first in path
+    /// order: a scope before one inside it, and logic (`$assign3`) before signals.
     fn choose_anchor(&self, reps: &[(String, NodeId)]) -> usize {
-        let Some(ctx) = self.context else {
-            return 0;
+        let rank = |id: NodeId| match self.design.node(id).map(|n| n.kind) {
+            Some(NodeKind::Instance | NodeKind::GenBlock | NodeKind::Interface) => 0,
+            Some(NodeKind::Ff | NodeKind::Latch) => 1,
+            _ => 2,
         };
-        let scopes: Vec<&str> = self.lineage(ctx).map(|n| n.path.as_str()).collect();
+        let scopes: Vec<&str> = self
+            .context
+            .map(|ctx| self.lineage(ctx).map(|n| n.path.as_str()).collect())
+            .unwrap_or_default();
         let distance = |id: NodeId| {
             self.lineage(id)
                 .find_map(|n| scopes.iter().position(|&s| s == n.path))
                 .unwrap_or(usize::MAX)
         };
         (0..reps.len())
-            .min_by_key(|&i| distance(reps[i].1))
+            .min_by_key(|&i| (distance(reps[i].1), rank(reps[i].1)))
             .unwrap_or(0)
     }
+}
+
+/// Whether nodes of `kind` are processes, whose only children are their gates.
+fn is_process(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Ff | NodeKind::Comb | NodeKind::Latch | NodeKind::Assign
+    )
 }
 
 /// What follows the scope path `scope` in `path`, separator included (`.bus.valid`);
