@@ -80,8 +80,11 @@ mod imp {
     /// packaged build cannot have (criterion needs `cargo bench`; the `report`
     /// bin is a second executable). Same matrix, same renderer, same file.
     fn run(req: BenchRequest) -> Result<(), String> {
-        let cwd =
-            startup::invocation_dir(std::env::var_os("INIT_CWD"), std::env::current_dir().ok());
+        let cwd = startup::invocation_dir(
+            std::env::var_os("INIT_CWD"),
+            svxprobe_gui::appimage::launch_dir(),
+            std::env::current_dir().ok(),
+        );
 
         // Everything cheap that can fail is settled *before* the elaboration
         // (#255): on a real design that step costs minutes, and a matrix that
@@ -105,12 +108,17 @@ mod imp {
         // proceed exactly as the -model path does. Same argv builder as the
         // app's own designlist load, so the model measured is the model the
         // tool loads (#255).
+        let incdirs: Vec<String> = req
+            .incdirs
+            .iter()
+            .map(|d| startup::resolve_path(d, &cwd))
+            .collect();
         let elaborated = match &req.filelist {
             Some(filelist) => Some(
                 elaborate::elaborate_basis(
                     &startup::resolve_path(filelist, &cwd),
                     req.top.as_deref().unwrap_or_default(),
-                    &req.incdirs,
+                    &incdirs,
                     req.model_out
                         .as_ref()
                         .map(|p| PathBuf::from(startup::resolve_path(p, &cwd)))

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
+pub mod appimage;
 mod source;
 pub mod startup;
 use serde::{Deserialize, Serialize};
@@ -65,10 +66,16 @@ pub fn harness_missing_message() -> String {
 }
 
 /// The harness executable to spawn: [`HARNESS_ENV`] when set, else [`HARNESS_BIN`].
+///
+/// A bare name is looked up on `PATH`; only a path is relative to the user's directory.
 pub fn harness_bin() -> std::ffi::OsString {
-    std::env::var_os(HARNESS_ENV)
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| HARNESS_BIN.into())
+    let Some(bin) = std::env::var_os(HARNESS_ENV).filter(|p| !p.is_empty()) else {
+        return HARNESS_BIN.into();
+    };
+    match appimage::launch_dir() {
+        Some(dir) if Path::new(&bin).components().count() > 1 => Path::new(&dir).join(bin).into(),
+        _ => bin,
+    }
 }
 
 /// Build the harness invocation shared by *every* elaboration path (#255).
@@ -93,6 +100,7 @@ fn harness_command(
         "a top module name is required to elaborate a designlist"
     );
     let mut cmd = std::process::Command::new(harness_bin());
+    appimage::restore_env(&mut cmd);
     cmd.arg("--top").arg(top).arg("-f").arg(filelist);
     for dir in incdirs {
         cmd.arg("-I").arg(dir);

@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
+use svxprobe_gui::appimage::user_path;
 use svxprobe_gui::{
     ConeLimits, HarnessReport, NameRefDto, ProbeResponse, Projection, Session, SignalEntry,
     SourceFile, StartupArgs, StartupError, TraceStepReq, TreeNode,
@@ -171,6 +172,7 @@ async fn load_design(
     src_root: String,
 ) -> CmdResult<Loaded> {
     change_session(&state, session_id, move |slot| {
+        let [model, trace, src_root] = [model, trace, src_root].map(user_path);
         let session = Session::load(&model, &trace, excluded, &src_root).map_err(fmt_err)?;
         Ok(slot.store(session, HarnessReport::default()))
     })
@@ -196,6 +198,9 @@ async fn elaborate_and_load(
     // shape as session_id, keeping existing callers working unchanged.
     let hls_src = hls_src.unwrap_or_default();
     change_session(&state, session_id, move |slot| {
+        let [filelist, trace, src_root] = [filelist, trace, src_root].map(user_path);
+        let [incdirs, hls_src] =
+            [incdirs, hls_src].map(|v| v.into_iter().map(user_path).collect::<Vec<_>>());
         let (session, report) = Session::elaborate_and_load(
             &filelist, &top, &incdirs, &trace, excluded, &src_root, &hls_src,
         )
@@ -220,7 +225,7 @@ async fn load_trace(
 ) -> CmdResult<()> {
     change_session(&state, session_id, move |slot| {
         let loader = slot.with(|s| Ok(s.trace_loader()))?;
-        let trace = loader.open(&trace).map_err(fmt_err)?;
+        let trace = loader.open(&user_path(trace)).map_err(fmt_err)?;
         let old = slot.with(|s| Ok(s.swap_trace(trace)))?;
         drop(old); // outside the lock, like the old session in `Slot::store`
         Ok(())
@@ -449,9 +454,13 @@ fn gui_startup(launch: svxprobe_gui::startup::Launch) -> StartupState {
     };
     // Resolve relative paths against the directory the user launched from —
     // INIT_CWD under `npm run tauri dev` (the tauri CLI runs the binary from
-    // src-tauri), else the process cwd for a bundled binary — so a relative
+    // src-tauri), OWD in an AppImage, else the process cwd — so a relative
     // `-f`/`-trace` means the same thing in both, and fail fast on a bad path.
-    let cwd = startup::invocation_dir(std::env::var_os("INIT_CWD"), std::env::current_dir().ok());
+    let cwd = startup::invocation_dir(
+        std::env::var_os("INIT_CWD"),
+        svxprobe_gui::appimage::launch_dir(),
+        std::env::current_dir().ok(),
+    );
     match parsed.resolve(&cwd) {
         Ok(a) => StartupState(Some(a)),
         Err(msg) => {
