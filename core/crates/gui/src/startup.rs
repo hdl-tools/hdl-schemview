@@ -305,11 +305,18 @@ fn check_designlist(req: &BenchRequest) -> Result<(), StartupError> {
 /// but npm records the real invocation directory in `INIT_CWD`, which
 /// propagates to the spawned binary. Prefer it; a bundled binary launched
 /// straight from a terminal has no `INIT_CWD` and its `current_dir()` is
-/// already the user's directory. Pure (takes both candidates) so it is
+/// already the user's directory. The exception is an AppImage, whose start script
+/// changes into the mounted image first; its runtime keeps the user's directory in
+/// `OWD` (see [`crate::appimage::launch_dir`]). Pure (takes all candidates) so it is
 /// testable without touching the environment.
-pub fn invocation_dir(init_cwd: Option<OsString>, current_dir: Option<PathBuf>) -> PathBuf {
+pub fn invocation_dir(
+    init_cwd: Option<OsString>,
+    appimage_dir: Option<OsString>,
+    current_dir: Option<PathBuf>,
+) -> PathBuf {
     init_cwd
         .filter(|s| !s.is_empty())
+        .or(appimage_dir.filter(|s| !s.is_empty()))
         .map(PathBuf::from)
         .or(current_dir)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -510,22 +517,36 @@ mod tests {
         assert_eq!(
             invocation_dir(
                 Some("/home/u/proj".into()),
+                None,
                 Some(PathBuf::from("/home/u/proj/app/src-tauri")),
             ),
             PathBuf::from("/home/u/proj"),
         );
         // A bundled binary launched from a terminal: no INIT_CWD, cwd is right.
         assert_eq!(
-            invocation_dir(None, Some(PathBuf::from("/tmp/run"))),
+            invocation_dir(None, None, Some(PathBuf::from("/tmp/run"))),
             PathBuf::from("/tmp/run"),
+        );
+        // An AppImage: the cwd is inside the mounted image, OWD is right.
+        assert_eq!(
+            invocation_dir(
+                None,
+                Some("/home/u/proj".into()),
+                Some(PathBuf::from("/tmp/.mount_x/usr")),
+            ),
+            PathBuf::from("/home/u/proj"),
         );
         // An empty INIT_CWD is treated as unset.
         assert_eq!(
-            invocation_dir(Some("".into()), Some(PathBuf::from("/tmp/run"))),
+            invocation_dir(
+                Some("".into()),
+                Some("".into()),
+                Some(PathBuf::from("/tmp/run"))
+            ),
             PathBuf::from("/tmp/run"),
         );
         // Neither available: fall back to the process cwd (".").
-        assert_eq!(invocation_dir(None, None), PathBuf::from("."));
+        assert_eq!(invocation_dir(None, None, None), PathBuf::from("."));
     }
 
     #[test]

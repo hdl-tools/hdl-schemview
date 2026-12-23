@@ -80,8 +80,11 @@ mod imp {
     /// packaged build cannot have (criterion needs `cargo bench`; the `report`
     /// bin is a second executable). Same matrix, same renderer, same file.
     fn run(req: BenchRequest) -> Result<(), String> {
-        let cwd =
-            startup::invocation_dir(std::env::var_os("INIT_CWD"), std::env::current_dir().ok());
+        let cwd = startup::invocation_dir(
+            std::env::var_os("INIT_CWD"),
+            svxprobe_gui::appimage::launch_dir(),
+            std::env::current_dir().ok(),
+        );
 
         // Everything cheap that can fail is settled *before* the elaboration
         // (#255): on a real design that step costs minutes, and a matrix that

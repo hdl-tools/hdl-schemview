@@ -146,7 +146,8 @@ hdl-schemview -f soc_top.f -top soc_top -I rtl/include -trace sim.fst -src-root 
 
 Long flags take either one dash (`-top`, the EDA convention) or two (`--top`).
 Relative paths resolve against the **directory you launched from** (under
-`npm run tauri dev`, `INIT_CWD` — not the `src-tauri` build dir). Exit codes:
+`npm run tauri dev`, `INIT_CWD` — not the `src-tauri` build dir). An AppImage started
+with `APPIMAGE_EXTRACT_AND_RUN=1` needs absolute paths. Exit codes:
 **0** help, **1** a missing filelist/trace, **2** a usage error. With no arguments
 the app opens the normal load form.
 

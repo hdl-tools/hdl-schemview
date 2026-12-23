@@ -449,9 +449,13 @@ fn gui_startup(launch: svxprobe_gui::startup::Launch) -> StartupState {
     };
     // Resolve relative paths against the directory the user launched from —
     // INIT_CWD under `npm run tauri dev` (the tauri CLI runs the binary from
-    // src-tauri), else the process cwd for a bundled binary — so a relative
+    // src-tauri), OWD in an AppImage, else the process cwd — so a relative
     // `-f`/`-trace` means the same thing in both, and fail fast on a bad path.
-    let cwd = startup::invocation_dir(std::env::var_os("INIT_CWD"), std::env::current_dir().ok());
+    let cwd = startup::invocation_dir(
+        std::env::var_os("INIT_CWD"),
+        svxprobe_gui::appimage::launch_dir(),
+        std::env::current_dir().ok(),
+    );
     match parsed.resolve(&cwd) {
         Ok(a) => StartupState(Some(a)),
         Err(msg) => {

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
+pub mod appimage;
 mod source;
 pub mod startup;
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,7 @@ fn harness_command(
         "a top module name is required to elaborate a designlist"
     );
     let mut cmd = std::process::Command::new(harness_bin());
+    appimage::restore_env(&mut cmd);
     cmd.arg("--top").arg(top).arg("-f").arg(filelist);
     for dir in incdirs {
         cmd.arg("-I").arg(dir);
