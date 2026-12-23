@@ -362,12 +362,12 @@ jobs:
           # AppRun also sets PYTHONHOME to the image. The harness is a Python program
           # outside it, so it must not get that. This stand-in only shows it started.
           printf '%s\n' '#!/usr/bin/env python3' 'import json, sys' \
-            'sys.exit("stand-in harness started")' > harness.py
+            'sys.exit("stand-in harness started, -I " + sys.argv[sys.argv.index("-I") + 1])' > harness.py
           chmod +x harness.py
           touch empty.f
-          SVXPROBE_ELABORATE="$PWD/harness.py" "$app" --bench --bases real \
-            -f empty.f -top t --out harness-bench.md 2>&1 | tee harness.log || true
-          grep -q 'stand-in harness started' harness.log
+          SVXPROBE_ELABORATE=./harness.py "$app" --bench --bases real \
+            -f empty.f -top t -I inc --out harness-bench.md 2>&1 | tee harness.log || true
+          grep -qxF "stand-in harness started, -I $PWD/inc" harness.log
 
       # The .deb and .rpm are proven the same way and by the same script:
       # installed in a clean container, run headlessly, desktop entry and icons

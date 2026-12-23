@@ -108,12 +108,17 @@ mod imp {
         // proceed exactly as the -model path does. Same argv builder as the
         // app's own designlist load, so the model measured is the model the
         // tool loads (#255).
+        let incdirs: Vec<String> = req
+            .incdirs
+            .iter()
+            .map(|d| startup::resolve_path(d, &cwd))
+            .collect();
         let elaborated = match &req.filelist {
             Some(filelist) => Some(
                 elaborate::elaborate_basis(
                     &startup::resolve_path(filelist, &cwd),
                     req.top.as_deref().unwrap_or_default(),
-                    &req.incdirs,
+                    &incdirs,
                     req.model_out
                         .as_ref()
                         .map(|p| PathBuf::from(startup::resolve_path(p, &cwd)))

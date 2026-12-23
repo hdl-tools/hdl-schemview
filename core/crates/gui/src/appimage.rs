@@ -28,9 +28,23 @@ fn contains(dir: &Path, exe: &Path) -> bool {
 /// The directory the user started the AppImage from, or `None` outside an AppImage.
 ///
 /// The AppImage runtime sets `OWD` when it mounts the image, but not with
-/// `APPIMAGE_EXTRACT_AND_RUN`, where relative paths therefore stay unsupported.
+/// `APPIMAGE_EXTRACT_AND_RUN`: an `OWD` there comes from another AppImage. Relative
+/// paths stay unsupported in that mode.
 pub fn launch_dir() -> Option<OsString> {
-    root().and_then(|_| std::env::var_os("OWD"))
+    root()?;
+    match std::env::var_os("APPIMAGE_EXTRACT_AND_RUN") {
+        Some(_) => None,
+        None => std::env::var_os("OWD").filter(|d| !d.is_empty()),
+    }
+}
+
+/// A path the user gave, made absolute against [`launch_dir`]. Outside an AppImage it
+/// stays as it is: there the working directory is the user's own.
+pub fn user_path(path: String) -> String {
+    match launch_dir() {
+        Some(dir) => crate::startup::resolve_path(&path, Path::new(&dir)),
+        None => path,
+    }
 }
 
 /// Give `cmd` the environment the user has outside the AppImage. Does nothing when

@@ -66,10 +66,16 @@ pub fn harness_missing_message() -> String {
 }
 
 /// The harness executable to spawn: [`HARNESS_ENV`] when set, else [`HARNESS_BIN`].
+///
+/// A bare name is looked up on `PATH`; only a path is relative to the user's directory.
 pub fn harness_bin() -> std::ffi::OsString {
-    std::env::var_os(HARNESS_ENV)
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| HARNESS_BIN.into())
+    let Some(bin) = std::env::var_os(HARNESS_ENV).filter(|p| !p.is_empty()) else {
+        return HARNESS_BIN.into();
+    };
+    match appimage::launch_dir() {
+        Some(dir) if Path::new(&bin).components().count() > 1 => Path::new(&dir).join(bin).into(),
+        _ => bin,
+    }
 }
 
 /// Build the harness invocation shared by *every* elaboration path (#255).
