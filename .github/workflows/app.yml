@@ -349,7 +349,7 @@ jobs:
         run: |
           # libfuse2 on 22.04; the package was renamed libfuse2t64 in 24.04.
           sudo apt-get install -y libfuse2
-          app=$(find app/src-tauri/target/release/bundle/appimage -name '*.AppImage' | head -1)
+          app=$(find app/src-tauri/target/release/bundle/appimage -name 'hdl-schemview_*.AppImage' | head -1)
           test -n "$app" || { echo "::error::no AppImage was produced"; exit 1; }
           chmod +x "$app"
           "$app" --bench --bases golden --out "$RUNNER_TEMP/appimage-bench.md"
@@ -410,10 +410,14 @@ jobs:
       # uploading everything. Flattening also makes SHA256SUMS carry bare
       # basenames matching the downloaded assets, which is the point of shipping
       # it: on an isolated machine, "did this arrive intact" has no other answer.
+      #
+      # Match on our name too: Tauri leaves the tools it downloads for the AppImage
+      # (linuxdeploy-*.AppImage) in the same tree.
       - name: Stage installers + checksums
         run: |
           mkdir -p assets
-          find dist -type f \( -name '*.exe' -o -name '*.AppImage' \
+          find dist -type f -name 'hdl-schemview[-_]*' \
+            \( -name '*.exe' -o -name '*.AppImage' \
             -o -name '*.deb' -o -name '*.rpm' -o -name '*.dmg' \) \
             -exec cp {} assets/ \;
           if [ -z "$(ls -A assets)" ]; then
