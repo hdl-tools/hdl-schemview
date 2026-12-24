@@ -2726,6 +2726,48 @@ fn make_signal_stub(design: &Design, sig: NodeId, side: Side) -> Option<SchNode>
     })
 }
 
+/// A box that the model also names as a signal, in place of a net at its output: what
+/// reads a gate or a whole memory has its edge to the box itself (#412).
+fn is_box_and_signal(design: &Design, id: NodeId) -> bool {
+    is_gate(design, id) || is_kind(design, id, NodeKind::Memory)
+}
+
+/// The signals on the pins of `bx`, where a walk goes on from it.
+///
+/// Never one the scope graph draws inline. `child_boxes` makes no box for those, so the
+/// next hop finds nothing on the far side and the one-sided anchor heuristic
+/// re-materializes them as phantom one-pin boxes duplicating the decoration already drawn
+/// (#268). A parameter tie is inline the same way, but only on a gate's own operand edge —
+/// elsewhere a `Param` is an ordinary signal. An inverter drawn as a bubble stands on the
+/// pin of its operand.
+fn box_signals(design: &Design, bx: NodeId, projection: Projection) -> Vec<NodeId> {
+    let gate_level = projection == Projection::GateLevel;
+    let signal = |e: EdgeView<'_>| {
+        if e.port != bx {
+            // A reader of the box is not on its pins: the box is, with its output.
+            return if is_box_and_signal(design, bx) {
+                bx
+            } else {
+                e.port
+            };
+        }
+        if gate_level && is_gate(design, bx) {
+            return fold_inverter(design, e.endpoint).0;
+        }
+        e.endpoint
+    };
+    let inline = |e: EdgeView<'_>, s: NodeId| {
+        let tie = gate_level && is_gate(design, e.port) && is_kind(design, s, NodeKind::Param);
+        tie || is_drawn_inline(design, s, projection)
+    };
+    let edges = design.edges_of(bx).into_iter();
+    edges
+        .map(|e| (e, signal(e)))
+        .filter(|&(e, s)| !inline(e, s))
+        .map(|(_, s)| s)
+        .collect()
+}
+
 /// Stand up a one-pin anchor for a signal no box on canvas owns, and return the
 /// pin to wire to (#286).
 ///
@@ -3074,8 +3116,6 @@ pub fn trace_graph(
     // signal" and is indistinguishable from a failed lookup — the silent discard
     // ADR 0003 forbids, and what a fan-in on any undriven input returned (#285).
     let mut seed_anchors: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
-    // Seeds that are themselves boxes, and the scope each lives in (#286).
-    let mut box_seeds: std::collections::HashMap<NodeId, NodeId> = std::collections::HashMap::new();
 
     for step in steps {
         // Is the seed a *box* rather than a signal? Asked of `cone_box_of`, so
@@ -3097,7 +3137,6 @@ pub fn trace_graph(
         // is still walked — `visited` gates only what the *next* hop picks up.
         let mut frontier = match seed_box {
             Some((bx, scope)) => {
-                box_seeds.insert(bx, scope);
                 // Emitted up front, because a box seed anchors its wires on its
                 // *own* pins — one per operand — rather than on the single stub a
                 // signal converges to. Without it the join has a load and no
@@ -3126,7 +3165,7 @@ pub fn trace_graph(
             seed_anchors.insert(group_of(&mut group_cache, design, s)[0]);
         }
 
-        for _hop in 0..step.depth.max(1) {
+        for hop in 0..step.depth.max(1) {
             let mut next: Vec<NodeId> = Vec::new();
             // Two frontier entries at one path are one signal, so the group is
             // walked once. Per hop rather than per call, because the rule above —
@@ -3155,8 +3194,13 @@ pub fn trace_graph(
                 let is_seed = seed_anchors.contains(&rep);
                 // The scope of a box seed, when this frontier entry is one: its
                 // own pins are the anchors, so each edge is joined pin-to-pin
-                // rather than through a shared stub.
-                let seed_scope = box_seeds.get(&rep).copied();
+                // rather than through a shared stub. Further on, a box is there for
+                // the signal at its output.
+                let seed_scope = seed_box.filter(|_| hop == 0).map(|(_, scope)| scope);
+                let own_box = (seed_scope.is_none() && is_box_and_signal(design, rep))
+                    .then(|| cone_box_of(design, rep, projection, &mut scopes))
+                    .flatten()
+                    .filter(|&(bx, _)| bx == rep);
 
                 let mut drivers: Vec<(NodeId, Option<String>)> = Vec::new();
                 let mut loads: Vec<(NodeId, Option<String>)> = Vec::new();
@@ -3194,6 +3238,11 @@ pub fn trace_graph(
                 let mut cands: Vec<(NodeId, NodeId, u32, EdgeView<'_>, bool)> = Vec::new();
                 for &i in &idx {
                     let e = design.edge(i);
+                    // The pins of the box are not on the signal at its output: to take
+                    // its inputs for drivers would wire them past it (#412).
+                    if own_box.is_some() && e.port == rep {
+                        continue;
+                    }
                     let near = if in_group(e.port) { e.port } else { e.endpoint };
                     let other = if e.port == near { e.endpoint } else { e.port };
                     let followed = follows(e, near, step.dir);
@@ -3206,9 +3255,46 @@ pub fn trace_graph(
                         cands.extend(ends.into_iter().map(|far| (near, far, i, e, true)));
                     }
                 }
-                let total = cands.iter().filter(|(.., f)| *f).count();
+                let mut total = cands.iter().filter(|(.., f)| *f).count();
                 let mut kept = 0usize;
                 let mut dropped: Vec<u32> = Vec::new();
+
+                // What drives it is the box itself. Like any driver, it is drawn when the
+                // direction asks for it, and wired if it is there already.
+                if let Some((bx, scope)) = own_box {
+                    let followed = step.dir != Dir::Out;
+                    if followed && !emitted.contains(&bx) && !stubs.contains(&bx) {
+                        if nodes.len() >= limits.boxes {
+                            let own = idx.iter().find(|&&i| design.edge(i).port == bx);
+                            dropped.extend(own);
+                            total += dropped.len();
+                        } else {
+                            let scope_path = design
+                                .node(scope)
+                                .map(|n| n.path().to_string())
+                                .unwrap_or_else(|| root.clone());
+                            if let Some(node) = cone_box_node(design, bx, &scope_path, &mut pins) {
+                                emitted_pins.extend(node.ports.iter().map(|p| p.id));
+                                nodes.push(node);
+                                emitted.insert(bx);
+                            }
+                        }
+                    }
+                    if emitted.contains(&bx) {
+                        // A memory has no pin for this: its outputs are the nets it drives.
+                        let out = pins.pin(bx, bx);
+                        if emitted_pins.contains(&out) {
+                            sig_pins.push(out);
+                            drivers.push((out, None));
+                        }
+                        if followed {
+                            total += 1;
+                            kept += 1;
+                            let signals = box_signals(design, bx, projection);
+                            next.extend(signals.into_iter().filter(|&s| visited.insert(s)));
+                        }
+                    }
+                }
 
                 // `.max(1)` for the same reason as `depth` above: a zero budget would
                 // drop every candidate on every signal, and the graph would come back
@@ -3413,20 +3499,9 @@ pub fn trace_graph(
                             }
                         }
                     }
-                    // Next hop: this box's other signals — but never one the scope
-                    // graph draws inline. `child_boxes` makes no box for those, so
-                    // the next hop finds nothing on the far side and the one-sided
-                    // anchor heuristic re-materializes them as phantom one-pin boxes
-                    // duplicating the decoration already drawn (#268). A parameter
-                    // tie is inline the same way, but only on a gate's own operand
-                    // edge — elsewhere a `Param` is an ordinary signal.
-                    for be in design.edges_of(bx) {
-                        let bsig = if be.port == bx { be.endpoint } else { be.port };
-                        let inline = is_drawn_inline(design, bsig, projection)
-                            || (projection == Projection::GateLevel
-                                && is_gate(design, be.port)
-                                && is_kind(design, bsig, NodeKind::Param));
-                        if !in_group(bsig) && !inline && visited.insert(bsig) {
+                    // Next hop: this box's other signals.
+                    for bsig in box_signals(design, bx, projection) {
+                        if !in_group(bsig) && visited.insert(bsig) {
                             next.push(bsig);
                         }
                     }
@@ -3457,6 +3532,7 @@ pub fn trace_graph(
                     && !members.iter().any(|m| emitted.contains(m))
                     && !is_drawn_inline(design, rep, projection)
                     && !is_gate(design, rep)
+                    && own_box.is_none()
                 {
                     let stub_side = if drivers.is_empty() {
                         Side::East
