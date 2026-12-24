@@ -147,8 +147,8 @@ Download the build for your system from the
 | Other Linux (x64) | `*_amd64.AppImage` |
 | macOS (Apple silicon) | `*_aarch64.dmg` (built in CI, not yet tested on a real Mac) |
 
-> **On Linux**, v0.3.0 needs glibc 2.35 or later (Ubuntu 22.04 or newer) and installs the
-> command `hdl-schemview`. The older v0.2.0 needs glibc 2.39, and its `.deb` and `.rpm` call
+> **On Linux**, v0.3.0 and later need glibc 2.35 or later (Ubuntu 22.04 or newer) and install
+> the command `hdl-schemview`. The older v0.2.0 needs glibc 2.39, and its `.deb` and `.rpm` call
 > the command `hdl-schemview-app`.
 
 To load RTL straight from a filelist, the app also needs the elaboration harness, which
