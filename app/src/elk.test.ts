@@ -1846,3 +1846,79 @@ describe("affordance margins", () => {
     expect(side(margins(gate, true), "left")).toBeGreaterThan(withConstOnly);
   });
 });
+
+describe("a wire through an instance (#403)", () => {
+  // `k0` with a wire from `source` to `target`, and optionally a box behind its wall.
+  const k0 = (source: number, target: number, child = false): SchematicGraph => ({
+    root: "t",
+    nodes: [
+      {
+        id: 1,
+        kind: "Instance",
+        label: "k0",
+        module: "k",
+        path: "t.k0",
+        expandable: true,
+        ports: [
+          { id: 10, name: "a", side: "west", path: "t.k0.a" },
+          { id: 11, name: "b", side: "west", path: "t.k0.b" },
+          { id: 12, name: "y", side: "east", path: "t.k0.y" },
+        ],
+      },
+      ...(child
+        ? [
+            {
+              id: 2,
+              kind: "And" as const,
+              label: "and",
+              path: "t.k0.$and1",
+              expandable: false,
+              parent: 1,
+              ports: [
+                { id: 20, name: "a", side: "west" as const, path: "t.k0.b" },
+                { id: 21, name: "y", side: "east" as const, path: "t.k0.z" },
+              ],
+            },
+          ]
+        : []),
+    ],
+    edges: [
+      { id: 0, source, target, net: "y" },
+      ...(child ? [{ id: 1, source: 11, target: 20, net: "b" }] : []),
+    ],
+  });
+  /** Whether every point of the first wire is on or within the walls of `k0`. */
+  const staysInside = async (g: SchematicGraph) => {
+    const laid: any = await layout(g);
+    const box = laid.children[0];
+    const wire = laid.edges.find((e: any) => e.id === "e0");
+    const o = wire.container === "n1" ? box : { x: 0, y: 0 };
+    const pts = wire.sections.flatMap((s: any) => [s.startPoint, ...(s.bendPoints ?? []), s.endPoint]);
+    return pts.every(
+      (p: Pt) =>
+        p.x + o.x >= box.x - 0.5 &&
+        p.x + o.x <= box.x + box.width + 0.5 &&
+        p.y + o.y >= box.y - 0.5 &&
+        p.y + o.y <= box.y + box.height + 0.5,
+    );
+  };
+
+  it("runs inside it, whether or not boxes are drawn there", async () => {
+    expect(await staysInside(k0(10, 12))).toBe(true);
+    expect(await staysInside(k0(10, 12, true))).toBe(true);
+  });
+
+  it("opens an instance that holds nothing else, at no less than its closed size", async () => {
+    const closed = toElk(k0(12, 10)).children[0];
+    const box: any = ((await layout(k0(10, 12))) as any).children[0];
+    expect(box.open).toBe(true);
+    expect(box.width).toBeGreaterThanOrEqual(closed.width);
+    expect(box.height).toBeGreaterThanOrEqual(closed.height);
+  });
+
+  it("runs outside when an output feeds an input back", async () => {
+    expect(toElk(k0(12, 10)).children[0].open).toBeUndefined();
+    expect(await staysInside(k0(12, 10))).toBe(false);
+    expect(await staysInside(k0(12, 10, true))).toBe(false);
+  });
+});

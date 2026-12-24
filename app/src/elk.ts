@@ -44,12 +44,15 @@ export interface ElkChild {
    * `width`/`height` computed for the opaque form are advisory once this is set.
    */
   children?: ElkChild[];
+  /** Drawn open: it holds boxes, or a wire that runs through it (#403). */
+  open?: true;
 }
 export interface ElkEdge {
   id: string;
   sources: string[];
   targets: string[];
   labels?: ElkLabel[];
+  layoutOptions?: Record<string, string>;
 }
 export interface ElkGraph {
   id: string;
@@ -616,6 +619,8 @@ export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
   const flat: ElkChild[] = graph.nodes.map((n): ElkChild =>
     withAffordanceMargins(sizeChild(n), n, opts.affordances === true),
   );
+  const through = wiresThrough(graph);
+  const crossed = new Set(through.values());
   const children = nest(flat, graph);
   const nested = children.length !== flat.length;
 
@@ -756,12 +761,23 @@ export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
    *
    * The top padding is the label band. `H_LEFT V_TOP INSIDE` puts the instance
    * path at the top edge rather than centring it over the contents.
+   *
+   * With only a wire inside, there is no child to be sized from, and the closed
+   * size is the smallest that has room for the pin labels.
    */
   function asContainer(child: ElkChild): ElkChild {
     return {
       ...child,
+      open: true,
       layoutOptions: {
         ...child.layoutOptions,
+        ...(crossed.has(child.id)
+          ? {
+              "elk.insideSelfLoops.activate": "true",
+              "elk.nodeSize.constraints": "MINIMUM_SIZE",
+              "elk.nodeSize.minimum": `(${child.width}, ${child.height})`,
+            }
+          : {}),
         "elk.portConstraints": "FIXED_SIDE",
         "elk.padding": `[top=${CONTAINER_LABEL_H + CONTAINER_PAD},left=${CONTAINER_PAD},bottom=${CONTAINER_PAD},right=${CONTAINER_PAD}]`,
         "elk.nodeLabels.placement": "H_LEFT V_TOP INSIDE",
@@ -781,7 +797,7 @@ export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
    */
   function nest(all: ElkChild[], g: SchematicGraph): ElkChild[] {
     const byId = new Map(all.map((c) => [c.id, c]));
-    const isContainer = new Set<string>();
+    const isContainer = new Set(crossed);
     for (const n of g.nodes) {
       if (n.parent !== undefined && byId.has(nodeId(n.parent))) {
         isContainer.add(nodeId(n.parent));
@@ -841,6 +857,7 @@ export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
         targets: [endpoint(e.target)],
         // Give ELK the net label so it reserves space and returns a placement.
         labels: text ? [{ text, width: text.length * 5.5, height: 11 }] : undefined,
+        ...(through.has(e.id) ? { layoutOptions: { "elk.insideSelfLoops.yo": "true" } } : {}),
       };
     });
 
@@ -875,6 +892,31 @@ export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
     children,
     edges,
   };
+}
+
+/**
+ * The wires that run through one instance, from pin to pin of its wall, with the
+ * ELK id of that instance (#403).
+ *
+ * ELK routes a wire between two pins of one box around the outside. That is right
+ * for an output fed back to an input, and only that runs from east to west: for any
+ * other pair the logic between the pins is inside, so the wire is too.
+ */
+function wiresThrough(graph: SchematicGraph): Map<number, string> {
+  const pins = new Map<number, { box: number; east: boolean }>();
+  for (const n of graph.nodes) {
+    if (n.kind !== "Instance") continue;
+    for (const p of n.ports) pins.set(p.id, { box: n.id, east: p.side === "east" });
+  }
+  const through = new Map<number, string>();
+  for (const e of graph.edges) {
+    const from = pins.get(e.source);
+    const to = pins.get(e.target);
+    if (from && from.box === to?.box && (!from.east || to.east)) {
+      through.set(e.id, nodeId(from.box));
+    }
+  }
+  return through;
 }
 
 // --- #117: bundle trunk wires ------------------------------------------------

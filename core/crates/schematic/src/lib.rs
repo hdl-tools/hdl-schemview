@@ -305,9 +305,8 @@ fn child_boxes(design: &Design, scope: NodeId, projection: Projection) -> Vec<No
                 // blocks stay opaque at both levels — decomposing their input cloud
                 // is a deferrable later slice (ADR 0005).
                 Some(NodeKind::Comb) | Some(NodeKind::Latch) | Some(NodeKind::Assign) => {
-                    let gates = gate_children(design, c);
-                    if projection == Projection::GateLevel && !gates.is_empty() {
-                        out.extend(gates);
+                    if is_dissolved(design, c, projection) {
+                        out.extend(gate_children(design, c));
                     } else {
                         out.push(c);
                     }
@@ -320,20 +319,28 @@ fn child_boxes(design: &Design, scope: NodeId, projection: Projection) -> Vec<No
     out
 }
 
+/// Whether [`child_boxes`] draws the gates of `block` in its place.
+///
+/// Answered from the block alone. A trace asks it for every edge of a net, before its
+/// fan-out cap applies, so it must not build the boxes of the scope around the block.
+fn is_dissolved(design: &Design, block: NodeId, projection: Projection) -> bool {
+    projection == Projection::GateLevel
+        && matches!(
+            design.node(block).map(|n| n.kind()),
+            Some(NodeKind::Comb | NodeKind::Latch | NodeKind::Assign)
+        )
+        && gate_children(design, block).next().is_some()
+}
+
 /// The gate-level primitives (#157) that are flat children of a logic block — the
 /// boxes a `GateLevel` projection surfaces when it dissolves the block.
-fn gate_children(design: &Design, block: NodeId) -> Vec<NodeId> {
-    design
-        .node(block)
-        .map(|n| {
-            n.children()
-                .iter()
-                // A single-fanout `~operand` inverter is folded into a bubble on its
-                // consumer's pin (#157), so it is not drawn as its own box.
-                .filter(|&c| is_gate(design, c) && !is_foldable_not(design, c))
-                .collect()
-        })
-        .unwrap_or_default()
+fn gate_children(design: &Design, block: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    let children = design.node(block).into_iter();
+    children
+        .flat_map(|n| n.children().iter())
+        // A single-fanout `~operand` inverter is folded into a bubble on its
+        // consumer's pin (#157), so it is not drawn as its own box.
+        .filter(|&c| is_gate(design, c) && !is_foldable_not(design, c))
 }
 
 /// A bare interface *instance* (a signal bundle) that carries `modport` views —
@@ -3007,9 +3014,7 @@ pub fn trace_graph(
                     let followed = follows(e, near, step.dir);
                     // A block the scope graph dissolves is no place to stop: its gates
                     // go on from here, and what they leave out is wired across it.
-                    let dissolved = is_logic_box(design, other)
-                        && cone_box_of(design, other, projection, &mut scopes).is_none();
-                    if !dissolved {
+                    if !is_dissolved(design, other, projection) {
                         cands.push((near, other, e, followed));
                     } else if followed {
                         let ends = left_out_by_gates(design, other, e);

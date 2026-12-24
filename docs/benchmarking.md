@@ -430,6 +430,13 @@ Two caveats worth keeping:
   direction filter is side-blind; see below), so the box counts are not two measurements of one
   quantity. The comparison that matters is cost-to-usable-answer.
 
+**#330 made this row slow, and #403 undid that.** From 2026-12-22 to 2026-12-24, v0.3.0 included,
+`cone_with` took 42–69 ms at 1M where the commit before took 3.7–5.1 ms (three runs each on a
+4-core Linux cloud VM). For every edge of the net, before the fan-out cap applied, the walk built
+the list of boxes around it. It now asks the block alone: 4.3–4.6 ms, with the same 199 boxes.
+`golden` did not change (2.2–2.5 ms), because its nets are small, so check this row at 1M after a
+change to the walk.
+
 #### Fixture note: the synthetic clock edge direction
 
 The generator used to wire every flop as a **driver** of `clk` (`b.edge(ff, clock_net,
