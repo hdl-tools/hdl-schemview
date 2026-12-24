@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
+use svxprobe_model::line_starts;
 
 use crate::pick_source_path;
 
@@ -130,23 +131,6 @@ impl SourceText {
         let wide = self.surplus.partition_point(|&(end, _)| end <= offset);
         offset - wide.checked_sub(1).map_or(0, |i| self.surplus[i].1)
     }
-}
-
-/// Where the lines start, by slang's rule for what ends one, which the model's line
-/// numbers follow: CRLF, LFCR, LF or CR, and nothing else that Unicode calls a line end.
-/// `splitLines` in `app/src/source.ts` has to split the text the same way.
-fn line_starts(bytes: &[u8]) -> Vec<usize> {
-    let mut starts = vec![0];
-    let mut at = 0;
-    while let Some(n) = bytes[at..].iter().position(|b| matches!(b, b'\r' | b'\n')) {
-        at += n;
-        at += match bytes[at..] {
-            [b'\r', b'\n', ..] | [b'\n', b'\r', ..] => 2,
-            _ => 1,
-        };
-        starts.push(at);
-    }
-    starts
 }
 
 /// [`SourceText::surplus`]. A part of a character that is not UTF-8 is one U+FFFD.
