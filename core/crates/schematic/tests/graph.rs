@@ -3688,6 +3688,16 @@ fn end_pin(proj: Projection, expr: &'static str) -> &'static str {
 
 #[test]
 fn a_trace_crosses_a_dissolved_block_where_its_gates_do_not() {
+    crosses_a_dissolved_block("");
+}
+
+#[test]
+fn a_trace_crosses_a_dissolved_block_inside_an_instance() {
+    crosses_a_dissolved_block("t.");
+}
+
+/// `top` is the path prefix of the module: empty when it is the design top itself.
+fn crosses_a_dissolved_block(top: &str) {
     // What the harness emits with `--gate-level` for
     //
     //   always_comb begin y = a; z = d[0] & en; end
@@ -3717,36 +3727,54 @@ fn a_trace_crosses_a_dissolved_block_where_its_gates_do_not() {
         (18, 2, "in"), (18, 6, "in"), (18, 12, "out"),
         (19, 2, "in"), (19, 6, "in"), (19, 15, "out"),
     ];
-    let d = design_of(&nodes, &edges);
-    let trace = |path: &str, dir| {
-        cone_with(
-            &d,
-            id(&d, path),
-            dir,
-            ConeLimits::depth(5),
-            Projection::GateLevel,
+    let paths = nodes.map(|n| format!("{top}{}", n.1));
+    let d = if top.is_empty() {
+        design_of(&nodes, &edges)
+    } else {
+        // The same module as the one instance of a design top `t`, so ids are one higher.
+        let inside = nodes.iter().zip(&paths);
+        let inside = inside.map(|(n, path)| (n.0, &**path, Some(n.2.map_or(0, |p| p + 1)), n.3));
+        let nodes: Vec<_> = [("Instance", "t", None, "")]
+            .into_iter()
+            .chain(inside)
+            .collect();
+        design_of(
+            &nodes,
+            &edges.map(|(port, end, dir)| (port + 1, end + 1, dir)),
         )
     };
-    let (a, idx, y) = (("k.a", "k.a"), ("k.idx", "k.idx"), ("k.y", "k.y"));
-    let (d_, en) = (("k.d", "k.d"), ("k.en", "k.en"));
+    let trace = |path: &str, dir| {
+        let seed = id(&d, &format!("{top}{path}"));
+        let g = cone_with(&d, seed, dir, ConeLimits::depth(5), Projection::GateLevel);
+        let local = |(node, pin): (&str, &str)| {
+            let [node, pin] = [node, pin].map(|p| p.strip_prefix(top).unwrap().to_string());
+            // The ports of an instance are pins on it, those of the top are nodes.
+            [if node == "k" { pin.clone() } else { node }, pin]
+        };
+        let wires = wires_by_path(&g).into_iter().map(|w| w.map(local));
+        wires.collect::<std::collections::BTreeSet<_>>()
+    };
+    let end = |node: &str, pin: &str| [node.to_string(), pin.to_string()];
+    let [a, idx, y, d_, en] = ["k.a", "k.idx", "k.y", "k.d", "k.en"].map(|p| end(p, p));
     let and = "k.$assign17.$and19";
-    let pin = ("k.u", "k.u.a");
+    let pin = end("k.u", "k.u.a");
     assert_eq!(
-        wires_by_path(&trace("k.idx", Dir::Out)),
-        std::collections::BTreeSet::from([[idx, pin]])
+        trace("k.idx", Dir::Out),
+        std::collections::BTreeSet::from([[idx.clone(), pin.clone()]])
     );
     // `d` and `en` come in through the gate alone, `idx` beside it.
     assert_eq!(
-        wires_by_path(&trace("k.u.a", Dir::In)),
+        trace("k.u.a", Dir::In),
         std::collections::BTreeSet::from([
-            [idx, pin],
-            [d_, (and, "k.d")],
-            [en, (and, "k.en")],
-            [(and, and), pin],
+            [idx, pin.clone()],
+            [d_, end(and, "k.d")],
+            [en, end(and, "k.en")],
+            [end(and, and), pin],
         ])
     );
-    assert!(wires_by_path(&trace("k.y", Dir::In)).contains(&[a, y]));
-    assert!(wires_by_path(&trace("k.a", Dir::Out)).contains(&[a, y]));
+    let copied = [a, y];
+    assert!(trace("k.y", Dir::In).contains(&copied));
+    assert!(trace("k.a", Dir::Out).contains(&copied));
 }
 
 #[test]

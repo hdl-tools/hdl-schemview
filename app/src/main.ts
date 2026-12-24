@@ -1739,12 +1739,12 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
     const id = Number(String(c.id).slice(1));
     const node = nodeById.get(id);
 
-    // An instance with boxes behind its wall: draw the container, then queue its
+    // An instance with something behind its wall: draw the container, then queue its
     // contents into it. Checked before the kind dispatch, because the container
     // and the opaque `Instance` box are the same object in two states.
-    if (c.children?.length) {
+    if (c.open) {
       const inner = renderContainer(host, c, node, id);
-      for (let i = c.children.length - 1; i >= 0; i--) {
+      for (let i = (c.children?.length ?? 0) - 1; i >= 0; i--) {
         stack.push({ c: c.children[i], host: inner });
       }
       continue;

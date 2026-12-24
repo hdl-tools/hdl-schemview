@@ -221,6 +221,9 @@ they are the selection, and it copies the index's bucket rather than aliasing it
 A `Hierarchy | Trace` segmented control in the schematic `.tab-aux`, wired from both
 `init` and the `initDetached("schematic")` branch.
 
+- **An instance is drawn open** when the trace has boxes inside it, or a wire that runs through
+  it from pin to pin (`wiresThrough` in `elk.ts`, #403). ELK would route that wire around the
+  outside, where it reads as feedback; only an output wired back to an input belongs there.
 - `schemMode` and `traceSteps` are module-level, which **is** per-pane — a pop-out is its
   own webview and so its own JS context. They are deliberately not persisted globally,
   since a restored mode with no steps is an empty canvas.
