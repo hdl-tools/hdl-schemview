@@ -223,7 +223,7 @@ nix run   github:hdl-tools/hdl-schemview#hdl-schemview-app
 nix build github:hdl-tools/hdl-schemview#hdl-schemview-app   # -> result/bin/hdl-schemview
 ```
 
-Unlike the bundles below, this output **can elaborate RTL out of the box**: the
+Like the bundles below, this output **can elaborate RTL out of the box**: the
 harness is baked into the wrapper via `SVXPROBE_ELABORATE`, so a designlist (`.f`)
 loads with nothing else installed. The trade is closure size — it pulls CPython and
 pyslang — and it is Linux-only, because Tauri's macOS/Windows bundling has no
@@ -255,7 +255,7 @@ supported install, use the bundles below.
 
 The deployment target is an **isolated machine: no network, no toolchain, no
 package manager** (#240, ADR 0009). An engineer copies one artifact across and
-runs it. Elaboration is *not* part of that — see "Getting a design in" below.
+runs it. That includes elaboration, see "Getting a design in" below.
 
 Built artifacts come from a **tagged release** (#248): pushing a `v*` tag publishes
 a draft GitHub Release carrying these bundles plus a `SHA256SUMS` file, so a
@@ -276,8 +276,8 @@ is what proves the declared dependency names are real — the build runner alrea
 has WebKitGTK, so installing there would pass regardless (#260, #261).
 
 The default config deliberately carries **no** WebView2 payload path, so an
-ordinary `npm run tauri build` still works for contributors. The offline Windows
-bundle is an overlay:
+ordinary `npm run tauri build` still works for contributors. The same goes for the
+elaboration harness, which every released bundle carries. Both are overlays:
 
 ```bash
 # One-time: download the "Fixed Version" runtime .cab from
@@ -288,6 +288,10 @@ bundle is an overlay:
 #   tabs-to-spaces filter, not the cab extractor.
 # --config is relative to the CWD (app/), not to src-tauri/ — hence the prefix.
 npm run tauri build -- --config src-tauri/tauri.offline.conf.json --bundles nsis
+
+# The harness, on any system: freeze it (elaborate/README.md), then add the overlay.
+mv ../elaborate/dist/svxprobe-elaborate src-tauri/harness      # gitignored
+npm run tauri build -- --config src-tauri/tauri.harness.conf.json
 ```
 
 In CI that URL is the `WEBVIEW2_CAB_URL` repository variable — pinned on
@@ -306,14 +310,21 @@ xattr -dr com.apple.quarantine /Applications/hdl-schemview.app
 
 ### Getting a design in
 
-Elaboration needs Python + pyslang (`svxprobe-elaborate` on PATH) and is **not
-bundled** yet. A frozen harness that needs no Python builds on all three systems
-(`freeze.yml`), and shipping it in the installers is #277. On a machine without it, the designlist (`.f`) flow reports
-so explicitly and points here. The supported workflow is:
+Load the designlist (`.f`). The released bundles carry the elaboration harness, frozen
+with Python and pyslang (#277), so this needs nothing else on the machine. The app looks for
+a harness in this order:
 
-1. Elaborate on a connected machine: `svxprobe-elaborate --top <top> -f <list.f>
+1. the program that `SVXPROBE_ELABORATE` names,
+2. `svxprobe-elaborate` on `PATH`,
+3. the one in the bundle.
+
+So a harness that you installed yourself replaces the bundled one. An app built from source
+has only the first two, and so have the bundles up to v0.3.1. Without any harness, the app
+says so and points here. A model made on another machine works everywhere:
+
+1. Elaborate on a machine with the harness: `svxprobe-elaborate --top <top> -f <list.f>
    --gate-level --name-refs -o hierarchy.json`
-2. Copy `hierarchy.json` (and any trace) to the isolated machine.
+2. Copy `hierarchy.json` (and any trace) to the other machine.
 3. Set the load mode to **model JSON**, choose the file and press **Load**.
 
 This is already how the #22/#155 benchmark's real-design basis was produced.

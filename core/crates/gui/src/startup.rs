@@ -66,8 +66,8 @@ BENCHMARK (#240):
                         durable. Mutually exclusive with -model.
 
 ENVIRONMENT:
-    SVXPROBE_ELABORATE  path to the elaboration harness, when it is not on PATH
-                        (e.g. elaborate/.venv/Scripts/svxprobe-elaborate.exe)
+    SVXPROBE_ELABORATE  path to the elaboration harness to use, instead of one on
+                        PATH or the one the installers bring along
 
 With no arguments the app opens the normal load form. Long flags accept either
 one dash (-top) or two (--top).";

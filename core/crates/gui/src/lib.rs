@@ -13,8 +13,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 pub mod appimage;
+mod harness;
 mod source;
 pub mod startup;
+pub use harness::{harness_bin, harness_missing_message, HARNESS_ENV};
 use serde::{Deserialize, Serialize};
 pub use source::Source;
 pub use startup::{StartupArgs, StartupError};
@@ -28,55 +30,6 @@ use svxprobe_schematic::{
 pub use svxprobe_schematic::{ConeLimits, Projection, SchematicGraph};
 use svxprobe_wave::{LoadedWave, SignalValues, TraceTimescale};
 use svxprobe_xprobe::{CrossProbe, Resolution, Selection, TraceMatch, WaveTarget};
-
-/// The name the elaboration harness is resolved under, on `PATH`.
-const HARNESS_BIN: &str = "svxprobe-elaborate";
-
-/// Overrides [`HARNESS_BIN`] with an explicit path to the harness executable.
-///
-/// The isolated-machine runbook (`docs/benchmarking.md`) deliberately invokes
-/// `elaborate/.venv/Scripts/svxprobe-elaborate.exe` **by absolute path** so uv
-/// never tries to re-resolve the environment — which a `PATH`-only lookup
-/// cannot express. Needed by the benchmark's designlist mode (#255) on exactly
-/// the machine that mode exists for.
-pub const HARNESS_ENV: &str = "SVXPROBE_ELABORATE";
-
-/// Message shown when [`HARNESS_BIN`] is not on `PATH` (#240, ADR 0009 tier 1).
-///
-/// Elaboration is the one runtime dependency the app does not carry: it needs
-/// Python + pyslang out-of-process. Bundling it is tier 2, gated on a
-/// PyInstaller spike — so on the isolated target machine this state is normal
-/// and permanent, and the message has to name the *other* way to get a design
-/// in (elaborate elsewhere, copy the JSON) rather than only "install this".
-///
-/// Multi-line by design; the status pane renders `\n` (`.log-row` is
-/// `white-space: pre-wrap`).
-pub fn harness_missing_message() -> String {
-    format!(
-        "'{HARNESS_BIN}' was not found on PATH, so a designlist (.f) cannot be elaborated.\n\
-         This build does not bundle the elaboration harness — it needs Python 3.11+ with pyslang.\n\
-         \n\
-         Two ways forward:\n\
-         \x20 1. Install the harness on this machine (see elaborate/README.md), then reload.\n\
-         \x20 2. Elaborate on a connected machine and copy the resulting hierarchy.json here,\n\
-         \x20    then set the load mode to 'model JSON', choose that file and press Load.\n\
-         \n\
-         Option 2 is the supported workflow for an isolated environment; see app/README.md."
-    )
-}
-
-/// The harness executable to spawn: [`HARNESS_ENV`] when set, else [`HARNESS_BIN`].
-///
-/// A bare name is looked up on `PATH`; only a path is relative to the user's directory.
-pub fn harness_bin() -> std::ffi::OsString {
-    let Some(bin) = std::env::var_os(HARNESS_ENV).filter(|p| !p.is_empty()) else {
-        return HARNESS_BIN.into();
-    };
-    match appimage::launch_dir() {
-        Some(dir) if Path::new(&bin).components().count() > 1 => Path::new(&dir).join(bin).into(),
-        _ => bin,
-    }
-}
 
 /// Build the harness invocation shared by *every* elaboration path (#255).
 ///
@@ -101,6 +54,13 @@ fn harness_command(
     );
     let mut cmd = std::process::Command::new(harness_bin());
     appimage::restore_env(&mut cmd);
+    // The harness is a console program, and the app has no console to share: without this
+    // Windows opens an empty one for as long as the harness runs.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NO_WINDOW);
+    }
     cmd.arg("--top").arg(top).arg("-f").arg(filelist);
     for dir in incdirs {
         cmd.arg("-I").arg(dir);
@@ -133,13 +93,8 @@ fn harness_command(
     Ok(cmd)
 }
 
-/// Discriminate "not installed" from every other spawn failure.
-///
-/// On the isolated target machine (ADR 0009 tier 1) a missing harness is the
-/// *expected* state, not a fault, and it has a concrete way forward — so it
-/// gets its own actionable message instead of a bare OS error. Windows resolves
-/// `.exe` via PATHEXT, so an unactivated venv lands here too, which is the
-/// common developer case.
+/// Discriminate "no harness" from every other spawn failure: it has ways forward, so it
+/// gets its own message instead of a bare OS error.
 fn harness_spawn_error(e: std::io::Error) -> anyhow::Error {
     if e.kind() == std::io::ErrorKind::NotFound {
         anyhow::anyhow!("{}", harness_missing_message())
@@ -997,9 +952,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        harness_command, harness_missing_message, pick_source_path, HarnessReport, HARNESS_BIN,
-    };
+    use super::{harness_command, pick_source_path, HarnessReport};
     use std::path::{Path, PathBuf};
 
     fn argv(cmd: &std::process::Command) -> Vec<String> {
@@ -1081,32 +1034,6 @@ mod tests {
     #[test]
     fn an_empty_top_is_rejected_before_the_harness_is_spawned() {
         assert!(harness_command("soc.f", "   ", &[], &[]).is_err());
-    }
-
-    // The message is the only guidance a user gets on the isolated machine,
-    // where the failure is expected rather than exceptional. Assert the facts
-    // it must carry so the text cannot silently rot into a bare error string.
-    // Tested as a pure function: CI cannot provide "a machine without pyslang".
-    #[test]
-    fn harness_missing_message_stays_actionable() {
-        let m = harness_missing_message();
-        assert!(m.contains(HARNESS_BIN), "names the binary");
-        assert!(m.contains("PATH"), "says where it is looked up");
-        assert!(m.contains("pyslang"), "names the real dependency");
-        // Both ways forward, not just "install it" — option 2 is the only one
-        // available on a locked-down machine (ADR 0009 tier 1).
-        assert!(m.contains("elaborate/README.md"), "how to install");
-        assert!(m.contains("hierarchy.json"), "the copy-a-model workflow");
-        // The controls it names exist.
-        let html = include_str!("../../../../app/index.html");
-        assert!(m.contains("'model JSON'") && html.contains(">model JSON</option>"));
-        assert!(m.contains("press Load.") && html.contains(">Load</button>"));
-        assert!(
-            m.contains("app/README.md"),
-            "where the workflow is documented"
-        );
-        // Multi-line, which the status pane renders (.log-row is pre-wrap).
-        assert!(m.lines().count() > 4);
     }
 
     // The bug (#204/#205 follow-up): a designlist model records `../../fixtures/x.sv`,

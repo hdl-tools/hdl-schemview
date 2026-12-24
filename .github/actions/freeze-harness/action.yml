@@ -1,0 +1,21 @@
+name: Freeze the elaboration harness
+description: Write elaborate/dist/svxprobe-elaborate/, a folder that runs without a Python.
+
+runs:
+  using: composite
+  steps:
+    - name: Install uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        # A release is built from nothing, as in app.yml.
+        enable-cache: ${{ github.ref_type != 'tag' }}
+    # uv's own Python builds run on old systems. One from the runner would raise the
+    # glibc floor (ADR 0013) and bring the runner's libraries along.
+    - name: Freeze
+      shell: bash
+      working-directory: elaborate
+      run: |
+        uv sync --frozen --group freeze --managed-python --python 3.13
+        uv run --no-sync pyinstaller --noconfirm svxprobe-elaborate.spec
+        du -sh dist/svxprobe-elaborate
+        find dist/svxprobe-elaborate | sort

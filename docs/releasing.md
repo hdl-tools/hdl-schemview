@@ -86,7 +86,7 @@ not suppress this: GitHub does not evaluate path filters for pushes of tags.
 | --- | --- | --- |
 | `checks` | ✅ | All of `ci.yml`: the Rust, matcher and Python checks. A failure **blocks the release**. |
 | `build` | ✅ | `npm test`, `npm run build`, `cargo build --locked` (Ubuntu + Windows). A red test suite **blocks the release**. |
-| `bundle` | ✅ | The real `tauri build` on Ubuntu + Windows + macOS. Windows uses the `tauri.offline.conf.json` overlay, so WebView2 is vendored. Linux additionally installs the `.deb` and `.rpm` in clean containers, runs each headlessly, and validates its desktop entry and icons (#260, #261). |
+| `bundle` | ✅ | The real `tauri build` on Ubuntu + Windows + macOS. Windows uses the `tauri.offline.conf.json` overlay, so WebView2 is vendored. Each system freezes the elaboration harness into its bundles, installs them and loads RTL with it. Linux additionally installs the `.deb` and `.rpm` in clean containers, runs each headlessly, and validates its desktop entry and icons (#260, #261). |
 | `release` | ✅ | Downloads every bundle artifact, stages the installers flat, writes `SHA256SUMS`, checks that the tag still points at the commit that was built, and creates a **draft** release. |
 
 Notes on the `release` job:
@@ -244,15 +244,12 @@ Two consequences worth knowing before cutting a tag:
 and runs the binary, and asserts both that the dev shell's rustc matches
 `rust-toolchain.toml` and that `flake.lock` is committed and current.
 
-## Caveat — a release does not carry a design in
+## Getting it to an isolated machine
 
 Anyone can download a published release. An isolated machine cannot, so someone still has to
-copy the installer across.
-
-Elaboration is **not** in the bundle yet (#277, tier 2 of #240; the trial
-passed, see ADR 0009). Getting a design onto the isolated machine still means
-elaborating a `hierarchy.json` on a connected box and copying it across — see
-`app/README.md` §*Getting a design in*.
+copy the installer across. The bundles carry the elaboration harness (#277), so the RTL and
+its designlist are all that has to follow; see `app/README.md` §*Getting a design in*. `app.yml`
+installs every bundle and loads the `picorv32_soc` designlist through it.
 
 ## Runner time
 

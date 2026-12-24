@@ -10,6 +10,7 @@ __pycache__/
 .ruff_cache/
 elaborate/build/
 elaborate/dist/
+app/src-tauri/harness/
 
 # Fixture build artifacts (traces under */traces/ are committed; build dirs are not)
 fixtures/*/build/

@@ -19,6 +19,8 @@ on:
       - "core/crates/**"
       - core/Cargo.toml
       - rust-toolchain.toml
+      - "elaborate/**" # the bundles carry the harness
+      - ".github/actions/**"
       - ".github/scripts/**"
       - .github/workflows/app.yml
   pull_request:
@@ -27,6 +29,7 @@ on:
       - "core/crates/**"
       - core/Cargo.toml
       - rust-toolchain.toml
+      - ".github/actions/**"
       - ".github/scripts/**"
       - .github/workflows/app.yml
   # `bundle` skips pull_request, so a packaging change can only be proven by
@@ -278,6 +281,12 @@ jobs:
           inner=$(find wv2 -maxdepth 1 -mindepth 1 -type d | head -1)
           mv "$inner" app/src-tauri/webview2-runtime
 
+      # The harness goes into every bundle, so an installed app can elaborate RTL without
+      # Python (#277). `tauri.harness.conf.json` takes it from here.
+      - uses: ./.github/actions/freeze-harness
+      - name: Put the harness where the bundler takes it from
+        run: mv elaborate/dist/svxprobe-elaborate app/src-tauri/harness
+
       # The bundles are named explicitly rather than via `targets: "all"`, so
       # each leg produces exactly the artifacts the release stages — `all` on
       # Linux would also build formats nothing ships or smoke-tests.
@@ -297,14 +306,15 @@ jobs:
           # toolchain, so without this the file carries no provenance at all.
           SVX_BUILD_REV: ${{ github.sha }}
         run: |
+          harness="--config src-tauri/tauri.harness.conf.json"
           case "${{ runner.os }}" in
             # The second `--` hands `--locked` to cargo.
             # --config is resolved relative to the CWD (here app/), not to the
             # tauri dir — so the overlay needs its src-tauri/ prefix or the CLI
             # rejects the flag outright.
-            Windows) npm run tauri build -- --config src-tauri/tauri.offline.conf.json --bundles nsis -- --locked ;;
-            Linux)   npm run tauri build -- --bundles appimage,deb,rpm -- --locked ;;
-            macOS)   npm run tauri build -- --bundles app,dmg -- --locked ;;
+            Windows) npm run tauri build -- $harness --config src-tauri/tauri.offline.conf.json --bundles nsis -- --locked ;;
+            Linux)   npm run tauri build -- $harness --bundles appimage,deb,rpm -- --locked ;;
+            macOS)   npm run tauri build -- $harness --bundles app,dmg -- --locked ;;
           esac
 
       # The whole point of pinning the Linux runner (see the bundle matrix): a
@@ -368,6 +378,32 @@ jobs:
           SVXPROBE_ELABORATE=./harness.py "$app" --bench --bases real \
             -f empty.f -top t -I inc --out harness-bench.md 2>&1 | tee harness.log || true
           grep -qxF "stand-in harness started, -I $PWD/inc" harness.log
+
+      - name: AppImage loads RTL with its own harness
+        if: runner.os == 'Linux'
+        run: |
+          app=$(realpath app/src-tauri/target/release/bundle/appimage/hdl-schemview_*.AppImage)
+          .github/scripts/bundled-harness-smoke.sh "$app"
+
+      - name: Installed app loads RTL with its own harness (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-Item app/src-tauri/target/release/bundle/nsis/hdl-schemview_*-setup.exe
+          $p = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode) { throw "the installer failed: $($p.ExitCode)" }
+          bash .github/scripts/bundled-harness-smoke.sh "$env:LOCALAPPDATA\hdl-schemview\hdl-schemview.exe"
+
+      - name: App from the DMG loads RTL with its own harness (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/dmg" \
+            app/src-tauri/target/release/bundle/dmg/hdl-schemview_*.dmg
+          cp -R "$RUNNER_TEMP/dmg/hdl-schemview.app" "$RUNNER_TEMP/"
+          hdiutil detach "$RUNNER_TEMP/dmg"
+          codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/hdl-schemview.app"
+          .github/scripts/bundled-harness-smoke.sh \
+            "$RUNNER_TEMP/hdl-schemview.app/Contents/MacOS/hdl-schemview"
 
       # The .deb and .rpm are proven the same way and by the same script:
       # installed in a clean container, run headlessly, desktop entry and icons

@@ -1,8 +1,8 @@
 # ADR 0009 — Packaging for isolated environments
 
 - **Status:** Accepted — tier 1 shipped in `v0.1.0` (2026-08-01), pending offline-install
-  verification on real hardware (#240); tier 2 passed its PyInstaller spike (#277,
-  2026-12-24) and is not bundled yet.
+  verification on real hardware (#240); tier 2, the harness in every bundle, done
+  after v0.3.1 (#277).
   Amended 2026-08-17: pyslang builds hermetically under Nix (#280) — evidence for the
   loop-back clause, but not a substitute for the #277 spike
 - **Date:** 2026-07-26
@@ -217,5 +217,8 @@ the plan change:
   `bundle.resources`.
 - **It is smaller than the 50–100 MB assumed above.**
 
-What the spike does not show: that the folder survives each installer format, above all the
-AppImage, or how macOS treats it in a downloaded app. Those belong to the bundling step.
+**Bundled the same day.** `tauri.harness.conf.json` adds the folder to every installer, and
+the app uses it when `SVXPROBE_ELABORATE` is not set and no harness is on `PATH`. `app.yml`
+installs the NSIS, AppImage, `.deb`, `.rpm` and `.dmg` builds and loads the `picorv32_soc`
+designlist through each. This tells nothing about a downloaded app on a real Mac, where
+Gatekeeper has its say; macOS stays unverified end-to-end.
