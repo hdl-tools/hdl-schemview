@@ -118,16 +118,17 @@ force-pushes to `main` and its deletion. Nobody can bypass it, admins included.
 Freezes the harness with PyInstaller on Ubuntu, Windows and macOS (#277, ADR 0009). Each
 build has to reproduce the golden byte for byte and pass the app's harness tests after the
 Python it was built from is taken away. On Linux and Windows it also runs in clean
-containers. The app does not use the result yet; it is kept for 7 days as an artifact.
+containers. `app.yml`'s `bundle` job freezes it the same way, through the
+`freeze-harness` action, and puts it into every installer.
 
-### `app.yml` — when `app/`, `core/crates/`, `core/Cargo.toml` or `.github/scripts/` change
+### `app.yml` — when `app/`, `core/crates/`, `core/Cargo.toml`, `.github/scripts/` or `.github/actions/` change
 
 Four jobs:
 
 | Job | Runs | Notes |
 | --- | --- | --- |
 | `build` | Ubuntu + Windows | `npm test` + `npm run build` + `cargo build` — the fast PR signal. The command tests (`cargo test --lib`) run on Ubuntu only |
-| `bundle` | Ubuntu + Windows + macOS | A real `tauri build`, uploading each artifact. `cargo build` never exercises the bundler, so NSIS/AppImage/`.app` breakage would otherwise surface only at release |
+| `bundle` | Ubuntu + Windows + macOS | A real `tauri build`, uploading each artifact. `cargo build` never exercises the bundler, so NSIS/AppImage/`.app` breakage would otherwise surface only at release. Each installed app then loads RTL with the harness it carries |
 | `checks` | on a `v*` **tag** push only | All of `ci.yml`, called as a workflow |
 | `release` | on a `v*` **tag** push only | `needs: [checks, build, bundle]`, so a red check, a red test suite or one failed OS leg blocks it — no partial releases |
 

@@ -12,7 +12,7 @@ this doc is about getting a working install, not a working dev loop.
 | `libc.so.6: version 'GLIBC_2.39' not found` (or any `GLIBC_2.x`) | The release was linked against a newer glibc than your host has. glibc is backward- but not forward-compatible, so the loader refuses it outright. Released Linux bundles target **glibc ≥ 2.35** (Ubuntu 22.04, Debian 12, RHEL 9) — see [ADR 0013](decisions/0013-glibc-floor-of-linux-artifacts.md). Below that floor, build locally. |
 | Your distro is older than the floor, or not Debian/Fedora-shaped | The `.deb`/`.rpm` declare WebKitGTK by package name; the AppImage needs FUSE. Building locally sidesteps both. |
 | No artifact for your platform | Releases cover Windows, Linux x86-64 and macOS. Anything else — Linux aarch64, BSD — is source-only. |
-| The designlist (`.f`) flow reports the harness is missing | Elaboration is not bundled yet (#277, [ADR 0009](decisions/0009-packaging-for-isolated-environments.md)). See [Getting the harness](#getting-the-harness). |
+| The designlist (`.f`) flow reports the harness is missing | The released bundles from v0.4.0 on carry the harness (#277); older ones and an app built from source do not. See [Getting the harness](#getting-the-harness). |
 
 Check your own glibc first — this is the number that matters:
 
@@ -140,7 +140,9 @@ everything except the windowed views.
 ## Getting the harness
 
 Elaboration (`.f` → `hierarchy.json`) runs through `svxprobe-elaborate`, a Python/pyslang
-tool the app looks up via `SVXPROBE_ELABORATE`, then `PATH`. Path A bakes it in. Otherwise:
+tool the app looks up via `SVXPROBE_ELABORATE`, then `PATH`, then in its own bundle. Path A
+bakes it in, and [`app/README.md`](../app/README.md#distribution--offline-install) shows how to
+put it in a bundle. Otherwise:
 
 ```bash
 cd elaborate && uv sync                   # uv is the supported non-Nix path

@@ -151,9 +151,9 @@ Download the build for your system from the
 > the command `hdl-schemview`. The older v0.2.0 needs glibc 2.39, and its `.deb` and `.rpm` call
 > the command `hdl-schemview-app`.
 
-To load RTL straight from a filelist, the app also needs the elaboration harness, which
-these builds do not include. Without it you can still open a `hierarchy.json` made
-elsewhere. [app/README.md](app/README.md) covers launching, the harness and offline use;
+From v0.4.0 on, these builds load RTL straight from a filelist with nothing else installed.
+v0.3.1 and older also need the elaboration harness for that; without it they still open a
+`hierarchy.json` made elsewhere. [app/README.md](app/README.md) covers launching, the harness and offline use;
 if none of these files suit your machine, see
 [docs/building-from-source.md](docs/building-from-source.md).
 

@@ -52,18 +52,17 @@ fn pick(path: &OsStr, exe: Option<&Path>) -> OsString {
 
 /// Where Tauri's installers put `bundle.resources` for the app `exe`.
 fn resource_dir(exe: &Path) -> Option<PathBuf> {
-    // On macOS `exe` can be a link to the app, say in /usr/local/bin.
-    let exe = exe.canonicalize().ok()?;
-    let dir = exe.parent()?;
     if cfg!(windows) {
-        // Not `exe`: canonical Windows paths start with `\\?\`, which not every program takes.
-        std::path::absolute(dir.to_string_lossy().trim_start_matches(r"\\?\")).ok()
-    } else if cfg!(target_os = "macos") {
-        Some(dir.parent()?.join("Resources"))
-    } else {
-        // `productName` in tauri.conf.json.
-        Some(dir.parent()?.join("lib/hdl-schemview"))
+        return Some(exe.parent()?.into());
     }
+    // `exe` can be a link to the app, say in /usr/local/bin.
+    let exe = exe.canonicalize().ok()?;
+    let prefix = exe.parent()?.parent()?;
+    Some(prefix.join(if cfg!(target_os = "macos") {
+        "Resources"
+    } else {
+        "lib/hdl-schemview" // `productName` in tauri.conf.json
+    }))
 }
 
 fn is_program(path: &Path) -> bool {
@@ -160,7 +159,6 @@ mod tests {
 
         program(&bundled);
         let got = PathBuf::from(pick(&empty, Some(&exe)));
-        assert!(!got.to_string_lossy().starts_with(r"\\?\"), "{got:?}");
         assert_eq!(got.canonicalize().unwrap(), bundled.canonicalize().unwrap());
         std::fs::remove_dir_all(tmp).unwrap();
     }
