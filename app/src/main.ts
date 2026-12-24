@@ -4155,6 +4155,7 @@ function busWidth({ values: { kind, values } }: WaveTrace): number {
 function moveLaneToGroup(key: number, target: WaveGroup) {
   const found = findLane(key);
   if (!found || found.group === target) return;
+  if (!state.groups.includes(target)) return; // a stale menu's: the lane would be lost
   const [lane] = found.group.waves.splice(found.index, 1);
   target.waves.push(lane);
   renderWaves();
@@ -4239,6 +4240,8 @@ function startLaneDrag(e: DragEvent, key: number, cell: HTMLElement) {
     e.preventDefault();
     return;
   }
+  // A drag sends no click, so an open menu would stay, with the groups the drop replaces.
+  closeContextMenu();
   dragLaneKey = key;
   dragNameCell = cell;
   cell.classList.add("dragging");
@@ -4348,16 +4351,10 @@ async function completeLaneProbeItems(ev: MouseEvent, path: string | undefined) 
     }
   }
   if (gen !== menuGen) return; // closed, or another menu by now
-  const { right } = menu.getBoundingClientRect();
   items.forEach((item, i) => menu.children[i].replaceWith(menuItemEl(item, true)));
   // A reason makes the menu wider, and an open flyout goes beside it.
   placeMenu(menu, ev.clientX, ev.clientY);
-  const grown = menu.getBoundingClientRect().right - right;
-  const flyout = document.getElementById("ctxsubmenu");
-  if (flyout && grown) {
-    const at = flyout.getBoundingClientRect();
-    placeMenu(flyout, at.left + grown, at.top);
-  }
+  placeSubmenu();
 }
 
 // A lane's menu: where its signal is (source / schematic, #321) and how to show it here
@@ -4626,17 +4623,29 @@ function placeMenu(menu: HTMLElement, x: number, y: number) {
     menu.style.top = `${Math.max(0, window.innerHeight - r.height)}px`;
 }
 
-// Open a one-level flyout to the right of `anchor` (flips left if it would overflow).
+// The root item that the open flyout belongs to.
+let submenuAnchor: HTMLElement | null = null;
+
+// Put the open flyout, if any, beside its item: to the right, or to the left if only that
+// side has room. With no room on either it covers the menu, but stays in the window.
+function placeSubmenu() {
+  const sub = document.getElementById("ctxsubmenu");
+  if (!sub || !submenuAnchor) return;
+  const { left, right, top } = submenuAnchor.getBoundingClientRect();
+  placeMenu(sub, right, top);
+  const { width } = sub.getBoundingClientRect();
+  if (right + width > window.innerWidth && left >= width) sub.style.left = `${left - width}px`;
+}
+
+// Open a one-level flyout beside `anchor`.
 function openSubmenu(anchor: HTMLElement, items: MenuItem[]) {
   document.getElementById("ctxsubmenu")?.remove();
   const sub = document.createElement("div");
   sub.id = "ctxsubmenu";
   renderMenuItems(sub, items, false);
   document.body.appendChild(sub);
-  const r = anchor.getBoundingClientRect();
-  placeMenu(sub, r.right, r.top);
-  const sr = sub.getBoundingClientRect();
-  if (sr.right > window.innerWidth) sub.style.left = `${Math.max(0, r.left - sr.width)}px`;
+  submenuAnchor = anchor;
+  placeSubmenu();
 }
 
 function openContextMenu(x: number, y: number, items: MenuItem[]) {
