@@ -17,6 +17,8 @@ use rkyv::with::Skip;
 use rust_lapper::{Interval, Lapper};
 use serde::{Deserialize, Serialize};
 
+mod lines;
+pub use lines::line_starts;
 mod path_index;
 use path_index::PathIndex;
 mod store;

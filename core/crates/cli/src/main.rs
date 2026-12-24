@@ -13,7 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use svxprobe_matcher::{run_match, MatchOptions};
-use svxprobe_model::{Design, NodeKind};
+use svxprobe_model::{line_starts, Design, NodeKind};
 use svxprobe_xprobe::{CrossProbe, Resolution, WaveTarget};
 
 /// Write a line to stdout, ignoring a broken pipe (e.g. when piped to `head`).
@@ -473,16 +473,20 @@ fn resolve_source(design: &Design, spec: &str, src_root: &str) -> Result<(u32, u
     let col: usize = parts.get(2).map(|c| c.parse()).transpose()?.unwrap_or(1);
 
     let full = Path::new(src_root).join(&path);
-    let text = std::fs::read_to_string(&full)
+    let text = std::fs::read(&full)
         .with_context(|| format!("reading source {} (try --src-root)", full.display()))?;
-    let mut offset = 0usize;
-    for (i, l) in text.split_inclusive('\n').enumerate() {
-        if i + 1 == line {
-            return Ok((id, offset + col.saturating_sub(1)));
-        }
-        offset += l.len();
-    }
-    anyhow::bail!("line {line} past end of {}", full.display())
+    let offset = offset_at(&text, line, col)
+        .with_context(|| format!("{} has no line {line}", full.display()))?;
+    Ok((id, offset))
+}
+
+/// The byte offset of a line and a byte column, both 1-based as in the model. The file need
+/// not be UTF-8. A column past the end of the line is the end of the line.
+fn offset_at(text: &[u8], line: usize, col: usize) -> Option<usize> {
+    let start = *line_starts(text).get(line.checked_sub(1)?)?;
+    let rest = &text[start..];
+    let len = rest.iter().position(|b| matches!(b, b'\r' | b'\n'));
+    Some(start + col.saturating_sub(1).min(len.unwrap_or(rest.len())))
 }
 
 /// Parse a `FILE:OFFSET` spec (FILE = path or numeric id).
@@ -535,6 +539,19 @@ fn read_excluded(path: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_place_is_counted_in_bytes_whatever_the_encoding() {
+        let at = |text: &[u8], line, col| offset_at(text, line, col);
+        let latin1 = b"// Andr\xe9\nlogic a;\r\nlogic b;\rlogic c;";
+        assert_eq!(at(latin1, 2, 7), Some(15));
+        assert_eq!(at(latin1, 3, 7), Some(25));
+        assert_eq!(at(latin1, 4, 7), Some(34));
+        assert_eq!(at(latin1, 2, 99), Some(17), "the end of the line");
+        assert_eq!(at(latin1, 4, 99), Some(36), "the end of the file");
+        assert_eq!(at(latin1, 0, 1), None);
+        assert_eq!(at(latin1, 5, 1), None);
+    }
 
     #[test]
     fn a_cone_flag_needs_a_cone() {
