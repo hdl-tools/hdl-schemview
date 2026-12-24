@@ -1,0 +1,121 @@
+name: Frozen harness
+
+# Freezes the elaboration harness, Python and pyslang into one folder on each system
+# (#277, ADR 0009 tier 2) and proves that the folder runs without a Python: the model has
+# to be byte-identical to the committed golden. PyInstaller cannot cross-compile, so each
+# system builds its own.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "elaborate/**"
+      - "fixtures/picorv32_soc/**"
+      - .github/workflows/freeze.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freeze-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  # uv's own Python builds run on old systems. One from the runner would raise the
+  # glibc floor (ADR 0013) and bring the runner's libraries along.
+  UV_PYTHON: "3.13"
+  UV_PYTHON_PREFERENCE: only-managed
+
+jobs:
+  freeze:
+    name: Freeze (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The systems of app.yml's `bundle` job. ubuntu-22.04 sets the glibc floor.
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - name: Freeze
+        working-directory: elaborate
+        run: |
+          uv sync --frozen --group freeze
+          uv run --frozen --group freeze pyinstaller --noconfirm svxprobe-elaborate.spec
+          du -sh dist/svxprobe-elaborate
+          find dist/svxprobe-elaborate -type f | sort
+
+      # The folder has to work on its own, so take away what it was built from: the
+      # environment, uv's Python, and the folder's own place. The space is deliberate.
+      - name: Take the build's Python away
+        run: |
+          python=$(cd elaborate && uv python find --no-project)
+          prefix=$("$python" -c 'import sys; print(sys.base_prefix)')
+          mkdir "frozen harness"
+          mv elaborate/dist/svxprobe-elaborate "frozen harness/"
+          mv elaborate/.venv elaborate/.venv-away
+          mv "$prefix" "$prefix-away"
+          ! "$python" --version 2>/dev/null
+
+      - name: Model is byte-identical to the golden
+        run: |
+          rtl=fixtures/picorv32_soc/rtl
+          time "frozen harness/svxprobe-elaborate/svxprobe-elaborate" --top picorv32_soc \
+            $rtl/picorv32.v $rtl/soc_pkg.sv $rtl/mem_if.sv $rtl/soc_mem.sv $rtl/picorv32_soc.sv \
+            --gate-level --name-refs -o frozen.json
+          cmp frozen.json fixtures/picorv32_soc/golden/hierarchy.json
+
+      # The runner has compilers and runtimes that a user's system may lack.
+      - name: Runs on a clean Linux without Python or network
+        if: runner.os == 'Linux'
+        run: |
+          for image in ubuntu:22.04 debian:12 fedora:latest; do
+            docker pull -q "$image"
+            docker run --rm --network none --read-only -v "$PWD:/w:ro" -w /w "$image" sh -ec '
+              if command -v python3; then echo "not a clean image"; exit 1; fi
+              rtl=fixtures/picorv32_soc/rtl
+              "frozen harness/svxprobe-elaborate/svxprobe-elaborate" --top picorv32_soc \
+                $rtl/picorv32.v $rtl/soc_pkg.sv $rtl/mem_if.sv $rtl/soc_mem.sv $rtl/picorv32_soc.sv \
+                --gate-level --name-refs -o -' > clean.json
+            cmp clean.json fixtures/picorv32_soc/golden/hierarchy.json
+            echo "$image: identical"
+          done
+      - name: Runs on a clean Windows without Python or the Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          @'
+          @echo off
+          python --version 2>nul && exit /b 1
+          if exist C:\Windows\System32\msvcp140.dll exit /b 1
+          "frozen harness\svxprobe-elaborate\svxprobe-elaborate.exe" --top picorv32_soc fixtures/picorv32_soc/rtl/picorv32.v fixtures/picorv32_soc/rtl/soc_pkg.sv fixtures/picorv32_soc/rtl/mem_if.sv fixtures/picorv32_soc/rtl/soc_mem.sv fixtures/picorv32_soc/rtl/picorv32_soc.sv --gate-level --name-refs -o clean.json
+          '@ | Set-Content -Encoding ascii clean.cmd
+          $image = 'mcr.microsoft.com/windows/nanoserver:ltsc2025'
+          docker pull -q $image
+          docker run --rm --network none --user ContainerAdministrator -v "${PWD}:C:\w" -w C:\w $image cmd /c clean.cmd
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          bash -c 'cmp clean.json fixtures/picorv32_soc/golden/hierarchy.json'
+
+      # The app reads the model from the harness's stdout and its messages from stderr.
+      - name: The app's harness tests pass with it
+        working-directory: core
+        env:
+          SVXPROBE_REQUIRE_HARNESS: "1"
+        run: |
+          SVXPROBE_ELABORATE="$(cd "../frozen harness/svxprobe-elaborate" && { pwd -W 2>/dev/null || pwd; })/svxprobe-elaborate" \
+            cargo test -p svxprobe-gui --test session
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: svxprobe-elaborate-${{ matrix.os }}
+          path: frozen harness/
+          retention-days: 7
+          if-no-files-found: error

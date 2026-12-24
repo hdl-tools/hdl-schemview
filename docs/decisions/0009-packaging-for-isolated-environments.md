@@ -1,7 +1,8 @@
 # ADR 0009 — Packaging for isolated environments
 
 - **Status:** Accepted — tier 1 shipped in `v0.1.0` (2026-08-01), pending offline-install
-  verification on real hardware (#240); tier 2 gated on the PyInstaller spike (#277).
+  verification on real hardware (#240); tier 2 passed its PyInstaller spike (#277,
+  2026-12-24) and is not bundled yet.
   Amended 2026-08-17: pyslang builds hermetically under Nix (#280) — evidence for the
   loop-back clause, but not a substitute for the #277 spike
 - **Date:** 2026-07-26
@@ -192,3 +193,29 @@ absent from every wheel ever built and a non-editable `pip install .` produced a
 harness that raised on any validation call. Fixed in #306. This is the ordinary
 value of packaging something — it exercises the install path that day-to-day
 `uv run` never touches.
+
+## Amendment — 2026-12-24: the PyInstaller spike passed (#277)
+
+**Result: yes, on all three systems.** `elaborate/svxprobe-elaborate.spec` freezes the
+harness, and `freeze.yml` checks each build after it has taken the build's Python away and
+moved the result to another folder:
+
+| | Linux (22.04) | Windows | macOS (arm64) |
+| --- | --- | --- | --- |
+| Model of `picorv32_soc` is byte-identical to the golden | yes | yes | yes |
+| The app's `session` tests pass with it | yes | yes | yes |
+| Runs on a clean system without Python or a network | Ubuntu 22.04, Debian 12, Fedora | Nano Server 2025, no Visual C++ runtime | not tested |
+| Size unpacked / zipped | 55 / 18 MB | 34 / 12 MB | 36 / 13 MB |
+
+So tier 2 goes ahead, and native slang bindings (option 4) stay at *later*. Two points of
+the plan change:
+
+- **A folder, not one executable.** A one-file build unpacks itself into the temp folder at
+  every start. Where that folder is mounted `noexec`, which is common on locked-down
+  machines, it does not start at all. It is also slower to start (0.4 s against 0.15 s).
+  `bundle.externalBin` takes single files, so the folder has to ship as
+  `bundle.resources`.
+- **It is smaller than the 50–100 MB assumed above.**
+
+What the spike does not show: that the folder survives each installer format, above all the
+AppImage, or how macOS treats it in a downloaded app. Those belong to the bundling step.

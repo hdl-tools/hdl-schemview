@@ -12,7 +12,7 @@ this doc is about getting a working install, not a working dev loop.
 | `libc.so.6: version 'GLIBC_2.39' not found` (or any `GLIBC_2.x`) | The release was linked against a newer glibc than your host has. glibc is backward- but not forward-compatible, so the loader refuses it outright. Released Linux bundles target **glibc ≥ 2.35** (Ubuntu 22.04, Debian 12, RHEL 9) — see [ADR 0013](decisions/0013-glibc-floor-of-linux-artifacts.md). Below that floor, build locally. |
 | Your distro is older than the floor, or not Debian/Fedora-shaped | The `.deb`/`.rpm` declare WebKitGTK by package name; the AppImage needs FUSE. Building locally sidesteps both. |
 | No artifact for your platform | Releases cover Windows, Linux x86-64 and macOS. Anything else — Linux aarch64, BSD — is source-only. |
-| The designlist (`.f`) flow reports the harness is missing | Elaboration is deliberately not bundled (#277, [ADR 0009](decisions/0009-packaging-for-isolated-environments.md)). See [Getting the harness](#getting-the-harness). |
+| The designlist (`.f`) flow reports the harness is missing | Elaboration is not bundled yet (#277, [ADR 0009](decisions/0009-packaging-for-isolated-environments.md)). See [Getting the harness](#getting-the-harness). |
 
 Check your own glibc first — this is the number that matters:
 

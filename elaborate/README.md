@@ -140,6 +140,13 @@ uv run --project elaborate svxprobe-elaborate --top picorv32_soc \
 See [`docs/fixtures.md`](../docs/fixtures.md) for the fixture policy and the LF
 line-ending requirement (#203).
 
+### Freezing it
+
+`uv run --group freeze pyinstaller --noconfirm svxprobe-elaborate.spec` writes
+`dist/svxprobe-elaborate/`, a folder with the harness, Python and `pyslang`. It runs on a
+machine without Python; set `SVXPROBE_ELABORATE` to the executable in it. `freeze.yml` builds
+and checks it on Linux, Windows and macOS (#277).
+
 ### Source encoding
 
 Lines, columns and offsets in the model are those of the file as it is on disk, in bytes; a
