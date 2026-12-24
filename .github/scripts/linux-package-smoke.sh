@@ -10,7 +10,7 @@
 # is only load-bearing on a machine that does not already have the libraries —
 # which is exactly the machine a user installs on.
 #
-# The two formats are one script because they assert the same four things and
+# The two formats are one script because they assert the same five things and
 # differ only in the package manager's spelling. Keeping them apart invites the
 # drift #246 documents: two collectors over one matrix diverge.
 #
@@ -25,7 +25,9 @@
 #      anything needed at load time but undeclared. The binary links WebKitGTK
 #      as a NEEDED library, so the loader resolves it even though `--bench`
 #      never opens a window.
-#   4. The desktop entry and icons install where a launcher will find them.
+#   4. The app elaborates RTL with the harness in the package, on a machine without
+#      Python (#277).
+#   5. The desktop entry and icons install where a launcher will find them.
 #
 # The launcher is read back out of the payload rather than assumed. It is now
 # `hdl-schemview` — `mainBinaryName` renames the crate binary at bundle time, so
@@ -58,7 +60,7 @@ echo "testing $(basename "$pkg") in $image"
 
 # Read-only mount: the container runs as root, and anything it wrote into the
 # workspace would land root-owned and break the upload-artifact step.
-docker run --rm -i -v "$dir:/pkg:ro" -e FMT="$fmt" "$image" bash -s <<'CONTAINER'
+docker run --rm -i -v "$dir:/pkg:ro" -v "$PWD:/repo:ro" -e FMT="$fmt" "$image" bash -s <<'CONTAINER'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
@@ -113,6 +115,9 @@ test -x "$bin" || { echo "::error::$bin missing after install"; exit 1; }
 "$bin" --bench --bases golden --out /tmp/pkg-bench.md
 grep -q 'Single-shot run' /tmp/pkg-bench.md
 grep -q 'hdl-schemview --bench' /tmp/pkg-bench.md
+
+echo "--- load RTL with the bundled harness ---"
+(cd /repo && .github/scripts/bundled-harness-smoke.sh "$bin")
 
 echo "--- desktop integration ---"
 validator >/dev/null

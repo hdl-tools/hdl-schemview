@@ -10,6 +10,7 @@ on:
     paths: &paths
       - "elaborate/**"
       - "fixtures/picorv32_soc/**"
+      - ".github/actions/freeze-harness/**"
       - .github/workflows/freeze.yml
   pull_request:
     paths: *paths
@@ -21,12 +22,6 @@ permissions:
 concurrency:
   group: freeze-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
-
-env:
-  # uv's own Python builds run on old systems. One from the runner would raise the
-  # glibc floor (ADR 0013) and bring the runner's libraries along.
-  UV_PYTHON: "3.13"
-  UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
   freeze:
@@ -42,29 +37,20 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - name: Freeze
-        working-directory: elaborate
-        run: |
-          uv sync --frozen --group freeze
-          uv run --frozen --group freeze pyinstaller --noconfirm svxprobe-elaborate.spec
-          du -sh dist/svxprobe-elaborate
-          find dist/svxprobe-elaborate -type f | sort
+      - uses: ./.github/actions/freeze-harness
 
       # The folder has to work on its own, so take away what it was built from: the
       # environment, uv's Python, and the folder's own place. The space is deliberate.
       - name: Take the build's Python away
         run: |
-          python=$(cd elaborate && uv python find --no-project)
-          prefix=$("$python" -c 'import sys; print(sys.base_prefix)')
+          python=bin/python
+          [ "$RUNNER_OS" != Windows ] || python=Scripts/python.exe
+          prefix=$("elaborate/.venv/$python" -c 'import sys; print(sys.base_prefix)')
           mkdir "frozen harness"
           mv elaborate/dist/svxprobe-elaborate "frozen harness/"
           mv elaborate/.venv elaborate/.venv-away
           mv "$prefix" "$prefix-away"
-          ! "$python" --version 2>/dev/null
+          ! "elaborate/.venv-away/$python" --version
 
       - name: Model is byte-identical to the golden
         run: |
