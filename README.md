@@ -1,4 +1,6 @@
-<img src="app/src/logo.svg" width="96" align="right" alt="The hdl-schemview logo: a probe line through a line of code, a schematic box and a waveform">
+<div align="center">
+
+<img src="app/src/logo.svg" width="96" alt="The hdl-schemview logo: a probe line through a line of code, a schematic box and a waveform">
 
 # hdl-schemview
 
@@ -7,6 +9,8 @@
 [![CI](https://github.com/hdl-tools/hdl-schemview/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hdl-tools/hdl-schemview/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/hdl-tools/hdl-schemview)](https://github.com/hdl-tools/hdl-schemview/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/hdl-tools/hdl-schemview)](LICENSE)
+
+</div>
 
 ![The desktop app: the bus "valid" signal highlighted in the schematic of a memory module, above a waveform of the same bus](docs/images/schematic-waveform.png)
 
