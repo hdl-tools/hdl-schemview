@@ -249,8 +249,8 @@ and runs the binary, and asserts both that the dev shell's rustc matches
 Anyone can download a published release. An isolated machine cannot, so someone still has to
 copy the installer across.
 
-Elaboration is **not** in the bundle (#277, tier 2 of #240, gated on a
-PyInstaller spike). Getting a design onto the isolated machine still means
+Elaboration is **not** in the bundle yet (#277, tier 2 of #240; the trial
+passed, see ADR 0009). Getting a design onto the isolated machine still means
 elaborating a `hierarchy.json` on a connected box and copying it across — see
 `app/README.md` §*Getting a design in*.
 

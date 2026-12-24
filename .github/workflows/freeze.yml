@@ -81,7 +81,7 @@ jobs:
           for image in ubuntu:22.04 debian:12 fedora:latest; do
             docker pull -q "$image"
             docker run --rm --network none --read-only -v "$PWD:/w:ro" -w /w "$image" sh -ec '
-              ! command -v python3
+              if command -v python3; then echo "not a clean image"; exit 1; fi
               rtl=fixtures/picorv32_soc/rtl
               "frozen harness/svxprobe-elaborate/svxprobe-elaborate" --top picorv32_soc \
                 $rtl/picorv32.v $rtl/soc_pkg.sv $rtl/mem_if.sv $rtl/soc_mem.sv $rtl/picorv32_soc.sv \
@@ -94,8 +94,9 @@ jobs:
         shell: pwsh
         run: |
           @'
-          where python
-          where msvcp140.dll
+          @echo off
+          python --version 2>nul && exit /b 1
+          if exist C:\Windows\System32\msvcp140.dll exit /b 1
           "frozen harness\svxprobe-elaborate\svxprobe-elaborate.exe" --top picorv32_soc fixtures/picorv32_soc/rtl/picorv32.v fixtures/picorv32_soc/rtl/soc_pkg.sv fixtures/picorv32_soc/rtl/mem_if.sv fixtures/picorv32_soc/rtl/soc_mem.sv fixtures/picorv32_soc/rtl/picorv32_soc.sv --gate-level --name-refs -o clean.json
           '@ | Set-Content -Encoding ascii clean.cmd
           $image = 'mcr.microsoft.com/windows/nanoserver:ltsc2025'

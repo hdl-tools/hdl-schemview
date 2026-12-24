@@ -113,6 +113,13 @@ force-pushes to `main` and its deletion. Nobody can bypass it, admins included.
   reports a stale golden.
 - Also gates the lean feature shape: `cargo check -p scale-bench --no-default-features`.
 
+### `freeze.yml` — when `elaborate/` or the `picorv32_soc` fixture change
+
+Freezes the harness with PyInstaller on Ubuntu, Windows and macOS (#277, ADR 0009). Each
+build has to reproduce the golden byte for byte and pass the app's harness tests after the
+Python it was built from is taken away. On Linux and Windows it also runs in clean
+containers. The app does not use the result yet; it is kept for 7 days as an artifact.
+
 ### `app.yml` — when `app/`, `core/crates/`, `core/Cargo.toml` or `.github/scripts/` change
 
 Four jobs:
