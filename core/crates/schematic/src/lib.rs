@@ -2774,6 +2774,187 @@ fn free_net_anchor(
     stubs.contains(&far).then_some(far)
 }
 
+/// The connections of one signal that a limit cut off, and the pins that say so.
+struct Dropped {
+    rep: NodeId,
+    edges: Vec<u32>,
+    pins: Vec<NodeId>,
+}
+
+/// What a walk has put on the canvas.
+struct Drawn<'a> {
+    nodes: &'a [SchNode],
+    stubs: &'a std::collections::HashSet<NodeId>,
+    seeds: &'a std::collections::HashSet<NodeId>,
+    drops: &'a [Dropped],
+}
+
+/// A pin of a drawn box on some signal.
+struct PinEnd {
+    pin: NodeId,
+    select: Option<String>,
+    drives: bool,
+    /// The nodes whose edges put the pin there.
+    of: [NodeId; 2],
+}
+
+/// Wire the boxes on the canvas to the signals on the canvas (#410).
+///
+/// The walk goes through a signal once, so a box it draws later has an open pin on that
+/// signal, which looks as if the two were not connected. This adds wires only: no box, no
+/// pin on an instance, and no signal that has nothing drawn for it yet. An open pin
+/// therefore means that its signal is not on the canvas.
+///
+/// It goes through the pins of the boxes, which the limits bound, and not through the
+/// edges of a signal, of which a clock has any number.
+///
+/// Returns the signals that gained a wire, each with the nodes that are now wired to it.
+#[allow(clippy::too_many_arguments)]
+fn wire_drawn_signals(
+    design: &Design,
+    projection: Projection,
+    root: &str,
+    drawn: Drawn<'_>,
+    group_cache: &mut std::collections::HashMap<NodeId, std::rc::Rc<[NodeId]>>,
+    ties: &mut std::collections::HashMap<NodeId, Option<String>>,
+    pins: &mut PinAlloc,
+    seen_pairs: &mut std::collections::HashSet<(NodeId, NodeId)>,
+    next_edge: &mut u32,
+    edges: &mut Vec<SchEdge>,
+) -> std::collections::HashMap<NodeId, std::collections::HashSet<NodeId>> {
+    let mut wired: std::collections::HashSet<NodeId> =
+        edges.iter().flat_map(|e| [e.source, e.target]).collect();
+    wired.extend(drawn.seeds);
+    let nets: std::collections::HashSet<&str> =
+        edges.iter().filter_map(|e| e.net_path.as_deref()).collect();
+    // A box may be there for its count alone.
+    let counted: std::collections::HashSet<NodeId> =
+        drawn.drops.iter().flat_map(|d| &d.pins).copied().collect();
+    // The walk drops a box without either, so it is not to be brought back here.
+    let shown = |n: &&SchNode| {
+        let shown = |id: NodeId| wired.contains(&id) || counted.contains(&id);
+        !drawn.stubs.contains(&n.id) && (shown(n.id) || n.ports.iter().any(|p| shown(p.id)))
+    };
+    let boxes: Vec<&SchNode> = drawn.nodes.iter().filter(shown).collect();
+    let gates = boxes.iter().filter(|n| is_gate_kind(n.kind));
+    let gates: std::collections::HashSet<NodeId> = gates.map(|n| n.id).collect();
+
+    // The pins on each drawn signal, by its representative, in the order of the boxes.
+    let mut signals: Vec<(NodeId, Option<NodeId>, Vec<PinEnd>)> = Vec::new();
+    let mut at: std::collections::HashMap<NodeId, Option<usize>> = std::collections::HashMap::new();
+    for n in boxes {
+        if n.kind == NodeKind::Interface {
+            continue;
+        }
+        // The edges of an instance are on its ports, of which it shows those with a wire.
+        let instance = n.kind == NodeKind::Instance;
+        let holders: Vec<NodeId> = if instance {
+            let ports = n.ports.iter().map(|p| p.id);
+            ports.filter(|p| wired.contains(p)).collect()
+        } else {
+            vec![n.id]
+        };
+        let gate = is_gate_kind(n.kind);
+        // The value of a constant operand is written on its pin.
+        let free = n.ports.iter().filter(|p| p.constant.is_none());
+        let free: std::collections::HashSet<NodeId> = free.map(|p| p.id).collect();
+        for holder in holders {
+            for e in design.edges_of(holder) {
+                if e.port != holder {
+                    continue;
+                }
+                let far = if gate {
+                    fold_inverter(design, e.endpoint).0
+                } else {
+                    e.endpoint
+                };
+                let drives = e.dir == Dir::Out;
+                let pin = if instance {
+                    holder
+                } else {
+                    pins.pin(n.id, if gate && drives { n.id } else { far })
+                };
+                if !free.contains(&pin) || is_drawn_inline(design, far, projection) {
+                    continue;
+                }
+                let members = group_of(group_cache, design, far);
+                let slot = *at.entry(members[0]).or_insert_with(|| {
+                    // Where the signal itself is on the canvas: its own node, the pin of
+                    // an instance, or the output of a gate.
+                    let named = design.node(far).is_some_and(|s| nets.contains(s.path()));
+                    let (anchor, drawn) = if is_gate(design, far) {
+                        let out = pins.pin(far, far);
+                        let drawn = named || wired.contains(&out);
+                        (gates.contains(&far).then_some(out), drawn)
+                    } else {
+                        let own = members.iter().copied().find(|m| wired.contains(m));
+                        (own, named || own.is_some())
+                    };
+                    drawn.then(|| {
+                        signals.push((members[0], anchor, Vec::new()));
+                        signals.len() - 1
+                    })
+                });
+                if let Some(i) = slot {
+                    signals[i].2.push(PinEnd {
+                        pin,
+                        select: e.select.map(str::to_string),
+                        drives,
+                        of: [holder, e.endpoint],
+                    });
+                }
+            }
+        }
+    }
+    drop(nets);
+
+    let mut late = std::collections::HashMap::new();
+    for (rep, anchor, ends) in signals {
+        let before = edges.len();
+        let tie = ties.entry(rep).or_insert_with(|| net_tie(design, rep));
+        // With its own place on the canvas a signal is wired through it, but the walk may
+        // have wired some pins to each other: those need nothing more.
+        let open = |x: &&PinEnd| {
+            let mut others = ends.iter().filter(|o| o.drives != x.drives).peekable();
+            others.peek().is_none()
+                || others.any(|o| {
+                    let pair = (o.pin.min(x.pin), o.pin.max(x.pin));
+                    let same = o.pin == x.pin
+                        || matches!((&o.select, &x.select), (Some(a), Some(b)) if a != b);
+                    !same && !seen_pairs.contains(&pair)
+                })
+        };
+        let side = |drives: bool| -> Vec<(NodeId, Option<String>)> {
+            let ends = ends.iter().filter(|x| x.drives == drives);
+            let ends = ends.filter(|x| anchor.is_none() || open(x));
+            ends.map(|x| (x.pin, x.select.clone())).collect()
+        };
+        let (drivers, loads) = (side(true), side(false));
+        let mut join = |from: &[(NodeId, Option<String>)], to: &[(NodeId, Option<String>)]| {
+            let net = JoinNet {
+                node: design.node(rep),
+                tie: tie.as_deref(),
+            };
+            join_signal(net, root, from, to, seen_pairs, next_edge, edges);
+        };
+        match anchor {
+            Some(anchor) => {
+                let mid = [(anchor, None)];
+                join(&drivers, &mid);
+                join(&mid, &loads);
+            }
+            None => join(&drivers, &loads),
+        }
+        if edges.len() > before {
+            // Not a pin on other bits of the signal than those that are drawn.
+            wired.extend(edges[before..].iter().flat_map(|e| [e.source, e.target]));
+            let ends = ends.iter().filter(|x| wired.contains(&x.pin));
+            late.insert(rep, ends.flat_map(|x| x.of).collect());
+        }
+    }
+    late
+}
+
 /// The scope a cone's breadcrumb binds to: the nearest enclosing navigable
 /// scope, so `root` is a path `scope_graph` can actually open.
 fn cone_root(design: &Design, seed: NodeId) -> String {
@@ -2880,9 +3061,10 @@ pub fn trace_graph(
     let mut seen_pairs: std::collections::HashSet<(NodeId, NodeId)> =
         std::collections::HashSet::new();
     let mut next_edge = design.edges().len() as u32;
-    let mut truncated = false;
     let mut scopes = ScopeCache::default();
-    let mut more_on: std::collections::HashMap<NodeId, u32> = std::collections::HashMap::new();
+    let mut drops: Vec<Dropped> = Vec::new();
+    let mut ties: std::collections::HashMap<NodeId, Option<String>> =
+        std::collections::HashMap::new();
 
     let mut visited: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
     let mut group_cache: std::collections::HashMap<NodeId, std::rc::Rc<[NodeId]>> =
@@ -2965,7 +3147,10 @@ pub fn trace_graph(
                 // Resolved once for the group (#298), so every wire this hop emits
                 // for the signal — including the two halves of a routed crossing —
                 // states the same value.
-                let tie = net_tie(design, rep);
+                let tie = ties
+                    .entry(rep)
+                    .or_insert_with(|| net_tie(design, rep))
+                    .clone();
                 let crossing = members.len() > 1;
                 let is_seed = seed_anchors.contains(&rep);
                 // The scope of a box seed, when this frontier entry is one: its
@@ -3006,7 +3191,7 @@ pub fn trace_graph(
                 // very pin that was clicked — the answer detached from the
                 // question (#286). Such an edge is wired only to something already
                 // on canvas, so it adds no boxes and grows nothing.
-                let mut cands: Vec<(NodeId, NodeId, EdgeView<'_>, bool)> = Vec::new();
+                let mut cands: Vec<(NodeId, NodeId, u32, EdgeView<'_>, bool)> = Vec::new();
                 for &i in &idx {
                     let e = design.edge(i);
                     let near = if in_group(e.port) { e.port } else { e.endpoint };
@@ -3015,24 +3200,24 @@ pub fn trace_graph(
                     // A block the scope graph dissolves is no place to stop: its gates
                     // go on from here, and what they leave out is wired across it.
                     if !is_dissolved(design, other, projection) {
-                        cands.push((near, other, e, followed));
+                        cands.push((near, other, i, e, followed));
                     } else if followed {
                         let ends = left_out_by_gates(design, other, e);
-                        cands.extend(ends.into_iter().map(|far| (near, far, e, true)));
+                        cands.extend(ends.into_iter().map(|far| (near, far, i, e, true)));
                     }
                 }
                 let total = cands.iter().filter(|(.., f)| *f).count();
                 let mut kept = 0usize;
-                let mut dropped = 0u32;
+                let mut dropped: Vec<u32> = Vec::new();
 
                 // `.max(1)` for the same reason as `depth` above: a zero budget would
                 // drop every candidate on every signal, and the graph would come back
                 // empty with `truncated` set but no pin anywhere to hang a `more`
                 // count on — indistinguishable from "nothing found" in the UI, which
                 // is precisely the silent discard this cap exists to prevent.
-                for (near, other, e, followed) in cands {
+                for (near, other, i, e, followed) in cands {
                     if followed && kept >= step.fanout.unwrap_or(limits.fanout).max(1) {
-                        dropped += 1;
+                        dropped.push(i);
                         continue;
                     }
                     // A connection the direction rejected: wire it only if the far
@@ -3070,8 +3255,7 @@ pub fn trace_graph(
                         // one id on two nodes — which no layout engine can resolve.
                         if !emitted.contains(&bx) && !stubs.contains(&bx) {
                             if nodes.len() >= limits.boxes {
-                                truncated = true;
-                                dropped += 1;
+                                dropped.push(i);
                                 continue;
                             }
                             let scope_path = design
@@ -3308,21 +3492,17 @@ pub fn trace_graph(
                     }
                 }
 
-                if dropped > 0 {
-                    truncated = true;
-                    // Report the remainder where the user can see it: on the
-                    // signal's own anchor when it has one, else on every pin the
-                    // hop did emit for it.
-                    match stub_pin {
-                        Some(p) => *more_on.entry(p).or_default() += dropped,
-                        None => {
-                            for p in &sig_pins {
-                                *more_on.entry(*p).or_default() += dropped;
-                            }
-                        }
-                    }
+                debug_assert!(kept + dropped.len() <= total);
+                if !dropped.is_empty() {
+                    drops.push(Dropped {
+                        rep,
+                        edges: dropped,
+                        // Report the remainder where the user can see it: on the
+                        // signal's own anchor when it has one, else on every pin the
+                        // hop did emit for it.
+                        pins: stub_pin.map_or(sig_pins, |p| vec![p]),
+                    });
                 }
-                debug_assert!(kept + dropped as usize <= total);
 
                 // A box seed already wired every edge pin-to-pin above; crossing
                 // its drivers with its loads here would wire its inputs straight
@@ -3378,6 +3558,48 @@ pub fn trace_graph(
             frontier = next;
             if frontier.is_empty() {
                 break;
+            }
+        }
+    }
+
+    let late = wire_drawn_signals(
+        design,
+        projection,
+        &root,
+        Drawn {
+            nodes: &nodes,
+            stubs: &stubs,
+            seeds: &seed_anchors,
+            drops: &drops,
+        },
+        &mut group_cache,
+        &mut ties,
+        &mut pins,
+        &mut seen_pairs,
+        &mut next_edge,
+        &mut edges,
+    );
+    // What a limit cut off is counted now that every wire is known: a connection that is
+    // on the canvas after all is not one of the "N more".
+    let mut truncated = false;
+    let mut more_on: std::collections::HashMap<NodeId, u32> = std::collections::HashMap::new();
+    for d in &drops {
+        let left = match late.get(&d.rep) {
+            Some(ends) => {
+                // A gate that is not drawn counts as the block that holds it.
+                let drawn = |id: NodeId| ends.contains(&id);
+                let block = |id: NodeId| design.node(id).and_then(|n| n.parent());
+                let ports = d.edges.iter().map(|&i| design.edge(i).port);
+                ports
+                    .filter(|&p| !drawn(p) && !block(p).is_some_and(drawn))
+                    .count()
+            }
+            None => d.edges.len(),
+        } as u32;
+        if left > 0 {
+            truncated = true;
+            for &p in &d.pins {
+                *more_on.entry(p).or_default() += left;
             }
         }
     }
