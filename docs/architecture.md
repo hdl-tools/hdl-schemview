@@ -217,6 +217,10 @@ steps; `cone_with` is one step of it. Key properties:
 - Under `GateLevel` a dissolved block (`is_dissolved`, in any scope) is crossed, not drawn:
   its gates carry the trace, and what they leave out (the variable index of a select, a
   branch that is a bare signal, a call argument) is wired across the block (#330, #403).
+- **An open pin means that its signal is not on the canvas**, or only other bits of it (#410).
+  The walk goes through a signal once, so `wire_drawn_signals` then wires the boxes drawn
+  later. It adds wires only, and takes those off the "N more" count. It goes through the pins
+  of the drawn boxes, never through the loads of a net.
 - `ConeLimits { depth, fanout, boxes }` caps the walk **visibly**, via `SchPort.more` and
   `SchematicGraph.truncated` — never silently. `TraceStep.fanout` overrides the shared
   `fanout` for one step (backing the "N more…" badge) and is deliberately **not** clamped

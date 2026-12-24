@@ -3777,6 +3777,223 @@ fn crosses_a_dissolved_block(top: &str) {
     assert!(trace("k.a", Dir::Out).contains(&copied));
 }
 
+/// `always_comb b = a & e;  always_comb c = a | b;` in a module `m`, itself in `t`.
+fn reconverging_design() -> Design {
+    #[rustfmt::skip]
+    let nodes = [
+        ("Instance", "t", None, ""),
+        ("Instance", "t.m", Some(0), ""), // 1
+        ("Port", "t.m.a", Some(1), "in"), ("Var", "t.m.a", Some(1), ""),
+        ("Port", "t.m.e", Some(1), "in"), ("Var", "t.m.e", Some(1), ""),
+        ("Port", "t.m.c", Some(1), "out"), ("Var", "t.m.c", Some(1), ""),
+        ("Var", "t.m.b", Some(1), ""),
+        ("Comb", "t.m.$comb9", Some(1), ""),
+        ("Comb", "t.m.$comb10", Some(1), ""),
+        ("And", "t.m.$comb9.$and11", Some(9), ""),
+        ("Or", "t.m.$comb10.$or12", Some(10), ""),
+    ];
+    #[rustfmt::skip]
+    let edges = [
+        (9, 3, "in"), (9, 5, "in"), (9, 8, "out"),
+        (10, 3, "in"), (10, 8, "in"), (10, 7, "out"),
+        (11, 3, "in"), (11, 5, "in"), (11, 8, "out"),
+        (12, 3, "in"), (12, 8, "in"), (12, 7, "out"),
+    ];
+    design_of(&nodes, &edges)
+}
+
+#[test]
+fn a_box_drawn_late_is_wired_to_a_signal_drawn_before() {
+    // The block that drives `b` is drawn after the walk has passed `a` (#410).
+    let d = reconverging_design();
+    for (proj, first, second) in [
+        (Projection::ProcessLevel, "t.m.$comb9", "t.m.$comb10"),
+        (
+            Projection::GateLevel,
+            "t.m.$comb9.$and11",
+            "t.m.$comb10.$or12",
+        ),
+    ] {
+        let trace = |depth| {
+            trace_graph(
+                &d,
+                &[step(&d, "t.m.c", Dir::In, depth)],
+                ConeLimits::default(),
+                proj,
+            )
+        };
+        let g = trace(2);
+        let into_first: Vec<_> = wires_by_path(&g)
+            .into_iter()
+            .filter(|[_, to]| to.0 == first)
+            .map(|[from, to]| (from.1, to.1))
+            .collect();
+        // `e` is not on the canvas at this depth: its pin is where the trace can go on.
+        assert_eq!(into_first, [("t.m.a", "t.m.a")], "{proj:?}");
+        assert_eq!(
+            box_paths(&g)
+                .into_iter()
+                .filter(|p| *p == first || *p == second)
+                .count(),
+            2
+        );
+        assert!(!box_paths(&g).contains("t.m.e"));
+        let ids: std::collections::HashSet<u32> = g.edges.iter().map(|e| e.id).collect();
+        assert_eq!(ids.len(), g.edges.len(), "edge ids stay unique");
+    }
+}
+
+#[test]
+fn the_wires_of_a_trace_do_not_depend_on_the_order_of_its_steps() {
+    // In the app every click is a step of one level (#410).
+    let d = reconverging_design();
+    for proj in [Projection::ProcessLevel, Projection::GateLevel] {
+        let trace = |order: [&str; 3]| {
+            let steps = order.map(|s| step(&d, s, Dir::In, 1));
+            trace_graph(&d, &steps, ConeLimits::default(), proj)
+        };
+        let a_first = trace(["t.m.c", "t.m.a", "t.m.b"]);
+        let b_first = trace(["t.m.c", "t.m.b", "t.m.a"]);
+        assert_eq!(wires_by_path(&a_first), wires_by_path(&b_first), "{proj:?}");
+    }
+}
+
+#[test]
+fn a_wire_drawn_after_the_fanout_limit_leaves_its_count() {
+    // `a` has two readers and shows one of them. The other is then drawn for `c` (#410).
+    let d = reconverging_design();
+    let more = |steps: &[TraceStep]| {
+        let limits = ConeLimits::default();
+        let g = trace_graph(&d, steps, limits, Projection::ProcessLevel);
+        let pins = g.nodes.iter().flat_map(|n| &n.ports);
+        (pins.filter_map(|p| p.more).sum::<u32>(), g.truncated)
+    };
+    let a = TraceStep {
+        fanout: Some(1),
+        ..step(&d, "t.m.a", Dir::Out, 1)
+    };
+    let (count, truncated) = more(&[a]);
+    assert!(count > 0 && truncated);
+    assert_eq!(more(&[a, step(&d, "t.m.c", Dir::In, 1)]), (0, false));
+}
+
+#[test]
+fn a_signal_that_is_not_drawn_is_not_wired() {
+    // Both flip-flops are on the canvas for `clk`. That one drives the other is not what
+    // was asked for, and `q` is not drawn, so its pins stay open (#410).
+    let nodes = [
+        ("Instance", "t", None, ""),
+        ("Var", "t.clk", Some(0), ""),
+        ("Var", "t.q", Some(0), ""),
+        ("Var", "t.r", Some(0), ""),
+        ("FF", "t.$ff4", Some(0), ""),
+        ("FF", "t.$ff5", Some(0), ""),
+    ];
+    let edges = [
+        (4, 1, "in"),
+        (4, 2, "out"),
+        (5, 1, "in"),
+        (5, 2, "in"),
+        (5, 3, "out"),
+    ];
+    let d = design_of(&nodes, &edges);
+    let g = cone_with(
+        &d,
+        1,
+        Dir::Out,
+        ConeLimits::depth(1),
+        Projection::ProcessLevel,
+    );
+    let nets: Vec<_> = g.edges.iter().map(|e| e.net_path.as_deref()).collect();
+    assert_eq!(nets, [Some("t.clk"); 2]);
+}
+
+#[test]
+fn an_instance_pin_is_wired_to_the_signal_outside() {
+    // `c = a | m`, where `m` comes out of `u`, and `u` reads `a` through an instance `w`.
+    #[rustfmt::skip]
+    let nodes = [
+        ("Instance", "t", None, ""),
+        ("Var", "t.a", Some(0), ""), ("Var", "t.m", Some(0), ""), ("Var", "t.c", Some(0), ""),
+        ("Assign", "t.$assign4", Some(0), ""),
+        ("Instance", "t.u", Some(0), ""), // 5
+        ("Port", "t.u.p", Some(5), "in"), ("Var", "t.u.p", Some(5), ""),
+        ("Port", "t.u.y", Some(5), "out"), ("Var", "t.u.y", Some(5), ""),
+        ("Instance", "t.u.w", Some(5), ""), // 10
+        ("Port", "t.u.w.i", Some(10), "in"), ("Var", "t.u.w.i", Some(10), ""),
+        ("Port", "t.u.w.o", Some(10), "out"), ("Var", "t.u.w.o", Some(10), ""),
+        ("Assign", "t.u.w.$assign15", Some(10), ""),
+    ];
+    #[rustfmt::skip]
+    let edges = [
+        (4, 1, "in"), (4, 2, "in"), (4, 3, "out"),
+        (6, 1, "in"), (8, 2, "out"),
+        (11, 7, "in"), (13, 9, "out"),
+        (15, 12, "in"), (15, 14, "out"),
+    ];
+    let d = design_of(&nodes, &edges);
+    let mut shown = 0;
+    for depth in 1..8 {
+        let g = cone_with(
+            &d,
+            3,
+            Dir::In,
+            ConeLimits::depth(depth),
+            Projection::ProcessLevel,
+        );
+        let wires = wires_by_path(&g);
+        let inside = [("t.u", "t.u.p"), ("t.u.w", "t.u.w.i")];
+        let outside = [("t.a", "t.a"), ("t.u", "t.u.p")];
+        assert_eq!(
+            wires.contains(&inside),
+            wires.contains(&outside),
+            "depth {depth}"
+        );
+        shown += usize::from(wires.contains(&inside));
+    }
+    assert!(
+        shown > 1,
+        "the pin has to be on the canvas for this to say anything"
+    );
+}
+
+#[test]
+fn no_pin_is_open_when_its_signal_is_drawn() {
+    // On the fixture: a pin without a wire is one whose signal is not on the canvas (#410).
+    let d = design();
+    for seed in [RESETN, VALID, MEM_VALID, CORE_CLK] {
+        for proj in [Projection::ProcessLevel, Projection::GateLevel] {
+            for dir in [Dir::In, Dir::Out, Dir::Inout] {
+                for depth in [1, 2, 3, 4] {
+                    let g = cone_with(&d, id(&d, seed), dir, ConeLimits::depth(depth), proj);
+                    let wired: std::collections::HashSet<NodeId> =
+                        g.edges.iter().flat_map(|e| [e.source, e.target]).collect();
+                    // A wire of some bits says nothing about a pin on others.
+                    let whole = |n: &&str| !n.ends_with(']');
+                    let drawn: std::collections::HashSet<&str> = g
+                        .edges
+                        .iter()
+                        .filter(|e| e.net.as_deref().filter(whole).is_some())
+                        .filter_map(|e| e.net_path.as_deref())
+                        .collect();
+                    let open: Vec<_> = g
+                        .nodes
+                        .iter()
+                        .filter(|n| !matches!(n.kind, NodeKind::Instance | NodeKind::Interface))
+                        .flat_map(|n| n.ports.iter().map(move |p| (&n.path, p)))
+                        .filter(|(_, p)| !wired.contains(&p.id) && drawn.contains(&*p.path))
+                        .map(|(n, p)| (n, &p.path))
+                        .collect();
+                    assert!(
+                        open.is_empty(),
+                        "{seed} {dir:?} {proj:?} depth {depth}: {open:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_trace_through_a_port_expression_draws_the_interface() {
     let d = port_expression_design();
