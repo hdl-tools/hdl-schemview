@@ -3,7 +3,7 @@
 // Per-design state across a load (#325). The bug lived in the wiring — a cache nothing
 // cleared, and fetches that outlive the design they were made for — so this boots the
 // real main.ts against the real index.html, with only the Tauri transport faked.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import html from "../index.html?raw";
 import type { Loaded, NodeRef, ProbeResponse, SignalValues, SourceFile } from "./types";
@@ -1588,6 +1588,40 @@ describe("a signal whose values are no bits (#361)", () => {
   });
 });
 
+describe("dragging a lane while a menu is open (#404)", () => {
+  const dropInEmptyGroup = (lane: number) => {
+    $("wave-list").querySelectorAll(".wave-row-name")[lane].dispatchEvent(new Event("dragstart"));
+    const closed = $("ctxmenu").style.display === "none";
+    const empty = $("wave-list").querySelector(".drop-zone")!;
+    empty.dispatchEvent(new Event("dragover"));
+    empty.dispatchEvent(new Event("drop"));
+    return closed;
+  };
+
+  beforeEach(async () => {
+    useSignals();
+    refs = { "top.a": 5, "top.b": 6 };
+    await load();
+    await pick("top.a");
+    await pick("top.b");
+  });
+
+  it("closes the menu, and keeps the lane that an item of it would have moved", () => {
+    laneMenu(0);
+    menuOpen();
+    const more = [...document.querySelectorAll<HTMLElement>("#ctxmenu .ctx-item")];
+    more.find((i) => i.textContent!.startsWith("Move to group"))!.dispatchEvent(
+      new MouseEvent("mouseenter"),
+    );
+    const toGroup = document.querySelector<HTMLElement>("#ctxsubmenu .ctx-item")!;
+
+    expect(dropInEmptyGroup(1)).toBe(true);
+    expect(document.getElementById("ctxsubmenu")).toBeNull();
+    toGroup.click(); // its group was replaced by the drop
+    expect(laneNames()).toEqual(["top.a", "top.b"]);
+  });
+});
+
 describe("where a lane's signal is (#321)", () => {
   // Two instances of one line of source, as a generate loop makes them.
   const lane = (i: number) => `top.g_lane[${i}].valid`;
@@ -1697,34 +1731,54 @@ describe("where a lane's signal is (#321)", () => {
     expect(document.getElementById("ctxsubmenu")).not.toBeNull(); // still open
   });
 
-  it("keeps the menu in the window, and its flyout beside it, when a reason widens it", async () => {
-    // 100 wide, or 300 with a reason, in a window of 1024; a flyout is 80 wide.
-    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect");
-    rect.mockImplementation(function (this: HTMLElement) {
-      const left = parseFloat(this.style.left) || 0;
-      const width = this.id === "ctxsubmenu" ? 80 : this.textContent!.includes("not in") ? 300 : 100;
-      return { left, right: left + width, width, top: 0, bottom: 10, height: 10 } as DOMRect;
+  describe("with a flyout", () => {
+    // The menu is 100 wide, or 300 with a reason, in a window of 1024.
+    let flyoutWidth: number;
+    let rect: import("vitest").MockInstance;
+    beforeEach(() => {
+      flyoutWidth = 80;
+      rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect");
+      rect.mockImplementation(function (this: HTMLElement) {
+        const panel = this.closest<HTMLElement>("#ctxmenu, #ctxsubmenu") ?? this;
+        const left = parseFloat(panel.style.left) || 0;
+        const reason = panel.textContent!.includes("not in");
+        const width = panel.id === "ctxsubmenu" ? flyoutWidth : reason ? 300 : 100;
+        return { left, right: left + width, width, top: 0, bottom: 10, height: 10 } as DOMRect;
+      });
     });
-    try {
-      for (const [x, menu, flyout] of [[200, 200, 500], [window.innerWidth - 150, 724, 944]]) {
+    afterEach(() => rect.mockRestore());
+
+    const openFlyout = (x: number) => {
+      $("wave-list").querySelector(".wave-row-name")!.dispatchEvent(
+        new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x }),
+      );
+      const more = [...document.querySelectorAll<HTMLElement>("#ctxmenu .ctx-item")];
+      more.find((i) => i.textContent!.startsWith("Move to group"))!.dispatchEvent(
+        new MouseEvent("mouseenter"),
+      );
+    };
+    const lefts = () => [$("ctxmenu"), $("ctxsubmenu")].map((el) => parseFloat(el.style.left));
+
+    it.each([
+      ["to the right of its menu", 200, 80, [200, 300]],
+      ["to the left at the edge of the window", 1000, 80, [924, 844]],
+      ["over its menu, in the window, if neither side has room", 500, 700, [500, 324]],
+    ])("opens it %s", (_, x, width, expected) => {
+      flyoutWidth = width;
+      openFlyout(x);
+      expect(lefts()).toEqual(expected);
+    });
+
+    it("keeps the menu in the window, and the flyout beside it, when a reason widens it", async () => {
+      for (const [x, expected] of [[200, [200, 500]], [window.innerWidth - 150, [724, 644]]] as const) {
         const answer = deferred<ProbeResponse | null>();
         api.probeNode.mockReturnValueOnce(answer.promise);
-        $("wave-list").querySelector(".wave-row-name")!.dispatchEvent(
-          new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x }),
-        );
-        const sub = [...document.querySelectorAll<HTMLElement>("#ctxmenu .ctx-item")];
-        sub.find((i) => i.textContent!.startsWith("Move to group"))!.dispatchEvent(
-          new MouseEvent("mouseenter"),
-        );
-        document.getElementById("ctxsubmenu")!.style.left = `${x + 100}px`; // beside it
+        openFlyout(x);
         answer.resolve(null);
         await flush();
-        expect($("ctxmenu").style.left).toBe(`${menu}px`);
-        expect(document.getElementById("ctxsubmenu")!.style.left).toBe(`${flyout}px`);
+        expect(lefts()).toEqual(expected);
       }
-    } finally {
-      rect.mockRestore();
-    }
+    });
   });
 
   it("leaves a menu alone that is not the one it asked for", async () => {
