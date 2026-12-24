@@ -3541,11 +3541,17 @@ fn design_of(nodes: &[(&str, &str, Option<usize>, &str)], edges: &[(u32, u32, &s
             )
         })
         .collect();
+    let memory: Vec<bool> = nodes.iter().map(|n| n.contains(r#""Memory""#)).collect();
     let edges: Vec<String> = edges
         .iter()
         .enumerate()
         .map(|(i, (port, end, dir))| {
-            format!(r#"{{"id":{i},"port":{port},"endpoint":{end},"dir":"{dir}"}}"#)
+            let role = match (memory[*port as usize], *dir) {
+                (false, _) => "",
+                (true, "out") => r#","mem_port":"dout""#,
+                (true, _) => r#","mem_port":"din""#,
+            };
+            format!(r#"{{"id":{i},"port":{port},"endpoint":{end},"dir":"{dir}"{role}}}"#)
         })
         .collect();
     let doc = format!(
@@ -3992,6 +3998,187 @@ fn no_pin_is_open_when_its_signal_is_drawn() {
             }
         }
     }
+}
+
+/// `y = ((a & b) | c) ^ d`: the model wires each gate straight to the next one (#412).
+fn gate_chain_design() -> Design {
+    #[rustfmt::skip]
+    let nodes = [
+        ("Instance", "t", None, ""),
+        ("Var", "t.a", Some(0), ""), ("Var", "t.b", Some(0), ""),
+        ("Var", "t.c", Some(0), ""), ("Var", "t.d", Some(0), ""),
+        ("Var", "t.y", Some(0), ""),
+        ("Assign", "t.$assign6", Some(0), ""),
+        ("Xor", "t.$assign6.$xor7", Some(6), ""),
+        ("Or", "t.$assign6.$or8", Some(6), ""),
+        ("And", "t.$assign6.$and9", Some(6), ""),
+    ];
+    #[rustfmt::skip]
+    let edges = [
+        (6, 1, "in"), (6, 2, "in"), (6, 3, "in"), (6, 4, "in"), (6, 5, "out"),
+        (7, 4, "in"), (7, 5, "out"), (7, 8, "in"),
+        (8, 3, "in"), (8, 9, "in"),
+        (9, 1, "in"), (9, 2, "in"),
+    ];
+    design_of(&nodes, &edges)
+}
+
+/// The wires of a one-step trace, each as `box > box`, without the common path.
+fn trace_wires(d: &Design, seed: &str, dir: Dir, depth: usize) -> Vec<String> {
+    let limits = ConeLimits::depth(depth);
+    let g = cone_with(d, id(d, seed), dir, limits, Projection::GateLevel);
+    let short = |p: &str| p.rsplit(['.', '$']).next().unwrap_or(p).to_string();
+    wires_by_path(&g)
+        .iter()
+        .map(|w| format!("{} > {}", short(w[0].0), short(w[1].0)))
+        .collect()
+}
+
+#[test]
+fn a_trace_goes_through_a_chain_of_gates_one_gate_a_level() {
+    let d = gate_chain_design();
+    let sorted = |w: &[&str]| -> Vec<String> {
+        let mut w: Vec<String> = w.iter().map(|s| s.to_string()).collect();
+        w.sort();
+        w
+    };
+    let check = |seed: &str, dir: Dir, levels: &[&[&str]]| {
+        let mut want: Vec<&str> = Vec::new();
+        for (i, new) in levels.iter().enumerate() {
+            want.extend(*new);
+            let mut got = trace_wires(&d, seed, dir, i + 1);
+            got.sort();
+            assert_eq!(got, sorted(&want), "{seed} {dir:?} level {}", i + 1);
+        }
+    };
+    let back: [&[&str]; 4] = [
+        &["xor7 > y"],
+        &["d > xor7", "or8 > xor7"],
+        &["c > or8", "and9 > or8"],
+        &["a > and9", "b > and9"],
+    ];
+    check("t.y", Dir::In, &back);
+    // From a gate, the first level is its own inputs.
+    check("t.$assign6.$or8", Dir::In, &back[2..]);
+    // The other inputs of a gate come with the level after it, as with any box.
+    let on: [&[&str]; 4] = [
+        &["a > and9"],
+        &["b > and9", "and9 > or8"],
+        &["c > or8", "or8 > xor7"],
+        &["d > xor7", "xor7 > y"],
+    ];
+    check("t.a", Dir::Out, &on);
+}
+
+#[test]
+fn a_trace_goes_on_through_an_inverted_input() {
+    // `y = a | ~(b & c)`: the inverter is a bubble on the pin of the OR (#412).
+    #[rustfmt::skip]
+    let nodes = [
+        ("Instance", "t", None, ""),
+        ("Var", "t.a", Some(0), ""), ("Var", "t.b", Some(0), ""),
+        ("Var", "t.c", Some(0), ""), ("Var", "t.y", Some(0), ""),
+        ("Assign", "t.$assign5", Some(0), ""),
+        ("Or", "t.$assign5.$or6", Some(5), ""),
+        ("Not", "t.$assign5.$not7", Some(5), ""),
+        ("And", "t.$assign5.$and8", Some(5), ""),
+    ];
+    #[rustfmt::skip]
+    let edges = [
+        (5, 1, "in"), (5, 2, "in"), (5, 3, "in"), (5, 4, "out"),
+        (6, 1, "in"), (6, 4, "out"), (6, 7, "in"),
+        (7, 8, "in"),
+        (8, 2, "in"), (8, 3, "in"),
+    ];
+    let d = design_of(&nodes, &edges);
+    let mut all = vec!["a > or6", "and8 > or6", "b > and8", "c > and8", "or6 > y"];
+    all.sort();
+    for (seed, dir, depth) in [("t.y", Dir::In, 3), ("t.b", Dir::Out, 3)] {
+        let mut got = trace_wires(&d, seed, dir, depth);
+        got.sort();
+        assert_eq!(got, all, "{seed} {dir:?}");
+    }
+}
+
+#[test]
+fn a_trace_does_not_wire_past_a_memory() {
+    // `rd <= m[ra]` and `rc = m[ra] ^ k`: the gate reads the memory itself (#412).
+    #[rustfmt::skip]
+    let nodes = [
+        ("Instance", "t", None, ""),
+        ("Var", "t.ra", Some(0), ""), ("Var", "t.wd", Some(0), ""),
+        ("Var", "t.k", Some(0), ""),
+        ("Var", "t.rd", Some(0), ""), ("Var", "t.rc", Some(0), ""),
+        ("Memory", "t.m", Some(0), ""),
+        ("Assign", "t.$assign7", Some(0), ""),
+        ("Xor", "t.$assign7.$xor8", Some(7), ""),
+    ];
+    #[rustfmt::skip]
+    let edges = [
+        (6, 1, "in"), (6, 2, "in"), (6, 4, "out"), (6, 5, "out"),
+        (7, 3, "in"), (7, 5, "out"),
+        (8, 3, "in"), (8, 5, "out"), (8, 6, "in"),
+    ];
+    let d = design_of(&nodes, &edges);
+    let scope: std::collections::HashSet<String> = ["ra > m", "wd > m", "m > rd", "m > rc"]
+        .into_iter()
+        .chain(["k > xor8", "xor8 > rc"])
+        .map(String::from)
+        .collect();
+    for (seed, dir) in [("t.rd", Dir::In), ("t.wd", Dir::Out), ("t.k", Dir::Inout)] {
+        for depth in 1..=5 {
+            for w in trace_wires(&d, seed, dir, depth) {
+                assert!(scope.contains(&w), "{seed} {dir:?} depth {depth}: {w}");
+            }
+        }
+    }
+    let back = trace_wires(&d, "t.rd", Dir::In, 2);
+    assert!(back.contains(&"wd > m".to_string()), "{back:?}");
+}
+
+#[test]
+fn a_trace_wires_a_gate_only_to_the_signals_on_its_pins() {
+    // On the fixture (#412). A pin has the path of its signal, and the output of a gate
+    // that of the gate.
+    let d = design();
+    let path = |id: NodeId| d.node(id).map(|n| n.path()).unwrap_or_default();
+    let mut drives = std::collections::HashSet::new();
+    let mut blocks: std::collections::HashMap<&str, Vec<&str>> = Default::default();
+    for e in d.edges() {
+        let (port, end) = (path(e.port), path(e.endpoint));
+        if e.dir == Dir::Out {
+            drives.insert((port, end));
+        } else {
+            blocks.entry(end).or_default().push(port);
+        }
+    }
+    let is_gate = |p: &str| p.rsplit('.').nth(1).is_some_and(|b| b.starts_with('$'));
+    // What the gates of a block leave out is wired across the block (#403).
+    let across = |from: &str, to: &str| {
+        let mut blocks = blocks.get(from).into_iter().flatten();
+        blocks.any(|&b| !is_gate(b) && drives.contains(&(b, to)))
+    };
+    let mut seen = 0;
+    for seed in [RESETN, VALID, MEM_VALID, CORE_CLK] {
+        for dir in [Dir::In, Dir::Out, Dir::Inout] {
+            for depth in [2, 3, 4] {
+                let limits = ConeLimits::depth(depth);
+                let g = cone_with(&d, id(&d, seed), dir, limits, Projection::GateLevel);
+                for [(from, out), (to, pin)] in wires_by_path(&g) {
+                    if !is_gate(from) && !is_gate(to) {
+                        continue;
+                    }
+                    seen += 1;
+                    let on = format!("{seed} {dir:?} depth {depth}: {from}[{out}] > {to}[{pin}]");
+                    assert!(!is_gate(from) || from == out, "from an input pin, {on}");
+                    assert!(!is_gate(to) || to != pin, "into an output pin, {on}");
+                    let same = out == pin || drives.contains(&(from, pin));
+                    assert!(same || across(out, pin), "{on}");
+                }
+            }
+        }
+    }
+    assert!(seen > 1000, "{seen} wires on gates");
 }
 
 #[test]

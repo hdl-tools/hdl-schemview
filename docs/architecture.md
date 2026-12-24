@@ -217,6 +217,10 @@ steps; `cone_with` is one step of it. Key properties:
 - Under `GateLevel` a dissolved block (`is_dissolved`, in any scope) is crossed, not drawn:
   its gates carry the trace, and what they leave out (the variable index of a select, a
   branch that is a bare signal, a call argument) is wired across the block (#330, #403).
+- **A gate or a memory is a box and the signal at its output** (#412): the model wires what
+  reads it straight to the box, with no net between. Where the walk reaches one, the box is
+  the driver and only its readers are loads; its own inputs are for the next level. So a
+  chain of gates takes one level per gate.
 - **An open pin means that its signal is not on the canvas**, or only other bits of it (#410).
   The walk goes through a signal once, so `wire_drawn_signals` then wires the boxes drawn
   later. It adds wires only, and takes those off the "N more" count. It goes through the pins
