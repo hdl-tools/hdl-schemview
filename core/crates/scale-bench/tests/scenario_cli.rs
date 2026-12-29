@@ -76,6 +76,21 @@ fn help_is_an_error_the_caller_turns_into_usage() {
 }
 
 #[test]
+fn toggles_is_parsed_when_given() {
+    let a = args(&[
+        "--basis",
+        "wave",
+        "--mode",
+        "wave_load",
+        "--toggles",
+        "500000",
+    ])
+    .expect("parses");
+    assert_eq!(a.toggles, Some(500_000));
+    assert!(args(&["--basis", "wave", "--mode", "wave_load", "--toggles", "bad"]).is_err());
+}
+
+#[test]
 fn usage_lists_every_mode_the_dispatcher_accepts() {
     // A mode added to `run` but not to USAGE would be undiscoverable; one listed
     // but unhandled would fail only at runtime.
@@ -87,6 +102,9 @@ fn usage_lists_every_mode_the_dispatcher_accepts() {
         "access_unchecked",
         "nav",
         "match",
+        "scope_dense",
+        "source_open",
+        "wave_load",
     ] {
         assert!(
             scenario::USAGE.contains(mode),

@@ -38,6 +38,7 @@ svxprobe-gui = { workspace = true, optional = true }
 svxprobe-ingest = { workspace = true }
 svxprobe-schematic = { workspace = true }
 svxprobe-matcher = { workspace = true }
+svxprobe-xprobe = { workspace = true }
 svxprobe-wave = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

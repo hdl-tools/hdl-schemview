@@ -40,6 +40,7 @@ pub const MATCH_SIGNALS: [usize; 3] = [1_000, 10_000, 100_000];
 pub struct Step {
     pub mode: &'static str,
     pub signals: Option<usize>,
+    pub toggles: Option<usize>,
 }
 
 impl Step {
@@ -47,6 +48,7 @@ impl Step {
         Step {
             mode,
             signals: None,
+            toggles: None,
         }
     }
 }
@@ -54,10 +56,10 @@ impl Step {
 /// The steps a basis runs *after* its load modes, gated on whether `prepare`
 /// succeeded.
 ///
-/// `nav` and `match` both read what `prepare` materialized, so without it they
-/// can only produce a wall of identical "run prepare first" errors — the scripts
-/// skip them for exactly that reason, and this function is where that decision
-/// lives so it can be tested directly.
+/// `nav`, `match`, `scope_dense`, and `source_open` all read what `prepare`
+/// materialized, so without it they can only produce a wall of identical
+/// "run prepare first" errors — skipping them lives here so it can be tested
+/// directly.
 pub fn gated_steps(prepared: bool) -> Vec<Step> {
     if !prepared {
         return Vec::new();
@@ -66,7 +68,10 @@ pub fn gated_steps(prepared: bool) -> Vec<Step> {
     steps.extend(MATCH_SIGNALS.iter().map(|&n| Step {
         mode: "match",
         signals: Some(n),
+        toggles: None,
     }));
+    steps.push(Step::mode("scope_dense"));
+    steps.push(Step::mode("source_open"));
     steps
 }
 
@@ -82,6 +87,7 @@ pub fn default_bases(full: bool, model: bool) -> Vec<String> {
     if cfg!(feature = "synth") {
         bases.push("665".into());
         bases.push("100K".into());
+        bases.push("realistic".into());
     }
     if model {
         bases.push("real".into());
@@ -286,6 +292,8 @@ pub struct CollectOptions<'a> {
     pub bases: Vec<String>,
     /// An elaborated `hierarchy.json` for the `real` basis.
     pub model: Option<PathBuf>,
+    /// Optional toggle count for the standalone `wave_load` scenario (#419).
+    pub wave_toggles: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -322,13 +330,22 @@ pub fn run(opts: &CollectOptions<'_>) -> anyhow::Result<CollectResult> {
             records.push(run_one(opts, basis, &step));
         }
     }
+    if let Some(toggles) = opts.wave_toggles {
+        let step = Step {
+            mode: "wave_load",
+            signals: None,
+            toggles: Some(toggles),
+        };
+        records.push(run_one(opts, "wave", &step));
+    }
     Ok(CollectResult { records })
 }
 
 fn run_one(opts: &CollectOptions<'_>, basis: &str, step: &Step) -> Record {
-    let label = match step.signals {
-        Some(n) => format!("{basis}/{} --signals {n}", step.mode),
-        None => format!("{basis}/{}", step.mode),
+    let label = match (step.signals, step.toggles) {
+        (Some(n), _) => format!("{basis}/{} --signals {n}", step.mode),
+        (_, Some(t)) => format!("{basis}/{} --toggles {t}", step.mode),
+        (None, None) => format!("{basis}/{}", step.mode),
     };
     eprintln!("  {label}");
 
@@ -337,6 +354,9 @@ fn run_one(opts: &CollectOptions<'_>, basis: &str, step: &Step) -> Record {
         .args(["--basis", basis, "--mode", step.mode]);
     if let Some(n) = step.signals {
         cmd.args(["--signals", &n.to_string()]);
+    }
+    if let Some(t) = step.toggles {
+        cmd.args(["--toggles", &t.to_string()]);
     }
     if let Some(model) = &opts.model {
         cmd.env("SCALE_BENCH_MODEL", model);
@@ -746,6 +766,12 @@ pub fn render(env: &EnvFacts, records: &[Record], notes: &Notes) -> String {
     );
     out.push("|---|--:|--:|--:|--:|--:|--:|--:|--:|".into());
     for basis in bases_in_order(records) {
+        if !records
+            .iter()
+            .any(|r| r.basis() == basis && scenario::LOAD_MODES.contains(&r.mode()))
+        {
+            continue;
+        }
         let fs = find(records, basis, "from_slice");
         let ch = find(records, basis, "cache_hit");
         let ac = find(records, basis, "access_checked");
@@ -822,6 +848,93 @@ pub fn render(env: &EnvFacts, records: &[Record], notes: &Notes) -> String {
             r.cell("wall_ms"),
             r.cell("peak_rss_mb"),
             r.cell("hit_rate_pct"),
+            note_for(r),
+        ));
+    }
+    out.push(String::new());
+
+    out.push("## Dense scopes (ProcessLevel vs GateLevel) (#419)".into());
+    out.push(String::new());
+    out.push(
+        "| basis | struct ms | struct boxes | struct edges | struct KB \
+         | leaf proc ms | leaf proc boxes | leaf gate ms | leaf gate boxes \
+         | leaf gate edges | leaf gate KB | gate trace ms | trace boxes \
+         | truncated | peak RSS MB | note |"
+            .into(),
+    );
+    out.push("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|".into());
+    for r in records.iter().filter(|r| r.mode() == "scope_dense") {
+        out.push(format!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            r.basis(),
+            r.cell("struct_ms"),
+            r.cell("struct_nodes"),
+            r.cell("struct_edges"),
+            r.cell("struct_json_kb"),
+            r.cell("leaf_proc_ms"),
+            r.cell("leaf_proc_nodes"),
+            r.cell("leaf_gate_ms"),
+            r.cell("leaf_gate_nodes"),
+            r.cell("leaf_gate_edges"),
+            r.cell("leaf_gate_json_kb"),
+            r.cell("gate_trace_ms"),
+            r.cell("gate_trace_nodes"),
+            r.cell("gate_trace_truncated"),
+            r.cell("peak_rss_mb"),
+            note_for(r),
+        ));
+    }
+    out.push(String::new());
+
+    out.push("## Source open & reused-module cross-probe (#419)".into());
+    out.push(String::new());
+    out.push(
+        "| basis | total name_refs | file name_refs | name_refs ms | src_index us \
+         | src hits | probe_source ms | alternatives | peak RSS MB | note |"
+            .into(),
+    );
+    out.push("|---|--:|--:|--:|--:|--:|--:|--:|--:|---|".into());
+    for r in records.iter().filter(|r| r.mode() == "source_open") {
+        out.push(format!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            r.basis(),
+            r.cell("total_name_refs"),
+            r.cell("file_name_refs"),
+            r.cell("name_refs_ms"),
+            r.cell("nodes_at_source_us"),
+            r.cell("src_hits"),
+            r.cell("probe_source_ms"),
+            r.cell("probe_alternatives"),
+            r.cell("peak_rss_mb"),
+            note_for(r),
+        ));
+    }
+    out.push(String::new());
+
+    out.push("## High-toggle waveform load (#419)".into());
+    out.push(String::new());
+    out.push(
+        "| basis | trace MB | open ms | clk changes | clk vals ms | clk json ms | clk json MB \
+         | bus changes | bus vals ms | bus json ms | bus json MB | peak RSS MB | own MB | note |"
+            .into(),
+    );
+    out.push("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|".into());
+    for r in records.iter().filter(|r| r.mode() == "wave_load") {
+        out.push(format!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            r.basis(),
+            r.cell("trace_mb"),
+            r.cell("open_ms"),
+            r.cell("clk_changes"),
+            r.cell("clk_values_ms"),
+            r.cell("clk_json_ms"),
+            r.cell("clk_json_mb"),
+            r.cell("bus_changes"),
+            r.cell("bus_values_ms"),
+            r.cell("bus_json_ms"),
+            r.cell("bus_json_mb"),
+            r.cell("peak_rss_mb"),
+            r.cell("end_own_mb"),
             note_for(r),
         ));
     }

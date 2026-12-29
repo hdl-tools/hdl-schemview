@@ -155,10 +155,17 @@ mod imp {
 
         eprintln!("scenario matrix: {}", bases.join(", "));
         let runner = ScenarioRunner::new(exe, vec!["--bench-scenario".into()]);
+        let wave_toggles =
+            if cfg!(feature = "bench") || std::env::var_os("SCALE_BENCH_TRACE").is_some() {
+                Some(scale_bench::scenario::WAVE_TOGGLES)
+            } else {
+                None
+            };
         let result = collect::run(&CollectOptions {
             runner: &runner,
             bases: bases.clone(),
             model: model.clone(),
+            wave_toggles,
         })
         .map_err(|e| format!("{e:#}"))?;
 

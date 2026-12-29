@@ -42,11 +42,12 @@ fn the_matrix_runs_end_to_end_on_one_basis() {
         runner: &runner,
         bases: vec!["665".into()],
         model: None,
+        wave_toggles: None,
     })
     .expect("the runner resolves");
 
-    // Five load modes, then nav + three matcher points because prepare succeeded.
-    assert_eq!(result.records.len(), 9, "unexpected matrix size");
+    // Five load modes, then nav + three matcher points + scope_dense + source_open.
+    assert_eq!(result.records.len(), 11, "unexpected matrix size");
     for rec in &result.records {
         assert!(
             rec.ok(),
@@ -75,6 +76,7 @@ fn an_unusable_runner_fails_before_measuring_anything() {
         runner: &runner,
         bases: vec!["665".into()],
         model: None,
+        wave_toggles: None,
     })
     .expect_err("an absent runner is fatal");
     assert!(
@@ -97,6 +99,7 @@ fn a_failing_scenario_becomes_a_row_rather_than_aborting_the_run() {
         runner: &runner,
         bases: vec!["not-a-basis".into()],
         model: None,
+        wave_toggles: None,
     })
     .expect("the run itself must not fail");
 

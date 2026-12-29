@@ -46,6 +46,8 @@ const CONE_DEPTH: usize = 6;
 /// passing them, so this is the single place the two agree.
 pub const NAV_SCOPES: usize = 32;
 pub const NAV_ITERS: usize = 3;
+/// Default toggle count for the standalone `wave_load` scenario (#419).
+pub const WAVE_TOGGLES: usize = 1_000_000;
 
 // --- argument parsing -------------------------------------------------------
 
@@ -55,6 +57,7 @@ pub struct ScenarioArgs {
     pub basis: String,
     pub mode: String,
     pub signals: Option<usize>,
+    pub toggles: Option<usize>,
     pub nav_scopes: usize,
     pub nav_iters: usize,
 }
@@ -68,6 +71,7 @@ pub fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<ScenarioArgs
     let mut basis = None;
     let mut mode = None;
     let mut signals = None;
+    let mut toggles = None;
     let mut nav_scopes = NAV_SCOPES;
     let mut nav_iters = NAV_ITERS;
 
@@ -82,6 +86,14 @@ pub fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<ScenarioArgs
                         .ok_or("--signals needs a value")?
                         .parse()
                         .map_err(|e| format!("--signals: {e}"))?,
+                )
+            }
+            "--toggles" => {
+                toggles = Some(
+                    it.next()
+                        .ok_or("--toggles needs a value")?
+                        .parse()
+                        .map_err(|e| format!("--toggles: {e}"))?,
                 )
             }
             "--nav-scopes" => {
@@ -107,6 +119,7 @@ pub fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<ScenarioArgs
         basis: basis.ok_or("--basis is required")?,
         mode: mode.ok_or("--mode is required")?,
         signals,
+        toggles,
         nav_scopes: nav_scopes.max(1),
         nav_iters: nav_iters.max(1),
     })
@@ -241,6 +254,14 @@ fn is_synthetic_basis(_basis: &str) -> bool {
 /// sits in the binary's read-only data, and copying it would add to the
 /// measurement's own footprint for no reason.
 fn source_bytes(basis: &str) -> Result<Cow<'static, [u8]>, String> {
+    #[cfg(feature = "synth")]
+    if basis == "realistic" {
+        let cfg = crate::realistic::RealisticConfig::default_scale();
+        eprintln!("generating synthetic basis realistic (--gate-level --name-refs profile)");
+        return Ok(Cow::Owned(crate::to_json(
+            &crate::realistic::generate_realistic(&cfg).doc,
+        )));
+    }
     #[cfg(feature = "synth")]
     if let Some(cfg) = synth_config(basis) {
         eprintln!(
@@ -552,12 +573,379 @@ fn run_match_mode(args: &ScenarioArgs) -> Result<String, String> {
     Ok(finish(rec, args, wall))
 }
 
+/// Whether a node kind is a `--gate-level` primitive (ADR 0005).
+fn is_gate_kind(k: NodeKind) -> bool {
+    matches!(
+        k,
+        NodeKind::And
+            | NodeKind::Or
+            | NodeKind::Xor
+            | NodeKind::Xnor
+            | NodeKind::Nand
+            | NodeKind::Nor
+            | NodeKind::Not
+            | NodeKind::Buf
+            | NodeKind::Add
+            | NodeKind::Sub
+            | NodeKind::Mul
+            | NodeKind::Cmp
+            | NodeKind::Shift
+            | NodeKind::Mux
+            | NodeKind::Const
+            | NodeKind::Concat
+    )
+}
+
+/// Dense-scope extraction benchmark (#419): measures `scope_graph_with` on the
+/// densest structural scope (most child instances) and the densest gate-level
+/// leaf (most descendant gate primitives / logic blocks), plus `cone_with`
+/// under `Projection::GateLevel` and JSON serialization size (IPC cost).
+fn run_scope_dense(args: &ScenarioArgs) -> Result<String, String> {
+    let (model, _) = prepared(&args.basis)?;
+    let design = svxprobe_ingest::from_path(&model).map_err(|e| format!("from_path: {e:#}"))?;
+
+    // Pick densest structural scope (most direct child instances) and densest
+    // gate/logic scope (most gate primitives under its child Comb/Assign/Latch
+    // blocks, falling back to most logic blocks).
+    let mut best_struct: Option<(usize, String, NodeId)> = None;
+    let mut best_leaf: Option<((usize, usize), String, NodeId)> = None;
+
+    for n in design.nodes() {
+        if n.kind() != NodeKind::Instance {
+            continue;
+        }
+        let mut child_insts = 0usize;
+        let mut logic_blocks = 0usize;
+        let mut gate_count = 0usize;
+        for cid in n.children().iter() {
+            if let Some(c) = design.node(cid) {
+                match c.kind() {
+                    NodeKind::Instance => child_insts += 1,
+                    NodeKind::Comb | NodeKind::Assign | NodeKind::Latch => {
+                        logic_blocks += 1;
+                        for gcid in c.children().iter() {
+                            if design.node(gcid).is_some_and(|g| is_gate_kind(g.kind())) {
+                                gate_count += 1;
+                            }
+                        }
+                    }
+                    NodeKind::Ff | NodeKind::Memory => logic_blocks += 1,
+                    _ => {}
+                }
+            }
+        }
+        let is_better_struct = best_struct
+            .as_ref()
+            .is_none_or(|(cnt, _, _)| child_insts > *cnt);
+        if is_better_struct {
+            best_struct = Some((child_insts, n.path().to_string(), n.id()));
+        }
+        let leaf_score = (gate_count, logic_blocks);
+        let is_better_leaf = best_leaf.as_ref().is_none_or(|(sc, _, _)| leaf_score > *sc);
+        if is_better_leaf {
+            best_leaf = Some((leaf_score, n.path().to_string(), n.id()));
+        }
+    }
+
+    let struct_scope = best_struct
+        .map(|(_, p, _)| p)
+        .unwrap_or_else(|| design.top().to_string());
+    let (leaf_scope, leaf_id) = best_leaf
+        .map(|(_, p, id)| (p, id))
+        .unwrap_or_else(|| (struct_scope.clone(), 0));
+
+    let t_total = Instant::now();
+
+    let t0 = Instant::now();
+    let g_struct = svxprobe_schematic::scope_graph_with(
+        &design,
+        &struct_scope,
+        svxprobe_schematic::Projection::ProcessLevel,
+    )
+    .ok_or_else(|| format!("dense structural scope '{struct_scope}' returned None"))?;
+    let struct_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let struct_json_kb = serde_json::to_vec(&g_struct)
+        .map(|v| v.len() as f64 / 1e3)
+        .unwrap_or(0.0);
+
+    let t0 = Instant::now();
+    let g_proc = svxprobe_schematic::scope_graph_with(
+        &design,
+        &leaf_scope,
+        svxprobe_schematic::Projection::ProcessLevel,
+    )
+    .ok_or_else(|| format!("dense leaf scope '{leaf_scope}' returned None"))?;
+    let leaf_proc_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let t0 = Instant::now();
+    let g_gate = svxprobe_schematic::scope_graph_with(
+        &design,
+        &leaf_scope,
+        svxprobe_schematic::Projection::GateLevel,
+    )
+    .ok_or_else(|| format!("dense gate scope '{leaf_scope}' returned None"))?;
+    let leaf_gate_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let leaf_gate_json_kb = serde_json::to_vec(&g_gate)
+        .map(|v| v.len() as f64 / 1e3)
+        .unwrap_or(0.0);
+
+    // Pick the highest-degree signal inside the dense leaf for a GateLevel trace.
+    let seed = design
+        .node(leaf_id)
+        .and_then(|n| {
+            n.children()
+                .iter()
+                .filter(|&cid| {
+                    design.node(cid).is_some_and(|c| {
+                        matches!(c.kind(), NodeKind::Net | NodeKind::Var | NodeKind::Port)
+                    })
+                })
+                .max_by_key(|&cid| design.edge_indices_of(cid).len())
+        })
+        .unwrap_or_else(|| derive_handles(&design).hot_net);
+
+    let t0 = Instant::now();
+    let gate_trace = svxprobe_schematic::cone_with(
+        &design,
+        seed,
+        Dir::Out,
+        svxprobe_schematic::ConeLimits::default(),
+        svxprobe_schematic::Projection::GateLevel,
+    );
+    let gate_trace_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let wall = t_total.elapsed().as_secs_f64();
+
+    let mut rec = Record::default();
+    rec.str("struct_scope", &struct_scope)
+        .num("struct_ms", struct_ms)
+        .int("struct_nodes", g_struct.nodes.len() as u64)
+        .int("struct_edges", g_struct.edges.len() as u64)
+        .num("struct_json_kb", struct_json_kb)
+        .str("leaf_scope", &leaf_scope)
+        .num("leaf_proc_ms", leaf_proc_ms)
+        .int("leaf_proc_nodes", g_proc.nodes.len() as u64)
+        .num("leaf_gate_ms", leaf_gate_ms)
+        .int("leaf_gate_nodes", g_gate.nodes.len() as u64)
+        .int("leaf_gate_edges", g_gate.edges.len() as u64)
+        .num("leaf_gate_json_kb", leaf_gate_json_kb)
+        .num("gate_trace_ms", gate_trace_ms)
+        .int("gate_trace_nodes", gate_trace.nodes.len() as u64)
+        .int("gate_trace_truncated", u64::from(gate_trace.truncated));
+    let line = finish(rec, args, wall);
+    drop(design);
+    Ok(line)
+}
+
+/// Source-open & reused-module cross-probe benchmark (#419): measures
+/// `Design::name_refs_in_file` (currently a full-design linear scan) and
+/// `CrossProbe::from_source` on the most-reused `(file, offset)` span.
+fn run_source_open(args: &ScenarioArgs) -> Result<String, String> {
+    let (model, _) = prepared(&args.basis)?;
+    let design = svxprobe_ingest::from_path(&model).map_err(|e| format!("from_path: {e:#}"))?;
+
+    // Count total name_refs across all files (outside timed section).
+    let mut total_name_refs = 0usize;
+    let mut busiest_nr_file = 0u32;
+    let mut busiest_nr_count = 0usize;
+    for f in design.files() {
+        let cnt = design.name_refs_in_file(f.id).count();
+        total_name_refs += cnt;
+        if cnt > busiest_nr_count {
+            busiest_nr_count = cnt;
+            busiest_nr_file = f.id;
+        }
+    }
+
+    // Find the `(file, start, end)` def_range with highest reuse multiplicity
+    // (preferring Comb/Assign/Ff blocks on ties so a NameRef inside it triggers
+    // usage-level resolution via `resolve_name_ref`).
+    let mut span_counts: std::collections::HashMap<(u32, u32, u32), (usize, bool)> =
+        std::collections::HashMap::new();
+    for n in design.nodes() {
+        if let Some(r) = n.def_range() {
+            let is_block = matches!(n.kind(), NodeKind::Comb | NodeKind::Assign | NodeKind::Ff);
+            let entry = span_counts
+                .entry((r.file, r.start.offset, r.end.offset))
+                .or_insert((0, false));
+            entry.0 += 1;
+            entry.1 |= is_block;
+        }
+    }
+    let best_span = span_counts
+        .into_iter()
+        .max_by_key(|(_, (cnt, is_block))| (*cnt, *is_block));
+
+    let (target_file, probe_off) = match best_span {
+        Some(((file, lo, hi), (cnt, _))) if cnt > 1 => {
+            // If a NameRef sits inside this reused range, click on it to
+            // exercise usage-level `resolve_name_ref` across all copies.
+            let nr_off = design
+                .name_refs_in_file(file)
+                .find(|nr| nr.offset >= lo && nr.offset < hi)
+                .map(|nr| nr.offset as usize + 1);
+            (file, nr_off.unwrap_or(lo as usize + 1))
+        }
+        _ => {
+            let handles = derive_handles(&design);
+            let file = if busiest_nr_count > 0 {
+                busiest_nr_file
+            } else {
+                handles.probe_source.0
+            };
+            let off = design
+                .name_refs_in_file(file)
+                .next()
+                .map(|nr| nr.offset as usize + 1)
+                .unwrap_or(handles.probe_source.1);
+            (file, off)
+        }
+    };
+
+    let t_total = Instant::now();
+
+    let t_nr = Instant::now();
+    let file_refs: Vec<_> = design.name_refs_in_file(target_file).collect();
+    let name_refs_ms = t_nr.elapsed().as_secs_f64() * 1e3;
+    let file_name_refs = file_refs.len();
+    std::hint::black_box(&file_refs);
+    drop(file_refs);
+
+    let t_src = Instant::now();
+    let hits = design.nodes_at_source(target_file, probe_off);
+    let nodes_at_source_us = t_src.elapsed().as_secs_f64() * 1e6;
+    let src_hits = hits.len();
+
+    let cross = svxprobe_xprobe::CrossProbe::without_trace(design);
+    let t_probe = Instant::now();
+    let res = cross.from_source(target_file, probe_off);
+    let probe_source_ms = t_probe.elapsed().as_secs_f64() * 1e3;
+    let probe_alternatives = res.as_ref().map(|r| r.alternatives.len()).unwrap_or(0);
+    let wall = t_total.elapsed().as_secs_f64();
+
+    let mut rec = Record::default();
+    rec.int("file", target_file as u64)
+        .int("total_name_refs", total_name_refs as u64)
+        .int("file_name_refs", file_name_refs as u64)
+        .num("name_refs_ms", name_refs_ms)
+        .num("nodes_at_source_us", nodes_at_source_us)
+        .int("src_hits", src_hits as u64)
+        .num("probe_source_ms", probe_source_ms)
+        .int("probe_alternatives", probe_alternatives as u64);
+    let line = finish(rec, args, wall);
+    drop(cross);
+    Ok(line)
+}
+
+/// High-toggle waveform `signal_values` + JSON IPC benchmark (#419).
+///
+/// Opens either `SCALE_BENCH_TRACE` or a deterministically generated synthetic
+/// VCD with `--toggles N` (default 1M) clock toggles and `N/5` 32-bit bus
+/// toggles, then prices `LoadedWave::open`, `signal_values`, JSON serialization,
+/// and per-process peak RSS.
+fn run_wave_load(args: &ScenarioArgs) -> Result<String, String> {
+    let trace_path = if let Some(p) = std::env::var_os("SCALE_BENCH_TRACE") {
+        PathBuf::from(p)
+    } else {
+        #[cfg(feature = "synth")]
+        {
+            let toggles = args.toggles.unwrap_or(WAVE_TOGGLES);
+            let dir = workdir(&format!("wave_synth_{toggles}"));
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+            let p = dir.join("trace.vcd");
+            if !p.is_file() {
+                eprintln!("generating synthetic VCD ({toggles} clk toggles)");
+                crate::synth_vcd::write_synth_vcd(&p, toggles)?;
+            }
+            p
+        }
+        #[cfg(not(feature = "synth"))]
+        {
+            return Err(
+                "wave_load without the `synth` feature needs SCALE_BENCH_TRACE=<path>".into(),
+            );
+        }
+    };
+
+    let trace_mb = std::fs::metadata(&trace_path)
+        .map(|m| m.len() as f64 / 1e6)
+        .map_err(|e| format!("stat {}: {e}", trace_path.display()))?;
+    let path_str = trace_path.to_str().ok_or("trace path is not valid UTF-8")?;
+
+    let t_total = Instant::now();
+    let t_open = Instant::now();
+    let mut wave = svxprobe_wave::LoadedWave::open(path_str)
+        .map_err(|e| format!("LoadedWave::open: {e:#}"))?;
+    let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+
+    let sigs = wave.signals();
+    let clk_ref = sigs
+        .iter()
+        .find(|s| s.full_name.ends_with(".clk"))
+        .or_else(|| sigs.first())
+        .map(|s| s.signal_ref)
+        .ok_or("trace contains no signals")?;
+    let bus_ref = sigs
+        .iter()
+        .find(|s| s.full_name.ends_with(".data_bus"))
+        .or_else(|| sigs.get(1))
+        .unwrap_or(&sigs[0])
+        .signal_ref;
+
+    let t_cv = Instant::now();
+    let clk_vals = wave
+        .signal_values(clk_ref)
+        .map_err(|e| format!("signal_values(clk): {e:#}"))?;
+    let clk_values_ms = t_cv.elapsed().as_secs_f64() * 1e3;
+    let clk_changes = clk_vals.times.len();
+
+    let t_cj = Instant::now();
+    let clk_json =
+        serde_json::to_vec(&clk_vals).map_err(|e| format!("serialize clk signal_values: {e}"))?;
+    let clk_json_ms = t_cj.elapsed().as_secs_f64() * 1e3;
+    let clk_json_mb = clk_json.len() as f64 / 1e6;
+    drop(clk_json);
+    drop(clk_vals);
+
+    let t_bv = Instant::now();
+    let bus_vals = wave
+        .signal_values(bus_ref)
+        .map_err(|e| format!("signal_values(bus): {e:#}"))?;
+    let bus_values_ms = t_bv.elapsed().as_secs_f64() * 1e3;
+    let bus_changes = bus_vals.times.len();
+
+    let t_bj = Instant::now();
+    let bus_json =
+        serde_json::to_vec(&bus_vals).map_err(|e| format!("serialize bus signal_values: {e}"))?;
+    let bus_json_ms = t_bj.elapsed().as_secs_f64() * 1e3;
+    let bus_json_mb = bus_json.len() as f64 / 1e6;
+    drop(bus_json);
+    drop(bus_vals);
+
+    let wall = t_total.elapsed().as_secs_f64();
+
+    let mut rec = Record::default();
+    rec.num("trace_mb", trace_mb)
+        .num("open_ms", open_ms)
+        .int("clk_changes", clk_changes as u64)
+        .num("clk_values_ms", clk_values_ms)
+        .num("clk_json_ms", clk_json_ms)
+        .num("clk_json_mb", clk_json_mb)
+        .int("bus_changes", bus_changes as u64)
+        .num("bus_values_ms", bus_values_ms)
+        .num("bus_json_ms", bus_json_ms)
+        .num("bus_json_mb", bus_json_mb);
+    let line = finish(rec, args, wall);
+    drop(wave);
+    Ok(line)
+}
+
 // --- entry points -----------------------------------------------------------
 
 /// Usage text — the canonical scenario argument contract.
-pub const USAGE: &str = "usage: scenario --basis <665|100K|1M|golden|real> \
---mode <prepare|from_slice|cache_hit|access_checked|access_unchecked|nav|match> \
-[--signals N] [--nav-scopes N] [--nav-iters N]";
+pub const USAGE: &str = "usage: scenario --basis <665|100K|realistic|1M|golden|real|wave> \
+--mode <prepare|from_slice|cache_hit|access_checked|access_unchecked|nav|match|scope_dense|source_open|wave_load> \
+[--signals N] [--toggles N] [--nav-scopes N] [--nav-iters N]";
 
 /// The load/memory modes, in the order a basis runs them. `prepare` is first
 /// because every later mode reads what it materialized.
@@ -580,6 +968,9 @@ pub fn run(args: &ScenarioArgs) -> Result<String, String> {
         "access_unchecked" => run_access(args, false),
         "nav" => run_nav(args),
         "match" => run_match_mode(args),
+        "scope_dense" => run_scope_dense(args),
+        "source_open" => run_source_open(args),
+        "wave_load" => run_wave_load(args),
         other => Err(format!("unknown mode '{other}'\n{USAGE}")),
     }
 }

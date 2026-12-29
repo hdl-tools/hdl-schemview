@@ -229,10 +229,17 @@ fn run(args: &Args) -> anyhow::Result<()> {
 
     eprintln!("scenario matrix: {}", bases.join(", "));
     let runner = ScenarioRunner::new(scenario_exe, Vec::new());
+    let wave_toggles = if cfg!(feature = "synth") || std::env::var_os("SCALE_BENCH_TRACE").is_some()
+    {
+        Some(scale_bench::scenario::WAVE_TOGGLES)
+    } else {
+        None
+    };
     let result = collect::run(&CollectOptions {
         runner: &runner,
         bases: bases.clone(),
         model: model.clone(),
+        wave_toggles,
     })?;
 
     let mut notes = Notes::default();
