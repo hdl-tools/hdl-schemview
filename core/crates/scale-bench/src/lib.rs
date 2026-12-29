@@ -39,8 +39,12 @@ pub mod elaborate;
 pub mod golden;
 pub mod mem;
 #[cfg(feature = "synth")]
+pub mod realistic;
+#[cfg(feature = "synth")]
 mod rng;
 pub mod scenario;
+#[cfg(feature = "synth")]
+pub mod synth_vcd;
 
 #[cfg(feature = "synth")]
 use rng::SplitMix64;

@@ -226,7 +226,9 @@ Three layers, because no single tool covers all the axes:
 
 1. **Scenarios** — `scale-bench --bin scenario`, **one measured operation per process**,
    which is the only way peak RSS is attributable. Bases: `golden` (committed
-   picorv32 fixture), `665`/`100K`/`1M` (synthetic), `real`. Modes:
+   picorv32 fixture), `665`/`100K`/`1M` (uniform synthetic), `realistic` (synthetic
+   `--gate-level --name-refs` SoC with dense crossbar, 5K-gate leaf, and 256× reused
+   `GenBlock` tile array), `real`, and standalone `wave`. Modes:
 
    | mode | measures |
    | --- | --- |
@@ -237,6 +239,9 @@ Three layers, because no single tool covers all the axes:
    | `access_unchecked` | same without validation, to price validation separately |
    | `nav` | load, then walk 32 scopes × 3 iterations (`scope_graph`/`expand`/`nodes_at_path`/`nodes_at_source`) plus one high-fan-out cone on the hottest net — measured **twice**, as the uncapped legacy `cone()` (`cone_ms`/`cone_nodes`, ADR 0003's baseline) and as #244's capped `cone_with()` (`cone_with_ms`/`cone_with_nodes`/`cone_with_truncated`), so the fan-out cliff and the level-of-detail answer to it sit on one row; reports the latency spread **and** the sustained working set |
    | `match` | matcher wall + RSS at 1K / 10K / 100K signals, with the DUT anchor given (`matcher/run_match_auto_anchor` in criterion covers the detection) |
+   | `scope_dense` | (#419) `scope_graph_with` (`ProcessLevel` and `GateLevel`) + JSON IPC payload size on the densest structural scope and densest gate-level leaf, plus a `GateLevel` `cone_with` trace |
+   | `source_open` | (#419) `Design::name_refs_in_file`, `nodes_at_source`, and `CrossProbe::from_source` (including `alternatives` count) on the most-reused `(file, def_range)` span |
+   | `wave_load` | (#419) standalone `LoadedWave::open`, `signal_values`, JSON serialization size/time, and per-process RSS on a deterministic `--toggles N` (default 1M) VCD (or `SCALE_BENCH_TRACE`) |
 
    The model JSON is **copied into a temp dir** before loading, so `from_path`'s
    `.schemview_data/` cache never appears beside a committed fixture or your own design.
@@ -647,6 +652,43 @@ each, one process per run. Both versions were measured with the scenarios as the
 **Older `cache_hit` rows say too much.** The scenario used to read the JSON just for its
 size and kept it: 376 MB at 1M, in every peak and end RSS above. It no longer does, and
 `from_slice` now frees the JSON as the app does.
+
+### Phase 4 reassessment baseline (2026-12-29, #419)
+
+Measured on a 4-core Linux cloud VM (Intel Xeon @ 2.00 GHz, 16.8 GB RAM, rustc 1.94.1) using
+`collect --skip-criterion --skip-report` across `golden`, `665`, `100K`, `realistic`, and
+`wave/wave_load --toggles 1000000` before starting Wave 4a (#420–#428):
+
+- **Per-node archive & index density (`realistic` vs `100K`):** `realistic` (35,909 nodes,
+  55,924 edges, 128,001 `name_refs`, `--gate-level` primitives) takes **29.70 MB JSON**
+  (827 B/node vs 385 B/node at `100K`), **23.44 MB `.rkyv`** (653 B/node vs 441 B/node), and
+  **9.26 MB own index RAM** after warm load (**258 B/node vs 92 B/node** — **2.8×** denser).
+  Extrapolated to 1M real `--gate-level --name-refs` nodes, warm resident memory is ~910 MB
+  and cold `from_slice` peak RSS ~2.35 GB — still fitting comfortably on 16 GB, keeping #22
+  parked while confirming Wave 4d compaction (#431) matters before a DB swap.
+- **Dense scopes (`scope_dense` — #422, #425):**
+
+  | basis | struct scope | struct ms | boxes / edges | struct KB | leaf proc ms | leaf gate ms | gate boxes / edges | gate KB | gate trace ms |
+  |---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+  | `golden` | `picorv32_soc` | 1.19 | 21 / 42 | 14.23 | 2.83 | 3.60 | 316 / 727 | 278.32 | 8.55 |
+  | `100K` | `top` | 0.06 | 10 / 0 | 1.06 | 0.02 | 0.01 | 3 / 0 | 0.55 | 0.06 |
+  | `realistic` | `soc_top.u_xbar` | **9.81** | 329 / 943 | 233.28 | 3.67 | **25.35** | **5,137 / 9,790** | **3,295.02** | 1.83 |
+
+  Uniform `100K` completely masked dense-scope cost: `u_xbar` (200 child instances with internal
+  logic) is **163× slower** than `100K`'s top scope, and uncapped `scope_graph_with(GateLevel)`
+  on `u_alu` emits **5,137 boxes, 9,790 edges, and 3.30 MB of JSON** on a single click while
+  capped `cone_with(GateLevel)` finishes in 1.83 ms.
+- **Source open & module reuse (`source_open` — #424, #427):** On `realistic` (128,001 total
+  `name_refs`, 256 reused `tile_unit` copies), `nodes_at_source` returns **2,048 overlapping
+  intervals** (21.79 µs), `CrossProbe::from_source` takes **1.05 ms** (50× `100K`'s 0.02 ms)
+  and emits **1,279 uncapped `alternatives`**, and `name_refs_in_file` linearly scans all
+  128,001 records (0.29 ms here, scaling linearly to multi-ms UI-thread blocks at 1M+ refs).
+- **High-toggle waveform load (`wave_load` — #420, #423, #426):** On an 18.09 MB VCD with 1M
+  clock toggles and 200K 32-bit bus toggles: `open` takes **94.95 ms**, `signal_values(clk)` +
+  JSON serialization takes **240.35 + 31.13 = 271.48 ms** (**10.89 MB JSON**),
+  `signal_values(bus)` + JSON takes **87.43 + 9.78 = 97.21 ms** (**8.38 MB JSON**), and process
+  peak RSS hits **101.23 MB** (5.6× file size) for just two signals — currently executing
+  synchronously on Tauri's main UI thread.
 
 ## Handing the results over
 

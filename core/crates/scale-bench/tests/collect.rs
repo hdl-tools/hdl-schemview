@@ -391,12 +391,15 @@ fn nav_and_match_are_skipped_when_prepare_failed() {
     // so the driver skips them rather than filling the tables with noise.
     assert!(collect::gated_steps(false).is_empty());
     let steps = collect::gated_steps(true);
-    assert_eq!(steps.len(), 1 + collect::MATCH_SIGNALS.len());
+    assert_eq!(steps.len(), 3 + collect::MATCH_SIGNALS.len());
     assert_eq!(steps[0].mode, "nav");
     assert_eq!(steps[0].signals, None);
-    let signals: Vec<Option<usize>> = steps[1..].iter().map(|s| s.signals).collect();
+    let match_end = 1 + collect::MATCH_SIGNALS.len();
+    let signals: Vec<Option<usize>> = steps[1..match_end].iter().map(|s| s.signals).collect();
     assert_eq!(signals, vec![Some(1_000), Some(10_000), Some(100_000)]);
-    assert!(steps[1..].iter().all(|s| s.mode == "match"));
+    assert!(steps[1..match_end].iter().all(|s| s.mode == "match"));
+    assert_eq!(steps[match_end].mode, "scope_dense");
+    assert_eq!(steps[match_end + 1].mode, "source_open");
 }
 
 #[test]
@@ -406,8 +409,36 @@ fn one_m_is_always_the_last_basis() {
     let bases = collect::default_bases(true, true);
     assert_eq!(bases.last().map(String::as_str), Some("1M"));
     assert!(bases.contains(&"real".to_string()));
+    assert!(bases.contains(&"realistic".to_string()));
     // Without --full there is no 1M row at all.
     assert!(!collect::default_bases(false, false).contains(&"1M".to_string()));
+}
+
+#[test]
+fn dense_scope_source_open_and_wave_load_tables_render() {
+    let records = [
+        record(
+            r#"{"struct_scope":"soc_top.u_xbar","struct_ms":42.5000,"struct_nodes":201,"struct_edges":1600,"struct_json_kb":512.2500,"leaf_scope":"soc_top.u_alu","leaf_proc_ms":1.2000,"leaf_proc_nodes":97,"leaf_gate_ms":85.7500,"leaf_gate_nodes":5120,"leaf_gate_edges":12400,"leaf_gate_json_kb":3200.5000,"gate_trace_ms":6.4000,"gate_trace_nodes":500,"gate_trace_truncated":1,"wall_ms":135.8500,"peak_rss_mb":210.0000,"end_rss_mb":195.0000,"end_own_mb":80.0000,"basis":"realistic","mode":"scope_dense"}"#,
+        ),
+        record(
+            r#"{"file":2,"total_name_refs":120000,"file_name_refs":8000,"name_refs_ms":4.5000,"nodes_at_source_us":15.2500,"src_hits":256,"probe_source_ms":2.7500,"probe_alternatives":255,"wall_ms":7.3000,"peak_rss_mb":180.0000,"end_rss_mb":175.0000,"end_own_mb":60.0000,"basis":"realistic","mode":"source_open"}"#,
+        ),
+        record(
+            r#"{"trace_mb":18.4000,"open_ms":240.5000,"clk_changes":1000000,"clk_values_ms":95.2000,"clk_json_ms":62.1000,"clk_json_mb":14.5000,"bus_changes":200000,"bus_values_ms":45.0000,"bus_json_ms":30.0000,"bus_json_mb":11.2000,"wall_ms":472.8000,"peak_rss_mb":390.5000,"end_rss_mb":310.0000,"end_own_mb":290.0000,"basis":"wave","mode":"wave_load"}"#,
+        ),
+    ];
+    let text = rendered(&records, &Notes::default());
+    assert!(text.contains("## Dense scopes (ProcessLevel vs GateLevel) (#419)"));
+    assert!(text.contains("| realistic | 42.50 | 201 | 1600 | 512.25 | 1.20 | 97 | 85.75 | 5120 | 12400 | 3,200.50 | 6.40 | 500 | 1 | 210.00 |  |"));
+    assert!(text.contains("## Source open & reused-module cross-probe (#419)"));
+    assert!(text
+        .contains("| realistic | 120000 | 8000 | 4.50 | 15.25 | 256 | 2.75 | 255 | 180.00 |  |"));
+    assert!(text.contains("## High-toggle waveform load (#419)"));
+    assert!(text.contains("| wave | 18.40 | 240.50 | 1000000 | 95.20 | 62.10 | 14.50 | 200000 | 45.00 | 30.00 | 11.20 | 390.50 | 290.00 |  |"));
+    assert!(
+        !text.contains("| wave | - | - | - |"),
+        "standalone wave basis should not emit an empty Derived warm-load row"
+    );
 }
 
 #[test]
