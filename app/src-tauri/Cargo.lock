@@ -2567,6 +2567,7 @@ dependencies = [
  "svxprobe-model",
  "svxprobe-schematic",
  "svxprobe-wave",
+ "svxprobe-xprobe",
 ]
 
 [[package]]
