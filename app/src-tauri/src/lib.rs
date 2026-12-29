@@ -1,12 +1,13 @@
 //! Tauri shell for hdl-schemview: thin commands over [`svxprobe_gui::Session`].
 //!
 //! All logic lives in `svxprobe-gui` (CI-tested without a UI toolkit). These
-//! commands just lock the session and forward calls; serialization is automatic.
+//! commands clone the session handle and forward calls; serialization is automatic.
 //!
-//! **Threads (#337):** Tauri runs a non-async command on the UI thread, which is fine
-//! for a quick answer and keeps those in the order they were asked. Reading a model, a
-//! trace or a source file can take long, so that is `async`, runs on a thread of its own
-//! and never holds the lock that a quick answer needs. See [`Slot`].
+//! **Threads (#337, #420):** Tauri runs a non-async command on the UI thread, which is
+//! kept only for cheap O(1) lookups (`probe_*`, `trace_timescale`, `startup_args`).
+//! Loads, source reads, graph extraction, tree/signal queries, `name_refs`, and waveform
+//! decodes are `async` and run on `spawn_blocking` threads without holding [`Slot`]'s
+//! session mutex. Waveform reads lock only `LoadedWave` inside `Session`. See [`Slot`].
 //!
 //! **Multi-session (#168):** the shell keys sessions by id in a map so that
 //! independent windows (e.g. waveform panes each loading their own trace, #170)
@@ -47,26 +48,32 @@ struct Slot {
     /// they were asked for in, but Tauri does not promise it for two sent back to back.
     changing: AsyncMutex<()>,
     /// The session, `None` until it is loaded and again once its window has closed.
-    /// Commands wait for this lock on the UI thread, so it is only held for one answer,
-    /// or to put a finished load in place — never while a model or trace is loaded.
-    session: Mutex<Option<Session>>,
+    /// Held only long enough to clone the `Arc<Session>` or swap in a finished load —
+    /// never while executing a query or reading a trace (#420).
+    session: Mutex<Option<Arc<Session>>>,
 }
 
 impl Slot {
-    /// Run `f` against the session. Errors loudly if there is none.
-    fn with<T>(&self, f: impl FnOnce(&mut Session) -> CmdResult<T>) -> CmdResult<T> {
-        let mut session = lock(&self.session);
-        let session = session
-            .as_mut()
-            .ok_or_else(|| format!("no design loaded for session '{}'", self.id))?;
-        f(session)
+    /// Snapshot the current session handle. Errors loudly if none is loaded.
+    fn current(&self) -> CmdResult<Arc<Session>> {
+        let session = lock(&self.session);
+        session
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| format!("no design loaded for session '{}'", self.id))
+    }
+
+    /// Run `f` against the current session without holding the slot lock.
+    fn with<T>(&self, f: impl FnOnce(&Session) -> CmdResult<T>) -> CmdResult<T> {
+        let session = self.current()?;
+        f(&session)
     }
 
     /// Put `session` in place. The previous session is freed after the lock is released,
     /// since that takes a while for a large one.
     fn store(&self, session: Session, report: HarnessReport) -> Loaded {
         let top = session.design_top();
-        let old = lock(&self.session).replace(session);
+        let old = lock(&self.session).replace(Arc::new(session));
         drop(old);
         Loaded { top, report }
     }
@@ -83,8 +90,8 @@ struct Loaded {
 }
 
 /// Lock `m` even if a command panicked while holding it. Nothing here is left half
-/// changed by that: an answer changes at most the probe context, which every probe sets,
-/// and the cache of loaded signals. Refusing would make the window unusable for good.
+/// changed by that: the slot lock only swaps or clones an `Arc<Session>`. Refusing
+/// would make the window unusable for good.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -132,11 +139,11 @@ fn fmt_err<E: std::fmt::Display>(e: E) -> String {
     format!("{e:#}")
 }
 
-/// Run `f` against the session `session_id`.
+/// Run `f` against the session `session_id` without holding the slot lock.
 fn with_session<T>(
     state: &AppState,
     session_id: Option<String>,
-    f: impl FnOnce(&mut Session) -> CmdResult<T>,
+    f: impl FnOnce(&Session) -> CmdResult<T>,
 ) -> CmdResult<T> {
     state.slot(session_id).with(f)
 }
@@ -147,6 +154,17 @@ async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> CmdResult<T> + Send + 'static,
 ) -> CmdResult<T> {
     spawn_blocking(work).await.map_err(fmt_err)?
+}
+
+/// Run a potentially heavy read-only or wave-locked query off the UI thread and
+/// off the async executor pool, holding no slot lock while it runs (#420).
+async fn blocking_session<T: Send + 'static>(
+    state: &AppState,
+    session_id: Option<String>,
+    work: impl FnOnce(&Session) -> CmdResult<T> + Send + 'static,
+) -> CmdResult<T> {
+    let session = state.slot(session_id).current()?;
+    blocking(move || work(&session)).await
 }
 
 /// Run `work`, which loads, changes or drops the session `session_id`, once those already
@@ -224,9 +242,13 @@ async fn load_trace(
     trace: String,
 ) -> CmdResult<()> {
     change_session(&state, session_id, move |slot| {
-        let loader = slot.with(|s| Ok(s.trace_loader()))?;
-        let trace = loader.open(&user_path(trace)).map_err(fmt_err)?;
-        let old = slot.with(|s| Ok(s.swap_trace(trace)))?;
+        let current = slot.current()?;
+        let trace = current
+            .trace_loader()
+            .open(&user_path(trace))
+            .map_err(fmt_err)?;
+        let next = Arc::new(current.with_trace(trace));
+        let old = lock(&slot.session).replace(next);
         drop(old); // outside the lock, like the old session in `Slot::store`
         Ok(())
     })
@@ -246,8 +268,8 @@ async fn unload_design(state: State<'_, AppState>, session_id: Option<String>) -
     .await
 }
 
-/// `async` because it builds a whole scope's graph — ~1,100 boxes under the gate-level
-/// projection (#266).
+/// `async` + `spawn_blocking` because dense or gate-level scopes can build thousands
+/// of boxes and edges (#266, #420).
 #[tauri::command]
 async fn scope_graph(
     state: State<'_, AppState>,
@@ -256,38 +278,41 @@ async fn scope_graph(
     projection: Option<Projection>,
 ) -> CmdResult<SchematicGraph> {
     let projection = projection.unwrap_or_default();
-    with_session(&state, session_id, |s| {
+    blocking_session(&state, session_id, move |s| {
         s.scope_graph_with(&scope, projection)
             .ok_or_else(|| format!("scope not found: {scope}"))
     })
+    .await
 }
 
 #[tauri::command]
-fn hierarchy_tree(
-    state: State<AppState>,
+async fn hierarchy_tree(
+    state: State<'_, AppState>,
     session_id: Option<String>,
     scope: String,
     depth: usize,
 ) -> CmdResult<TreeNode> {
-    with_session(&state, session_id, |s| {
+    blocking_session(&state, session_id, move |s| {
         s.hierarchy_tree(&scope, depth)
             .ok_or_else(|| format!("scope not found: {scope}"))
     })
+    .await
 }
 
 /// The signals inside a scope, for a waveform pane's signal picker (#171). Paired
 /// with `hierarchy_tree`: that lists the scopes, this lists what is in one. Scoped
 /// to `session_id`, so each independent waveform pane answers from its own trace.
 #[tauri::command]
-fn scope_signals(
-    state: State<AppState>,
+async fn scope_signals(
+    state: State<'_, AppState>,
     session_id: Option<String>,
     scope: String,
 ) -> CmdResult<Vec<SignalEntry>> {
-    with_session(&state, session_id, |s| {
+    blocking_session(&state, session_id, move |s| {
         s.scope_signals(&scope)
             .ok_or_else(|| format!("scope not found: {scope}"))
     })
+    .await
 }
 
 /// The schematic trace mode's graph (#244 PR2): the accumulated fan-in/out of an
@@ -302,8 +327,8 @@ fn scope_signals(
 ///
 /// `limits` is partial-friendly: `{"fanout": 8}` inherits the other two defaults.
 #[tauri::command]
-fn trace_graph(
-    state: State<AppState>,
+async fn trace_graph(
+    state: State<'_, AppState>,
     session_id: Option<String>,
     steps: Vec<TraceStepReq>,
     limits: Option<ConeLimits>,
@@ -311,9 +336,10 @@ fn trace_graph(
 ) -> CmdResult<SchematicGraph> {
     let limits = limits.unwrap_or_default();
     let projection = projection.unwrap_or_default();
-    with_session(&state, session_id, |s| {
+    blocking_session(&state, session_id, move |s| {
         s.trace_graph(&steps, limits, projection).map_err(fmt_err)
     })
+    .await
 }
 
 #[tauri::command]
@@ -358,13 +384,18 @@ fn probe_source(
     })
 }
 
+/// Waveform decompression + serialization can take hundreds of ms on high-toggle
+/// signals; runs on a blocking thread and locks only the session's `LoadedWave` (#420).
 #[tauri::command]
-fn signal_values(
-    state: State<AppState>,
+async fn signal_values(
+    state: State<'_, AppState>,
     session_id: Option<String>,
     signal_ref: u32,
 ) -> CmdResult<SignalValues> {
-    with_session(&state, session_id, |s| s.signal_values(signal_ref).map_err(fmt_err))
+    blocking_session(&state, session_id, move |s| {
+        s.signal_values(signal_ref).map_err(fmt_err)
+    })
+    .await
 }
 
 /// The file's text, with U+FFFD for whatever is not UTF-8. The same text until the next
@@ -382,20 +413,26 @@ async fn source_text(
 /// Every source file in the design, with its language (#159). The frontend reveals a
 /// C/C++ source pane when this reports a non-SystemVerilog file (an HLS flow).
 #[tauri::command]
-fn source_files(state: State<AppState>, session_id: Option<String>) -> CmdResult<Vec<SourceFile>> {
-    with_session(&state, session_id, |s| Ok(s.source_files()))
+async fn source_files(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+) -> CmdResult<Vec<SourceFile>> {
+    blocking_session(&state, session_id, |s| Ok(s.source_files())).await
 }
 
 /// Every identifier occurrence in `file` (#225), for the source pane's semantic
 /// coloring. Bulk (one call per file); empty for a model elaborated without `--name-refs`.
 /// Like `probe_source`, it fails without the file's text.
 #[tauri::command]
-fn name_refs(
-    state: State<AppState>,
+async fn name_refs(
+    state: State<'_, AppState>,
     session_id: Option<String>,
     file: u32,
 ) -> CmdResult<Vec<NameRefDto>> {
-    with_session(&state, session_id, |s| s.name_refs(file).map_err(fmt_err))
+    blocking_session(&state, session_id, move |s| {
+        s.name_refs(file).map_err(fmt_err)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -588,7 +625,7 @@ mod tests {
 
     /// Where source file 0 is, relative to the source root.
     fn source_path(app: &App<MockRuntime>) -> String {
-        let files = source_files(app.state(), None).unwrap();
+        let files = block_on(source_files(app.state(), None)).unwrap();
         files.into_iter().find(|f| f.id == 0).unwrap().path
     }
 
@@ -818,12 +855,12 @@ mod tests {
         let app = app();
         let click = || probe_source(app.state(), None, 0, 27, 29, None);
         assert!(click().unwrap_err().contains("has not been read"));
-        assert!(name_refs(app.state(), None, 0).is_err());
+        assert!(block_on(name_refs(app.state(), None, 0)).is_err());
 
         block_on(source_text(app.state(), None, 0)).unwrap();
         let path = click().unwrap().unwrap().anchor.path;
         assert_eq!(path, "picorv32_soc.g_lane[0].lane_state");
-        let refs = name_refs(app.state(), None, 0).unwrap();
+        let refs = block_on(name_refs(app.state(), None, 0)).unwrap();
         assert!(refs.iter().any(|r| (r.line, r.col, r.len) == (27, 29, 10)));
     }
 
@@ -841,5 +878,72 @@ mod tests {
         let e = block_on(source_text(app.state(), None, 0)).unwrap_err();
         assert!(e.contains("is not a regular file"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn heavy_commands_are_async_and_decoupled_from_session_lock() {
+        let app = app();
+        let state = app.state::<AppState>();
+        block_on(source_text(state.clone(), None, 0)).unwrap();
+
+        let tree = block_on(hierarchy_tree(
+            state.clone(),
+            None,
+            "picorv32_soc".into(),
+            1,
+        ))
+        .unwrap();
+        assert_eq!(tree.path, "picorv32_soc");
+
+        let sigs = block_on(scope_signals(state.clone(), None, "picorv32_soc".into())).unwrap();
+        assert!(!sigs.is_empty());
+
+        let step = TraceStepReq {
+            path: "picorv32_soc.clk".into(),
+            dir: svxprobe_gui::Dir::Out,
+            depth: Some(1),
+            fanout: None,
+        };
+        let trace = block_on(trace_graph(state.clone(), None, vec![step], None, None)).unwrap();
+        assert!(!trace.nodes.is_empty());
+
+        let files = block_on(source_files(state.clone(), None)).unwrap();
+        assert!(!files.is_empty());
+
+        let refs = block_on(name_refs(state.clone(), None, 0)).unwrap();
+        assert!(!refs.is_empty());
+
+        let probe = probe_node(state.clone(), None, "picorv32_soc.clk".into(), None)
+            .unwrap()
+            .unwrap();
+        let vals = block_on(signal_values(state.clone(), None, probe.wave.signal_ref)).unwrap();
+        assert!(vals.times.len() > 2);
+
+        // Concurrent heavy commands + UI-thread probes execute without contending
+        // on a single session lock (#420).
+        let (tx, rx) = mpsc::channel();
+        let h1 = app.handle().clone();
+        let t1 = tx.clone();
+        spawn(async move {
+            let g = scope_graph(h1.state(), None, "picorv32_soc".into(), None)
+                .await
+                .unwrap();
+            t1.send(g.root).unwrap();
+        });
+        let h2 = app.handle().clone();
+        let t2 = tx.clone();
+        spawn(async move {
+            let v = signal_values(h2.state(), None, probe.wave.signal_ref)
+                .await
+                .unwrap();
+            t2.send(v.times.len().to_string()).unwrap();
+        });
+        let p = probe_node(state, None, "picorv32_soc.clk".into(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.wave.full_name, FST_CLK);
+        let a = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let b = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(a == "picorv32_soc" || b == "picorv32_soc");
     }
 }

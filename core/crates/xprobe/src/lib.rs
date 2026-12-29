@@ -165,12 +165,17 @@ impl CrossProbe {
         Self::assemble(design, TraceMatch::default())
     }
 
-    fn assemble(design: Design, trace: TraceMatch) -> Self {
+    /// Build an engine from an already-shared design and a matched trace (#420).
+    pub fn from_parts(design: Arc<Design>, trace: TraceMatch) -> Self {
         Self {
-            design: Arc::new(design),
+            design,
             trace,
             context: None,
         }
+    }
+
+    fn assemble(design: Design, trace: TraceMatch) -> Self {
+        Self::from_parts(Arc::new(design), trace)
     }
 
     /// Switch to another trace of the same design (#176), and return the previous one.
@@ -228,6 +233,17 @@ impl CrossProbe {
     /// innermost (narrowest-range) nodes, so enclosing scopes drop out; ties are
     /// the genuine generate ambiguity, surfaced as `alternatives`.
     pub fn from_source(&self, file: u32, offset: usize) -> Option<Resolution> {
+        self.from_source_in(file, offset, self.context)
+    }
+
+    /// Like [`from_source`](Self::from_source), using `context` for this call
+    /// instead of mutating `self.context` (#420).
+    pub fn from_source_in(
+        &self,
+        file: u32,
+        offset: usize,
+        context: Option<NodeId>,
+    ) -> Option<Resolution> {
         // HLS C↔RTL tracing (#159): a click in a C/C++ source has no node of its own —
         // redirect through the provenance map to the generated-RTL span, then resolve
         // the node(s) that span *contains*, so a C click yields a normal node-anchored
@@ -238,9 +254,9 @@ impl CrossProbe {
         // unaffected.
         if let Some(rtl) = self.design.mapped_from_src(file, offset) {
             let (rtl_file, lo, hi) = (rtl.file, rtl.start.offset as usize, rtl.end.offset as usize);
-            return self.resolve_source_range(rtl_file, lo, hi);
+            return self.resolve_source_range(rtl_file, lo, hi, context);
         }
-        let by_span = self.resolve_source_range(file, offset, offset + 1);
+        let by_span = self.resolve_source_range(file, offset, offset + 1, context);
         // A declaration click already lands on a concrete signal via its `def_range`,
         // *and* resolves generate-unrolled declarations to every lane (both share the
         // template's span), so trust it.
@@ -255,7 +271,7 @@ impl CrossProbe {
         // occurrence to the *signal it names* (#225); fall back to the span result on
         // any miss (no name refs, or an offset none covers), so behavior is unchanged
         // for a model without them.
-        self.resolve_name_ref(file, offset).or(by_span)
+        self.resolve_name_ref(file, offset, context).or(by_span)
     }
 
     /// Whether `id` is a concrete leaf signal (a declared net/var/memory/port), as
@@ -281,7 +297,12 @@ impl CrossProbe {
     /// One span also serves every iteration of a generate loop, but `rel` pins the index
     /// of just one of them, so each hit is widened to its copies across the loops the
     /// source leaves implied (#327).
-    fn resolve_name_ref(&self, file: u32, offset: usize) -> Option<Resolution> {
+    fn resolve_name_ref(
+        &self,
+        file: u32,
+        offset: usize,
+        context: Option<NodeId>,
+    ) -> Option<Resolution> {
         let nref = self.design.name_ref_at(file, offset)?;
         let covering = self.design.nodes_in_source_range(file, offset, offset + 1);
         // Each node the ref names, with the scope its path was resolved against.
@@ -321,14 +342,14 @@ impl CrossProbe {
         if hits.is_empty() {
             return None;
         }
-        let mut res = self.resolve_candidates(hits);
+        let mut res = self.resolve_candidates(hits, context);
 
         // A spelled-out index stays as recorded. Outside every loop it is a constant,
         // but inside one it may be a genvar expression (`g_lane[i-1].x`) that the model
         // records for one iteration only — so offer the other copies there.
         if covering.iter().any(|&id| self.is_iteration(id)) {
             let anchor = self.path_of(res.selection.anchor);
-            let every = self.resolve_candidates(self.across_loops(&named, |_| true));
+            let every = self.resolve_candidates(self.across_loops(&named, |_| true), context);
             res.alternatives = std::iter::once(every.selection.anchor)
                 .chain(every.alternatives)
                 .filter(|&id| self.path_of(id) != anchor)
@@ -422,7 +443,13 @@ impl CrossProbe {
     /// Generalizes the point resolution so a mapped provenance line-region (#159) picks
     /// the narrowest node it contains, not just the enclosing scope. A one-byte span
     /// reproduces the exact point behaviour.
-    fn resolve_source_range(&self, file: u32, lo: usize, hi: usize) -> Option<Resolution> {
+    fn resolve_source_range(
+        &self,
+        file: u32,
+        lo: usize,
+        hi: usize,
+        context: Option<NodeId>,
+    ) -> Option<Resolution> {
         let cands = self.design.nodes_in_source_range(file, lo, hi);
         let widths: Vec<(NodeId, usize)> = cands
             .iter()
@@ -441,17 +468,23 @@ impl CrossProbe {
             let parent = self.lineage(id).nth(1);
             !parent.is_some_and(|p| is_process(p.kind()) && tied.contains(&p.id()))
         });
-        Some(self.resolve_candidates(inner))
+        Some(self.resolve_candidates(inner, context))
     }
 
     /// Resolve a node (by canonical path) to a selection — e.g. for a click in a
     /// hierarchy/schematic view.
     pub fn from_node_path(&self, path: &str) -> Option<Resolution> {
+        self.from_node_path_in(path, self.context)
+    }
+
+    /// Like [`from_node_path`](Self::from_node_path), using `context` for this call
+    /// instead of mutating `self.context` (#420).
+    pub fn from_node_path_in(&self, path: &str, context: Option<NodeId>) -> Option<Resolution> {
         let ids = self.design.nodes_at_path(path);
         if ids.is_empty() {
             return None;
         }
-        Some(self.resolve_candidates(ids.to_vec()))
+        Some(self.resolve_candidates(ids.to_vec(), context))
     }
 
     // -- waveform → selection ----------------------------------------------
@@ -543,7 +576,7 @@ impl CrossProbe {
 
     /// Group candidates by path, pick a best-kind rep per path, choose the anchor
     /// path against `context`, and surface the other paths as `alternatives`.
-    fn resolve_candidates(&self, candidates: Vec<NodeId>) -> Resolution {
+    fn resolve_candidates(&self, candidates: Vec<NodeId>, context: Option<NodeId>) -> Resolution {
         let mut by_path: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
         for id in candidates {
             by_path
@@ -557,7 +590,7 @@ impl CrossProbe {
             .map(|(p, ids)| (p.clone(), self.best_kind(ids)))
             .collect();
 
-        let anchor_idx = self.choose_anchor(&reps);
+        let anchor_idx = self.choose_anchor(&reps, context);
         let anchor_path = &reps[anchor_idx].0;
         // The full path-equivalence set (as in `selection_for`), not just the
         // candidates that led here: a source click can land on a *view* node —
@@ -594,14 +627,13 @@ impl CrossProbe {
     /// signal of the lane). On a tie or without a context, what one macro call creates is
     /// ranked (#345): a scope, then a register, then the rest. Otherwise the first in path
     /// order: a scope before one inside it, and logic (`$assign3`) before signals.
-    fn choose_anchor(&self, reps: &[(String, NodeId)]) -> usize {
+    fn choose_anchor(&self, reps: &[(String, NodeId)], context: Option<NodeId>) -> usize {
         let rank = |id: NodeId| match self.design.node(id).map(|n| n.kind()) {
             Some(NodeKind::Instance | NodeKind::GenBlock | NodeKind::Interface) => 0,
             Some(NodeKind::Ff | NodeKind::Latch) => 1,
             _ => 2,
         };
-        let scopes: Vec<&str> = self
-            .context
+        let scopes: Vec<&str> = context
             .map(|ctx| self.lineage(ctx).map(|n| n.path()).collect())
             .unwrap_or_default();
         let distance = |id: NodeId| {
