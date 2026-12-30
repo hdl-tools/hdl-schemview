@@ -106,6 +106,8 @@ export const api = {
 
   signalValues: (signalRef: number, sessionId?: string) =>
     invoke<SignalValues>("signal_values", { sessionId, signalRef }),
+  unloadSignals: (signalRefs: number[], sessionId?: string) =>
+    invoke<void>("unload_signals", { sessionId, signalRefs }),
   // A file's text, with U+FFFD for whatever is not UTF-8. Stays the same until the next
   // load, whatever happens to the file.
   sourceText: (file: number, sessionId?: string) =>

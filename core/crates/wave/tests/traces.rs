@@ -178,3 +178,25 @@ fn a_damaged_signal_is_a_clean_error_and_the_others_load() {
     }
     assert!(good.into_iter().all(|v| !v.unwrap().times.is_empty()));
 }
+
+#[test]
+fn unloaded_signals_release_and_reload_cleanly() {
+    for ext in ["fst", "vcd"] {
+        let mut wave = LoadedWave::open(&trace(ext)).expect("open trace");
+        let sig = wave
+            .signals()
+            .into_iter()
+            .find(|v| v.full_name.ends_with(".clk"))
+            .expect("clk signal");
+        let first = wave.signal_values(sig.signal_ref).expect("initial load");
+        assert!(!first.times.is_empty());
+
+        // Unloading frees the decoded buffer; repeating or passing out-of-range refs is a no-op.
+        wave.unload_signals(&[sig.signal_ref, u32::MAX]);
+        wave.unload_signals(&[sig.signal_ref]);
+
+        // Reloading afterwards returns identical values.
+        let reloaded = wave.signal_values(sig.signal_ref).expect("reload");
+        assert_eq!(reloaded, first, "{ext}");
+    }
+}

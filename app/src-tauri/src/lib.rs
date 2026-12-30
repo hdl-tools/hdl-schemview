@@ -398,6 +398,27 @@ async fn signal_values(
     .await
 }
 
+/// Release decoded waveform buffers for signals that have no remaining open lanes (#426).
+/// Idempotent when no session is loaded, matching `unload_design`.
+#[tauri::command]
+async fn unload_signals(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    signal_refs: Vec<u32>,
+) -> CmdResult<()> {
+    if signal_refs.is_empty() {
+        return Ok(());
+    }
+    let Ok(session) = state.slot(session_id).current() else {
+        return Ok(());
+    };
+    blocking(move || {
+        session.unload_signals(&signal_refs);
+        Ok(())
+    })
+    .await
+}
+
 /// The file's text, with U+FFFD for whatever is not UTF-8. The same text until the next
 /// load. Read without the session's lock: on a slow network share this can take a while.
 #[tauri::command]
@@ -530,6 +551,7 @@ pub fn run() {
             probe_node,
             probe_source,
             signal_values,
+            unload_signals,
             source_text,
             source_files,
             name_refs,

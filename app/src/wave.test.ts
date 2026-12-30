@@ -208,19 +208,23 @@ describe("drawTrack", () => {
     const fills: [string, number, number][] = [];
     const labels: string[] = [];
     const strokes: number[] = [];
+    let segments = 0;
     const ctx: Record<string, unknown> = {
       fillRect: (x: number, _y: number, w: number) =>
         fills.push([ctx.fillStyle as string, x, w]),
       stroke: () => strokes.push(fills.length),
+      lineTo: () => {
+        segments++;
+      },
       measureText: () => ({ width: 6 }),
       fillText: (text: string) => labels.push(text),
     };
-    for (const m of ["clearRect", "beginPath", "moveTo", "lineTo"]) ctx[m] = () => {};
+    for (const m of ["clearRect", "beginPath", "moveTo"]) ctx[m] = () => {};
     const canvas = { width: 100, height: 20, getContext: () => ctx };
     const none = { a: null, b: null };
     const shown = canvas as unknown as HTMLCanvasElement;
     drawTrack(shown, values, { t0: 0, t1 }, none, "hex", enumMap, true);
-    return { fills, strokes, labels };
+    return { fills, strokes, segments, labels };
   };
 
   it.each([
@@ -240,9 +244,11 @@ describe("drawTrack", () => {
     expect(paint(vals, 10000).fills).toEqual(columns);
   });
 
-  it("strokes an edge only where a 1-bit level changes", () => {
+  it("strokes an edge only where a 1-bit level changes, batched into one stroke call (#426)", () => {
     const rails = 4; // one per value
-    expect(paint(vc([[0, "0"], [30, "1"], [60, "1"], [80, "0"]]), 100).strokes.length).toBe(rails + 2);
+    const res = paint(vc([[0, "0"], [30, "1"], [60, "1"], [80, "0"]]), 100);
+    expect(res.segments).toBe(rails + 2);
+    expect(res.strokes.length).toBe(1);
   });
 
   it("shows the flip at the start of a merged column", () => {
@@ -314,6 +320,24 @@ describe("zoomWindow", () => {
     const v = zoomWindow({ t0: 0, t1: 1000 }, 2, 500, max);
     expect(v.t0).toBeGreaterThanOrEqual(0);
     expect(v.t1).toBeLessThanOrEqual(max);
+  });
+
+  it("allows zooming down to 1 raw tick even on 100M-tick traces (#426)", () => {
+    const longMax = 100_000_000;
+    let v = { t0: 0, t1: longMax };
+    for (let i = 0; i < 60; i++) {
+      v = zoomWindow(v, 0.5, 50_000_000, longMax);
+    }
+    expect(v.t1 - v.t0).toBeCloseTo(1, 6);
+    expect(v.t0).toBeLessThanOrEqual(50_000_000);
+    expect(v.t1).toBeGreaterThanOrEqual(50_000_000);
+  });
+
+  it("never collapses or widens past max when max is 0 or fractional", () => {
+    const zero = zoomWindow({ t0: 0, t1: 1 }, 0.5, 0.5, 0);
+    expect(zero.t1 - zero.t0).toBeGreaterThanOrEqual(0);
+    const small = zoomWindow({ t0: 0, t1: 0.5 }, 0.1, 0.25, 0.5);
+    expect(small.t1 - small.t0).toBeCloseTo(0.5, 6);
   });
 });
 

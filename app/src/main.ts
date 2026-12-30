@@ -4001,39 +4001,68 @@ function redrawTracks() {
   });
 }
 
-// Size each canvas to its laid-out cell and draw on the current window. Reading
-// clientWidth forces the layout needed to get the real column width; called after a
-// rebuild, on resize, and on every zoom/pan/marker change (no DOM rebuild needed), always
-// through `redrawTracks`.
+// Size each canvas to its laid-out cell and draw on the current window. All DOM geometry
+// reads are batched up front before any canvas/textContent writes so a multi-lane redraw
+// triggers at most one layout pass, canvases resize only when their width changes, and
+// lanes scrolled outside `#wave-list`'s viewport are skipped (#426).
 function paintTracks() {
   const list = $("wave-list");
   const view = currentView();
   const scale = displayScale(state.timescale, state.waveUnit);
   const ruler = list.querySelector<HTMLCanvasElement>(".wave-ruler");
-  if (ruler) {
-    ruler.width = Math.max(1, ruler.clientWidth);
-    ruler.height = RULER_H;
-    drawRuler(ruler, view, state.markers, scale);
-  }
   const canvases = list.querySelectorAll<HTMLCanvasElement>(".wave-track");
   const valueLbls = list.querySelectorAll<HTMLElement>(".wave-val-lbl");
-  // Only non-collapsed groups render tracks, so map against the visible lanes (#182).
-  visibleLaneList().forEach((tr, i) => {
+  const lanes = visibleLaneList();
+
+  // Phase 1: Batch layout reads before mutating any canvas or text node.
+  const rulerW = ruler ? Math.max(1, ruler.clientWidth) : 0;
+  const listRect = list.getBoundingClientRect();
+  const cull = listRect.height > 0;
+  const cullTop = listRect.top - TRACK_H * 2;
+  const cullBottom = listRect.bottom + TRACK_H * 2;
+  const trackWidths: number[] = new Array(lanes.length);
+  const inView: boolean[] = new Array(lanes.length);
+  for (let i = 0; i < lanes.length; i++) {
+    const canvas = canvases[i];
+    if (!canvas) {
+      trackWidths[i] = 0;
+      inView[i] = false;
+      continue;
+    }
+    trackWidths[i] = Math.max(1, canvas.clientWidth);
+    if (cull) {
+      const r = canvas.getBoundingClientRect();
+      inView[i] = r.height === 0 || (r.bottom >= cullTop && r.top <= cullBottom);
+    } else {
+      inView[i] = true;
+    }
+  }
+
+  // Phase 2: All writes (conditional canvas resize + paint + value text).
+  if (ruler) {
+    if (ruler.width !== rulerW) ruler.width = rulerW;
+    if (ruler.height !== RULER_H) ruler.height = RULER_H;
+    drawRuler(ruler, view, state.markers, scale);
+  }
+  const markerT = state.markers.a ?? Number.POSITIVE_INFINITY;
+  for (let i = 0; i < lanes.length; i++) {
+    const tr = lanes[i];
     const radix = tr.radix ?? "hex";
     const canvas = canvases[i];
-    if (canvas) {
-      canvas.width = Math.max(1, canvas.clientWidth);
-      canvas.height = TRACK_H;
+    if (canvas && inView[i]) {
+      const w = trackWidths[i];
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== TRACK_H) canvas.height = TRACK_H;
       drawTrack(canvas, tr.values, view, state.markers, radix, tr.enumMap, tr.showName);
     }
     const vc = valueLbls[i];
     // Value at the primary marker A (prev -> next when A sits on a transition); the
     // latest value when A is unset. Formatted as the state name or the trace's radix.
     if (vc) {
-      const t = state.markers.a ?? Number.POSITIVE_INFINITY;
-      vc.textContent = valueAtMarker(tr.values, t, radix, tr.enumMap, tr.showName);
+      const nextText = valueAtMarker(tr.values, markerT, radix, tr.enumMap, tr.showName);
+      if (vc.textContent !== nextText) vc.textContent = nextText;
     }
-  });
+  }
   updateMarkerReadout();
 }
 
@@ -4080,7 +4109,12 @@ function moveLane(key: number, dir: number) {
 function removeLane(key: number) {
   const found = findLane(key);
   if (!found) return;
-  found.group.waves.splice(found.index, 1);
+  const [removed] = found.group.waves.splice(found.index, 1);
+  // Release wellen's decoded buffer once no remaining lane in this window references it (#426).
+  // Negative refs are derived sub-bus lanes and have no backend signal.
+  if (removed.ref >= 0 && !laneList().some((l) => l.ref === removed.ref)) {
+    void api.unloadSignals([removed.ref], sid)?.catch(() => {});
+  }
   renderWaves(); // a group emptied by removal is preserved, not pruned (#188)
 }
 
@@ -4946,6 +4980,7 @@ function initSettings() {
 // rect (drawing width == clientWidth, so 1 CSS px == 1 device px — see paintTracks).
 function setupWaveInteraction() {
   const list = $("wave-list");
+  list.addEventListener("scroll", redrawTracks, { passive: true });
   const tMax = () => maxTime(laneList());
 
   const zoomBy = (factor: number, pivotT: number) => {

@@ -250,11 +250,16 @@ function laneSummary(signal: SignalValues): LaneSummary {
   return summary;
 }
 
-// The first index at or after `from` whose time satisfies `past`, else the length. Binary
+// The first index in `[from, to)` whose time satisfies `past`, else `to`. Binary
 // search: `past` must stay true once it turns true (samples are time-ordered).
-function firstIndex(times: number[], past: (t: number) => boolean, from = 0): number {
+function firstIndex(
+  times: number[],
+  past: (t: number) => boolean,
+  from = 0,
+  to = times.length,
+): number {
   let lo = from;
-  let hi = times.length;
+  let hi = to;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     if (past(times[mid])) hi = mid;
@@ -272,11 +277,14 @@ export function buildSegments(signal: SignalValues, view: TimeWindow, w: number)
   const xOf = (t: number) => timeToX(t, view.t0, view.t1, w);
   const end = firstIndex(times, (t) => xOf(t) > w + REACH);
   const segs: Segment[] = [];
-  let i = Math.max(0, firstIndex(times, (t) => xOf(t) > -REACH) - 1);
+  let i = Math.max(0, firstIndex(times, (t) => xOf(t) > -REACH, 0, end) - 1);
   while (i < end) {
     const t0 = times[i];
     const nextCol = Math.floor(xOf(t0)) + 1;
-    const j = firstIndex(times, (t) => xOf(t) >= nextCol, i + 1);
+    // Bound the binary search by `end` whenever `times[end]` already sits at or past
+    // `nextCol` (every on-screen column), avoiding searching the whole tail (#426).
+    const hi = end < times.length && xOf(times[end]) >= nextCol ? end : times.length;
+    const j = firstIndex(times, (t) => xOf(t) >= nextCol, i + 1, hi);
     const last = j === times.length;
     const t1 = last ? Math.max(view.t1, t0) : times[j];
     const merged = j - i > 1;
@@ -322,7 +330,7 @@ export function xToTime(x: number, t0: number, t1: number, w: number): number {
 
 // Zoom the window about `pivotT` (the time under the cursor): factor<1 zooms in,
 // >1 zooms out. The pivot keeps its relative position; result clamps to [0, max]
-// with a minimum span so zoom can't collapse.
+// with a minimum span of 1 raw tick so long traces stay zoomable to single cycles (#426).
 export function zoomWindow(
   view: TimeWindow,
   factor: number,
@@ -330,7 +338,7 @@ export function zoomWindow(
   max: number,
 ): TimeWindow {
   const span = view.t1 - view.t0;
-  const minSpan = max > 0 ? max / 100000 : 1;
+  const minSpan = max > 0 ? Math.min(1, max) : 1;
   const newSpan = Math.min(max > 0 ? max : span, Math.max(minSpan, span * factor));
   const frac = span > 0 ? (pivotT - view.t0) / span : 0.5;
   let t0 = pivotT - frac * newSpan;
@@ -641,14 +649,15 @@ export function drawRuler(
   ctx.beginPath();
   ctx.moveTo(0, h - 0.5);
   ctx.lineTo(w, h - 0.5);
-  ctx.stroke();
   // Tick values/labels are computed in display units (window × scale); the pixel x
   // is scale-invariant, so positions still line up with the raw-time tracks.
-  for (const t of tickMarks(view.t0 * scale, view.t1 * scale, w)) {
-    ctx.beginPath();
+  const ticks = tickMarks(view.t0 * scale, view.t1 * scale, w);
+  for (const t of ticks) {
     ctx.moveTo(t.x + 0.5, h);
     ctx.lineTo(t.x + 0.5, h - 4);
-    ctx.stroke();
+  }
+  ctx.stroke();
+  for (const t of ticks) {
     ctx.fillText(t.label, t.x + 2, h - 4);
   }
   const tick = (mt: number | null, color: string) => {
@@ -675,6 +684,7 @@ interface Geom {
 }
 
 // Single-bit: low/high rails joined by vertical edges; x/z drawn as a shaded band.
+// Batched into one path per stroke style to avoid per-segment Canvas2D state churn (#426).
 function drawDigital(
   ctx: CanvasRenderingContext2D,
   segs: Segment[],
@@ -682,42 +692,56 @@ function drawDigital(
   g: Geom,
 ): void {
   ctx.lineWidth = 1.5;
+  ctx.strokeStyle = "#7fd";
+  ctx.fillStyle = "#7fd";
+  let hasKnownStroke = false;
+  let hasUnknown = false;
+
+  ctx.beginPath();
   for (const seg of segs) {
     const x0 = xOf(seg.t0);
     const x1 = xOf(seg.t1);
-    ctx.strokeStyle = ctx.fillStyle = "#7fd";
     if (seg.edge && seg.merged) {
       // The whole pixel, both rails included: a line at t0 would cover parts of pixels and
       // give a fast clock a pattern it does not have.
       ctx.fillRect(Math.floor(x0), g.hi - 0.75, 1, g.lo - g.hi + 1.5);
     } else if (seg.edge) {
-      ctx.beginPath();
       ctx.moveTo(x0, g.hi);
       ctx.lineTo(x0, g.lo);
-      ctx.stroke();
+      hasKnownStroke = true;
     }
     if (isUnknown(seg.value)) {
-      ctx.fillStyle = "rgba(229,115,115,0.30)";
+      hasUnknown = true;
+      continue;
+    }
+    const y = seg.value === "1" ? g.hi : g.lo;
+    ctx.moveTo(x0, y);
+    ctx.lineTo(x1, y);
+    hasKnownStroke = true;
+  }
+  if (hasKnownStroke) ctx.stroke();
+
+  if (hasUnknown) {
+    ctx.fillStyle = "rgba(229,115,115,0.30)";
+    ctx.strokeStyle = UNKNOWN;
+    ctx.beginPath();
+    for (const seg of segs) {
+      if (!isUnknown(seg.value)) continue;
+      const x0 = xOf(seg.t0);
+      const x1 = xOf(seg.t1);
       ctx.fillRect(x0, g.hi, Math.max(1, x1 - x0), g.lo - g.hi);
-      ctx.strokeStyle = UNKNOWN;
-      ctx.beginPath();
       ctx.moveTo(x0, g.hi);
       ctx.lineTo(x1, g.hi);
       ctx.moveTo(x0, g.lo);
       ctx.lineTo(x1, g.lo);
-      ctx.stroke();
-      continue;
     }
-    const y = seg.value === "1" ? g.hi : g.lo;
-    ctx.beginPath();
-    ctx.moveTo(x0, y);
-    ctx.lineTo(x1, y);
     ctx.stroke();
   }
 }
 
 // Multi-bit bus, real, string or event: parallel top/bottom rails that cross over at each
 // transition (the hexagon look), with the value centred in each segment when it fits.
+// Batched into a single stroke pass for all rails, opening chevrons, and crossovers (#426).
 function drawBus(
   ctx: CanvasRenderingContext2D,
   segs: Segment[],
@@ -730,48 +754,47 @@ function drawBus(
 ): void {
   const s = CROSS;
   ctx.lineWidth = 1.25;
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
+  ctx.strokeStyle = "#9cf";
+  ctx.beginPath();
   for (const seg of segs) {
     const x0 = xOf(seg.t0);
     const x1 = xOf(seg.t1);
     const a = seg.edge ? x0 + s : x0;
     const b = seg.last ? x1 : x1 - s;
-    ctx.strokeStyle = "#9cf";
     if (b > a) {
-      ctx.beginPath();
       ctx.moveTo(a, g.hi);
       ctx.lineTo(b, g.hi);
       ctx.moveTo(a, g.lo);
       ctx.lineTo(b, g.lo);
-      ctx.stroke();
     }
     if (!seg.edge) {
       // Open the lane's first segment with a left-facing point.
-      ctx.beginPath();
       ctx.moveTo(x0, g.mid);
       ctx.lineTo(a, g.hi);
       ctx.moveTo(x0, g.mid);
       ctx.lineTo(a, g.lo);
-      ctx.stroke();
+    } else {
+      // Crossover diagonals at each internal transition.
+      ctx.moveTo(x0 - s, g.hi);
+      ctx.lineTo(x0 + s, g.lo);
+      ctx.moveTo(x0 - s, g.lo);
+      ctx.lineTo(x0 + s, g.hi);
     }
+  }
+  ctx.stroke();
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#cfe0ff";
+  for (const seg of segs) {
+    const x0 = xOf(seg.t0);
+    const x1 = xOf(seg.t1);
+    const a = seg.edge ? x0 + s : x0;
+    const b = seg.last ? x1 : x1 - s;
     // Too narrow for any label: skip the formatting and measuring.
     if (visibleLabelX(a, b, g.w, 0) == null) continue;
     const label = shortLabel(kind, displayValue(kind, seg.value, radix, enumMap, showName));
-    ctx.fillStyle = "#cfe0ff";
     const labelX = visibleLabelX(a, b, g.w, ctx.measureText(label).width);
     if (labelX != null) ctx.fillText(label, labelX, g.mid);
-  }
-  // Crossover diagonals at each internal transition.
-  ctx.strokeStyle = "#9cf";
-  for (const seg of segs) {
-    if (!seg.edge) continue;
-    const x = xOf(seg.t0);
-    ctx.beginPath();
-    ctx.moveTo(x - s, g.hi);
-    ctx.lineTo(x + s, g.lo);
-    ctx.moveTo(x - s, g.lo);
-    ctx.lineTo(x + s, g.hi);
-    ctx.stroke();
   }
 }
