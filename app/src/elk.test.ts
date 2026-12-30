@@ -1,7 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import {
   toElk,
   layout,
+  cancelLayout,
+  _setElkFactoryForTest,
   nodeId,
   portId,
   fitZoom,
@@ -1922,3 +1924,126 @@ describe("a wire through an instance (#403)", () => {
     expect(await staysInside(k0(12, 10, true))).toBe(false);
   });
 });
+
+describe("edge label deduplication (#428)", () => {
+  it("attaches an ELK label only to the first representative edge per (netPath, text)", () => {
+    const g: SchematicGraph = {
+      root: "top",
+      nodes: [
+        {
+          id: 1,
+          kind: "Port",
+          label: "clk",
+          path: "top.clk",
+          expandable: false,
+          ports: [{ id: 10, name: "clk", side: "east", path: "top.clk" }],
+        },
+        {
+          id: 2,
+          kind: "FF",
+          label: "ff0",
+          path: "top.ff0",
+          expandable: false,
+          ports: [
+            { id: 20, name: "clk", side: "west", role: "clk", path: "top.clk" },
+            { id: 21, name: "d0", side: "west", path: "top.bus" },
+            { id: 22, name: "d1", side: "west", path: "top.bus" },
+          ],
+        },
+        {
+          id: 3,
+          kind: "FF",
+          label: "ff1",
+          path: "top.ff1",
+          expandable: false,
+          ports: [
+            { id: 30, name: "clk", side: "west", role: "clk", path: "top.clk" },
+            { id: 31, name: "alt_clk", side: "west", role: "clk", path: "top.sub.clk" },
+          ],
+        },
+      ],
+      edges: [
+        // Fan-out of the same net: only e0 gets an ELK label.
+        { id: 0, source: 10, target: 20, net: "clk", net_path: "top.clk" },
+        { id: 1, source: 10, target: 30, net: "clk", net_path: "top.clk" },
+        // Distinct net sharing the same short name ("clk"): keeps its own label.
+        { id: 2, source: 10, target: 31, net: "clk", net_path: "top.sub.clk" },
+        // Same net path with distinct bit slice text: each bit keeps its own label.
+        { id: 3, source: 10, target: 21, net: "bus[0]", net_path: "top.bus" },
+        { id: 4, source: 10, target: 22, net: "bus[1]", net_path: "top.bus" },
+      ],
+    };
+    const elk = toElk(g);
+    const labelOf = (id: string) => elk.edges.find((e) => e.id === id)?.labels?.[0]?.text;
+    expect(labelOf("e0")).toBe("clk");
+    expect(labelOf("e1")).toBeUndefined();
+    expect(labelOf("e2")).toBe("clk");
+    expect(labelOf("e3")).toBe("bus[0]");
+    expect(labelOf("e4")).toBe("bus[1]");
+  });
+});
+
+describe("cancelable ELK worker (#428)", () => {
+  afterEach(() => {
+    _setElkFactoryForTest(null);
+  });
+
+  const tiny: SchematicGraph = {
+    root: "top",
+    nodes: [{ id: 1, kind: "Instance", label: "u", path: "top.u", expandable: false, ports: [] }],
+    edges: [],
+  };
+
+  it("reuses one worker for sequential layouts and terminates + respawns when superseded", async () => {
+    const runners: Array<{
+      terminateWorker: ReturnType<typeof vi.fn>;
+      pending: Array<{ resolve: (v: unknown) => void }>;
+    }> = [];
+    const factory = vi.fn(async () => {
+      const rec = {
+        terminateWorker: vi.fn(),
+        pending: [] as Array<{ resolve: (v: unknown) => void }>,
+      };
+      runners.push(rec);
+      return {
+        layout: () =>
+          new Promise((resolve) => {
+            rec.pending.push({ resolve });
+          }),
+        terminateWorker: rec.terminateWorker,
+      };
+    });
+    _setElkFactoryForTest(factory);
+
+    // 1. Sequential layout completes and keeps the worker alive for reuse.
+    const first = layout(tiny);
+    await vi.waitFor(() => expect(runners[0]?.pending).toHaveLength(1));
+    runners[0].pending[0].resolve({ id: "first" });
+    expect(await first).toEqual({ id: "first" });
+    expect(runners[0].terminateWorker).not.toHaveBeenCalled();
+
+    // 2. Second layout starts on the same worker, then a third supersedes it mid-flight.
+    const slow = layout(tiny);
+    await vi.waitFor(() => expect(runners[0].pending).toHaveLength(2));
+    expect(factory).toHaveBeenCalledTimes(1);
+
+    const newer = layout(tiny);
+    // Superseded job terminates worker 0 immediately and resolves its own promise to null.
+    expect(runners[0].terminateWorker).toHaveBeenCalledTimes(1);
+    expect(await slow).toBeNull();
+
+    // Worker 1 is spawned for the superseding layout.
+    await vi.waitFor(() => expect(runners[1]?.pending).toHaveLength(1));
+    expect(factory).toHaveBeenCalledTimes(2);
+    runners[1].pending[0].resolve({ id: "newer" });
+    expect(await newer).toEqual({ id: "newer" });
+
+    // 3. Explicit cancelLayout() terminates an in-flight worker too.
+    const cancelled = layout(tiny);
+    await vi.waitFor(() => expect(runners[1].pending).toHaveLength(2));
+    cancelLayout();
+    expect(runners[1].terminateWorker).toHaveBeenCalledTimes(1);
+    expect(await cancelled).toBeNull();
+  });
+});
+

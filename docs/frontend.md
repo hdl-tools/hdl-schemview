@@ -115,7 +115,10 @@ fetches one scope, and `showInSchematic` tries the enclosing scopes from the ins
   logged, and the schematic stays as it is.
 - **The last request wins.** Scopes and traces take their number from one counter, `navGen`,
   and an answer that is no longer the latest is dropped. So is a failure, which concerns
-  nothing the user still waits for. `schemGen` does the same for the layout that follows.
+  nothing the user still waits for. `schemGen` does the same for the layout that follows,
+  and `cancelLayout()` in `elk.ts` (#428) immediately terminates any busy ELK Web Worker
+  when a newer layout or `clearCanvas` supersedes it so an abandoned dense scope cannot
+  head-of-line block the next navigation (a fresh worker is spawned on demand).
 - `viewCache` holds the zoom and scroll position each scope was left with, and
   `rememberCurrentView` fills it when a scope makes way for another or for a trace, or its tab
   is hidden. It skips a scope that is still being laid out, as the zoom is not its own then,
@@ -124,12 +127,12 @@ fetches one scope, and `showInSchematic` tries the enclosing scopes from the ins
 ### Rendering
 
 `elk.ts` turns a `SchematicGraph` into an ELK layout and then SVG DOM. `toElk`/`layout`
-take an optional `LayoutOpts { affordances }` reserving an outboard `AFFORD_GUTTER` per
+take an optional `LayoutOpts { affordances, trunks }` reserving an outboard `AFFORD_GUTTER` per
 wall for trace mode's controls — a **view** property, not a graph one, so the hierarchy
-view's spacing is untouched. It is applied once in `withAffordanceMargins` around the
-per-kind dispatch rather than threaded through all six sizers, and it **parses and adds
-to** any `elk.margins` a sizer already set (gate and mux set them for constant labels)
-instead of clobbering it.
+view's spacing is untouched — and reusing the renderer's `trunkGroups(graph)` pass (#428). It
+is applied once in `withAffordanceMargins` around the per-kind dispatch rather than threaded
+through all six sizers, and it **parses and adds to** any `elk.margins` a sizer already set
+(gate and mux set them for constant labels) instead of clobbering it.
 
 `assignChild` is the **one** sizer that also reads `affordances` (#295). The gutter is
 horizontal and an assign's problem is vertical: its pins sit ~6px apart, closer than a
@@ -158,11 +161,15 @@ in hierarchy and trace views alike because it is a model fact, not a mode. A tru
 a bundle name, not a net, so it never takes one. Wire labels still have no collision
 avoidance; longer text does not change that.
 
-**One label per net and text (#355).** The wires of a net share one label, which moves to
-whichever of them is on screen. Wires belong together when net path *and* text agree. Text
-alone would join two nets of the same name, which a trace across instances can draw side by
-side (both lanes' `trap`), and the label would select only one of them. The path alone would
-join the bits of one net (`core_trap[0]`, `core_trap[1]`).
+**One label per net and text (#355, #428).** The wires of a net share one label, which moves
+to whichever of them is on screen. Wires belong together when net path *and* text agree
+(`edgeLabelKey` / `edgeLabelText`). Text alone would join two nets of the same name, which a
+trace across instances can draw side by side (both lanes' `trap`), and the label would select
+only one of them. The path alone would join the bits of one net (`core_trap[0]`,
+`core_trap[1]`). `toElk` attaches a sized ELK label to only one representative edge per
+`(netPath, text)` group so high-fanout nets do not multiply dummy ELK label nodes, while
+`renderSchematic` still derives `edgeLabelText` for every edge so all fan-out segments feed
+the single `<text>` label's viewport placement.
 
 **Interface trunk wires.** The backend emits one `SchEdge` per member tap — that is the
 cross-probe truth — and the frontend collapses each (raw port, consumer box, wall) group
@@ -211,10 +218,11 @@ Three handlers remain per-element on purpose: the two dangling-output labels (pr
 with no selection and no fallback, so not a node hit) and the trace expand control (a
 control closing over a direction, a handful per trace rather than one per glyph).
 
-Selection is indexed at render time — `nodeEls` by id, `wireEls` cached, and `lit`
-tracking what currently carries `.sel` — so a click stops re-querying the pane. `lit` is
-seeded from the rendered DOM because glyphs are drawn with `.sel` already applied when
-they are the selection, and it copies the index's bucket rather than aliasing it.
+Selection is indexed incrementally during SVG construction (#267, #428) — `nodeEls` by id,
+`wireElsByNet` / `wireElsByTrunk` by net and bundle path, and `lit` tracking what currently
+carries `.sel` — eliminating both per-click DOM queries and render-time `querySelectorAll`
+sweeps. `lit` copies the index's bucket rather than aliasing it, and `selectWire` lights
+only the indexed buckets for the clicked net and trunk.
 
 ### Trace mode
 
