@@ -505,6 +505,90 @@ fn session_is_sync_and_serves_queries_and_wave_reads_by_shared_ref() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn fork_shares_design_and_isolates_trace_swaps() {
+    use std::sync::Arc;
+
+    let main = session();
+    let same = main.fork(None).unwrap();
+    assert!(
+        Arc::ptr_eq(&main.shared_design(), &same.shared_design()),
+        "same-trace fork must share the elaborated Arc<Design>"
+    );
+    assert_eq!(same.origin(), main.origin());
+    assert_eq!(
+        same.probe_node("picorv32_soc.clk", None)
+            .unwrap()
+            .wave
+            .full_name,
+        "tb.dut.clk"
+    );
+
+    // Explicit same trace path also shares without re-opening.
+    let same_path = main
+        .fork(Some(&fixture("traces/picorv32_soc.fst")))
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &main.shared_design(),
+        &same_path.shared_design()
+    ));
+
+    // Forking with a different trace shares Arc<Design> and leaves `main` untouched.
+    let dir = std::env::temp_dir().join(format!("svxprobe-gui-fork-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vcd = dir.join("other.vcd");
+    std::fs::write(
+        &vcd,
+        "$timescale 1ns $end\n$scope module picorv32_soc $end\n\
+         $var wire 1 ! clk $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n#11\n1!\n",
+    )
+    .unwrap();
+    let mut other = main.fork(Some(vcd.to_str().unwrap())).unwrap();
+    assert!(Arc::ptr_eq(&main.shared_design(), &other.shared_design()));
+    assert_eq!(
+        other
+            .probe_node("picorv32_soc.clk", None)
+            .unwrap()
+            .wave
+            .full_name,
+        "picorv32_soc.clk"
+    );
+    assert_eq!(
+        main.probe_node("picorv32_soc.clk", None)
+            .unwrap()
+            .wave
+            .full_name,
+        "tb.dut.clk"
+    );
+
+    // Swapping the forked session's trace back to FST leaves `main` unaffected and
+    // still shares the same Arc<Design>.
+    other
+        .load_trace(&fixture("traces/picorv32_soc.fst"))
+        .unwrap();
+    assert!(Arc::ptr_eq(&main.shared_design(), &other.shared_design()));
+    assert_eq!(
+        other
+            .probe_node("picorv32_soc.clk", None)
+            .unwrap()
+            .wave
+            .full_name,
+        "tb.dut.clk"
+    );
+
+    // Forking explicitly with an empty trace yields a traceless session sharing Arc<Design>.
+    let empty = main.fork(Some("")).unwrap();
+    assert!(Arc::ptr_eq(&main.shared_design(), &empty.shared_design()));
+    assert!(
+        !empty
+            .probe_node("picorv32_soc.clk", None)
+            .unwrap()
+            .wave
+            .in_trace
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A copy of the fixture model and VCD whose wave_index cache write lands on the trace
 /// itself: the trace is a symbolic link to where the cache goes. That write happens after
 /// matching, so a second open of the trace would find garbage (#336).

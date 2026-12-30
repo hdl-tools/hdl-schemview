@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use serde::Serialize;
 use svxprobe_gui::appimage::user_path;
 use svxprobe_gui::{
-    ConeLimits, HarnessReport, NameRefDto, ProbeResponse, Projection, Session, SignalEntry,
-    SourceFile, StartupArgs, StartupError, TraceStepReq, TreeNode,
+    ConeLimits, DesignOrigin, HarnessReport, NameRefDto, ProbeResponse, Projection, Session,
+    SignalEntry, SourceFile, StartupArgs, StartupError, TraceStepReq, TreeNode,
 };
 
 mod bench;
@@ -63,12 +63,6 @@ impl Slot {
             .ok_or_else(|| format!("no design loaded for session '{}'", self.id))
     }
 
-    /// Run `f` against the current session without holding the slot lock.
-    fn with<T>(&self, f: impl FnOnce(&Session) -> CmdResult<T>) -> CmdResult<T> {
-        let session = self.current()?;
-        f(&session)
-    }
-
     /// Put `session` in place. The previous session is freed after the lock is released,
     /// since that takes a while for a large one.
     fn store(&self, session: Session, report: HarnessReport) -> Loaded {
@@ -96,15 +90,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Sessions keyed by id; independent windows own separate entries (#168). A slot is
-/// created on first use and stays: it is tiny once its session is dropped.
+/// Sessions keyed by id; independent windows own separate entries (#168). Slots are
+/// created on load/fork and removed on `unload_design` once idle (#421).
 #[derive(Default)]
 struct AppState(Mutex<HashMap<String, Arc<Slot>>>);
 
 impl AppState {
-    /// The slot of `session_id`, defaulting to [`DEFAULT_SESSION`].
+    fn key(session_id: Option<String>) -> String {
+        session_id.unwrap_or_else(|| DEFAULT_SESSION.to_string())
+    }
+
+    /// The slot of `session_id`, creating one if absent. Used only by commands that
+    /// load/mutate a session (`change_session`).
     fn slot(&self, session_id: Option<String>) -> Arc<Slot> {
-        let id = session_id.unwrap_or_else(|| DEFAULT_SESSION.to_string());
+        let id = Self::key(session_id);
         let new = |id: &String| {
             Arc::new(Slot {
                 id: id.clone(),
@@ -114,6 +113,32 @@ impl AppState {
         };
         let mut slots = lock(&self.0);
         Arc::clone(slots.entry(id).or_insert_with_key(new))
+    }
+
+    /// Look up an existing slot without inserting a new entry.
+    fn existing_slot(&self, id: &str) -> Option<Arc<Slot>> {
+        lock(&self.0).get(id).cloned()
+    }
+
+    /// Snapshot the current session handle without inserting a slot for unknown ids.
+    fn current(&self, session_id: Option<String>) -> CmdResult<Arc<Session>> {
+        let id = Self::key(session_id);
+        match self.existing_slot(&id) {
+            Some(slot) => slot.current(),
+            None => Err(format!("no design loaded for session '{id}'")),
+        }
+    }
+
+    /// Remove `id` from the map when `slot` is still empty and no other caller holds
+    /// a handle to it (no queued `change_session` waiter, #421).
+    fn remove_if_idle(&self, id: &str, slot: &Arc<Slot>) {
+        let mut slots = lock(&self.0);
+        if slots.get(id).is_some_and(|s| Arc::ptr_eq(s, slot))
+            && Arc::strong_count(slot) == 2
+            && lock(&slot.session).is_none()
+        {
+            slots.remove(id);
+        }
     }
 }
 
@@ -145,7 +170,8 @@ fn with_session<T>(
     session_id: Option<String>,
     f: impl FnOnce(&Session) -> CmdResult<T>,
 ) -> CmdResult<T> {
-    state.slot(session_id).with(f)
+    let session = state.current(session_id)?;
+    f(&session)
 }
 
 /// Run slow `work` on a thread of its own, not on one of the few that serve all async
@@ -163,7 +189,7 @@ async fn blocking_session<T: Send + 'static>(
     session_id: Option<String>,
     work: impl FnOnce(&Session) -> CmdResult<T> + Send + 'static,
 ) -> CmdResult<T> {
-    let session = state.slot(session_id).current()?;
+    let session = state.current(session_id)?;
     blocking(move || work(&session)).await
 }
 
@@ -228,6 +254,39 @@ async fn elaborate_and_load(
     .await
 }
 
+/// Fork an existing session into `session_id`, sharing its `Arc<Design>` and source
+/// table without re-ingesting or re-elaborating (#421).
+///
+/// When `origin` is provided, verifies the source session was loaded from the same
+/// design inputs; returns `Ok(None)` if the source session is missing or holds a
+/// different design so the caller can fall back to `load_design`/`elaborate_and_load`.
+/// When `trace` matches the source session's current trace (or is `None`), also
+/// shares `TraceMatch` and `LoadedWave` with zero disk I/O.
+#[tauri::command]
+async fn fork_session(
+    state: State<'_, AppState>,
+    from_session_id: Option<String>,
+    session_id: String,
+    trace: Option<String>,
+    origin: Option<DesignOrigin>,
+) -> CmdResult<Option<Loaded>> {
+    let Ok(source) = state.current(from_session_id) else {
+        return Ok(None);
+    };
+    if let Some(expected) = origin {
+        let expected = expected.map_paths(user_path);
+        if source.origin() != Some(&expected) {
+            return Ok(None);
+        }
+    }
+    let trace = trace.map(user_path);
+    change_session(&state, Some(session_id), move |slot| {
+        let forked = source.fork(trace.as_deref()).map_err(fmt_err)?;
+        Ok(Some(slot.store(forked, HarnessReport::default())))
+    })
+    .await
+}
+
 /// Swap a session's trace, reusing its already-ingested design (#176). Backs a waveform
 /// pane's "Load trace…" (#170): the design is unchanged, so this skips the model
 /// re-ingest — and, for a designlist, the whole re-elaboration — that a full
@@ -255,17 +314,27 @@ async fn load_trace(
     .await
 }
 
-/// Drop a session (window closed, #168). Idempotent — unloading an unknown id is a
-/// no-op, so a double close or a never-loaded pane can't error. Closing a window that is
-/// still loading drops the session once the load is done.
+/// Drop a session (window closed, #168) and remove its idle `AppState` entry (#421).
+/// Idempotent — unloading an unknown id is a no-op, so a double close or a
+/// never-loaded pane can't error. Closing a window that is still loading drops the
+/// session once the load is done.
 #[tauri::command]
 async fn unload_design(state: State<'_, AppState>, session_id: Option<String>) -> CmdResult<()> {
-    change_session(&state, session_id, |slot| {
-        let old = lock(&slot.session).take();
-        drop(old);
-        Ok(())
-    })
-    .await
+    let id = AppState::key(session_id);
+    let Some(slot) = state.existing_slot(&id) else {
+        return Ok(());
+    };
+    let _turn = slot.changing.lock().await;
+    let old = lock(&slot.session).take();
+    if let Some(old) = old {
+        blocking(move || {
+            drop(old);
+            Ok(())
+        })
+        .await?;
+    }
+    state.remove_if_idle(&id, &slot);
+    Ok(())
 }
 
 /// `async` + `spawn_blocking` because dense or gate-level scopes can build thousands
@@ -409,7 +478,7 @@ async fn unload_signals(
     if signal_refs.is_empty() {
         return Ok(());
     }
-    let Ok(session) = state.slot(session_id).current() else {
+    let Ok(session) = state.current(session_id) else {
         return Ok(());
     };
     blocking(move || {
@@ -541,6 +610,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             load_design,
             elaborate_and_load,
+            fork_session,
             load_trace,
             unload_design,
             scope_graph,
@@ -967,5 +1037,138 @@ mod tests {
         let a = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let b = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(a == "picorv32_soc" || b == "picorv32_soc");
+    }
+
+    #[test]
+    fn fork_session_shares_design_and_checks_origin() {
+        let app = app();
+        let state = app.state::<AppState>();
+        let matching_origin = DesignOrigin::Model {
+            model: fixture("golden/hierarchy.json"),
+            excluded: vec![],
+            src_root: fixture("../.."),
+        };
+
+        // 1. Fork with matching origin and same trace shares Arc<Design>.
+        let forked = block_on(fork_session(
+            state.clone(),
+            Some(DEFAULT_SESSION.into()),
+            "waveform-1".into(),
+            Some(fixture("traces/picorv32_soc.fst")),
+            Some(matching_origin.clone()),
+        ))
+        .unwrap()
+        .expect("matching origin must fork");
+        assert_eq!(forked.top, "picorv32_soc");
+        let main_sess = state.current(None).unwrap();
+        let w1_sess = state.current(Some("waveform-1".into())).unwrap();
+        assert!(Arc::ptr_eq(
+            &main_sess.shared_design(),
+            &w1_sess.shared_design()
+        ));
+
+        // 2. Independent load_trace swap on waveform-1 does not mutate main.
+        let dir = scratch("fork-swap");
+        let vcd = write_vcd(&dir);
+        block_on(load_trace(
+            state.clone(),
+            Some("waveform-1".into()),
+            vcd.clone(),
+        ))
+        .unwrap();
+        assert_eq!(clk(app.handle()), FST_CLK);
+        let w1_clk = probe_node(
+            state.clone(),
+            Some("waveform-1".into()),
+            "picorv32_soc.clk".into(),
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .wave
+        .full_name;
+        assert_eq!(w1_clk, OTHER_CLK);
+
+        // 3. Forking with a different trace than main still shares Arc<Design>.
+        let forked2 = block_on(fork_session(
+            state.clone(),
+            Some(DEFAULT_SESSION.into()),
+            "waveform-2".into(),
+            Some(vcd),
+            Some(matching_origin),
+        ))
+        .unwrap()
+        .expect("same design with different trace must still fork");
+        assert_eq!(forked2.top, "picorv32_soc");
+        let w2_sess = state.current(Some("waveform-2".into())).unwrap();
+        assert!(Arc::ptr_eq(
+            &main_sess.shared_design(),
+            &w2_sess.shared_design()
+        ));
+        let w2_clk = probe_node(
+            state.clone(),
+            Some("waveform-2".into()),
+            "picorv32_soc.clk".into(),
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .wave
+        .full_name;
+        assert_eq!(w2_clk, OTHER_CLK);
+
+        // 4. Origin mismatch or missing source returns Ok(None) so caller falls back.
+        let wrong_origin = DesignOrigin::Model {
+            model: fixture("golden/other.json"),
+            excluded: vec![],
+            src_root: fixture("../.."),
+        };
+        assert!(block_on(fork_session(
+            state.clone(),
+            Some(DEFAULT_SESSION.into()),
+            "waveform-3".into(),
+            None,
+            Some(wrong_origin),
+        ))
+        .unwrap()
+        .is_none());
+        assert!(block_on(fork_session(
+            state.clone(),
+            Some("no-such-parent".into()),
+            "waveform-3".into(),
+            None,
+            None,
+        ))
+        .unwrap()
+        .is_none());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unload_design_cleans_up_idle_app_state_entries() {
+        let app = app();
+        let state = app.state::<AppState>();
+        block_on(fork_session(
+            state.clone(),
+            None,
+            "waveform-1".into(),
+            None,
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(lock(&state.0).contains_key("waveform-1"));
+
+        block_on(unload_design(state.clone(), Some("waveform-1".into()))).unwrap();
+        assert!(
+            !lock(&state.0).contains_key("waveform-1"),
+            "idle slot must be removed from AppState on unload_design"
+        );
+
+        // Querying or unloading an unknown session must not allocate a slot.
+        assert!(trace_timescale(state.clone(), Some("waveform-99".into())).is_err());
+        block_on(unload_design(state.clone(), Some("waveform-99".into()))).unwrap();
+        assert!(!lock(&state.0).contains_key("waveform-99"));
     }
 }

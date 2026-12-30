@@ -358,10 +358,14 @@ session for later ones.
 
 **Multi-session:** every command except `startup_args` takes an optional `session_id`;
 omitting it targets the `"main"` session, so single-session behavior is unchanged. Each
-independent waveform window passes its own id (its window label, e.g. `waveform-1`) to
-load and query a separate trace of the same design. Main and schematic panes omit it, and
-so does a waveform window when it asks where a lane's signal is in the design that main
-shows (#321).
+independent waveform window passes its own id (its window label, e.g. `waveform-1`) and
+starts via `fork_session` (#421) — sharing `"main"`'s `Arc<Design>` and source table (plus
+`Arc<TraceMatch>` and `LoadedWave` when the trace matches) without re-ingesting or
+re-elaborating, falling back to `load_design`/`elaborate_and_load` only when `"main"` is
+absent or holds a different design. Closing a waveform window calls `unload_design`, which
+drops the session and removes its idle `Slot` from `AppState`. Main and schematic panes
+omit `session_id`, and so does a waveform window when it asks where a lane's signal is in
+the design that main shows (#321).
 Detached pane windows are created from the frontend via `WebviewWindow`, not a Rust
 command; `capabilities/default.json` grants the window/webview permissions and scopes them
 to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.
@@ -370,8 +374,9 @@ to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.
 | --- | --- | --- |
 | `load_design` | `model, trace, excluded[], srcRoot` | `Loaded` — `{top, errors, messages}` |
 | `elaborate_and_load` | `filelist, top, incdirs[], trace, excluded[], srcRoot, hlsSrc[]?` | `Loaded` |
+| `fork_session` | `fromSessionId?, sessionId, trace?, origin?` | `Loaded \| null` — shares `Arc<Design>` (+ trace when matching); `null` if source missing/mismatched |
 | `load_trace` | `trace` | `()` — swaps the trace, reusing the ingested design |
-| `unload_design` | — | `()` — drops the session; idempotent |
+| `unload_design` | — | `()` — drops the session and cleans up its idle `AppState` slot; idempotent |
 | `scope_graph` | `scope, projection?` | `SchematicGraph` |
 | `hierarchy_tree` | `scope, depth` | `TreeNode` (lazy; `expandable` beyond `depth`) |
 | `scope_signals` | `scope` | `SignalEntry[]` |
@@ -401,6 +406,10 @@ Notes on the less obvious ones:
   of errors, read off its closing line. A model file does not carry either: `0` and `""`.
 - **An empty `trace`** in either load command opens the design without one (#339). No signal
   is in the trace, there is no timescale and no match cache file, until `load_trace`.
+- **`fork_session`** snapshots `fromSessionId`'s `Arc<Session>`, checks `origin` against
+  its `DesignOrigin` (returning `Ok(None)` on mismatch or missing parent so the frontend
+  falls back to a full load), and creates the new session sharing `Arc<Design>` and
+  `sources` — plus `Arc<TraceMatch>` and `LoadedWave` when `trace` matches (#421).
 - **`load_trace`** opens and matches the trace before it changes the session, which
   answers for the old trace until then and keeps it if the new one cannot be loaded.
 - **`scope_signals`** errors for a non-scope path. It pairs with `hierarchy_tree`: that

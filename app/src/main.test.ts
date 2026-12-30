@@ -10,7 +10,10 @@ import type { Loaded, NodeRef, ProbeResponse, SignalValues, SourceFile } from ".
 
 const api = vi.hoisted(() => ({
   loadDesign: vi.fn(),
+  elaborateAndLoad: vi.fn(),
+  forkSession: vi.fn(),
   loadTrace: vi.fn(),
+  unloadDesign: vi.fn(),
   hierarchyTree: vi.fn(),
   scopeSignals: vi.fn(),
   scopeGraph: vi.fn(),
@@ -28,14 +31,22 @@ const api = vi.hoisted(() => ({
 vi.mock("./api", () => ({ api }));
 
 // The windows a pop-out creates, and the file picker "Load trace…" opens.
-const windows = vi.hoisted(() => ({ opened: vi.fn() }));
+const windows = vi.hoisted(() => ({
+  opened: vi.fn(),
+  listeners: new Map<string, () => void>(),
+}));
 vi.mock("@tauri-apps/api/webviewWindow", () => ({
   WebviewWindow: class {
     static getAll = async () => [];
+    label: string;
     constructor(label: string, opts: { url: string }) {
+      this.label = label;
       windows.opened(label, opts.url);
     }
-    once = async () => () => {};
+    once = async (event: string, cb: () => void) => {
+      windows.listeners.set(`${this.label}:${event}`, cb);
+      return () => {};
+    };
   },
 }));
 const dialog = vi.hoisted(() => ({ open: vi.fn() }));
@@ -131,9 +142,13 @@ let texts: Record<number, string>;
 
 beforeEach(async () => {
   vi.resetAllMocks();
+  windows.listeners.clear();
   files = [{ id: 0, path: "top.sv", language: "systemverilog" }];
   texts = { 0: "module old;" };
   api.loadDesign.mockResolvedValue(loaded());
+  api.elaborateAndLoad.mockResolvedValue(loaded());
+  api.forkSession.mockResolvedValue(loaded());
+  api.unloadDesign.mockResolvedValue(undefined);
   api.hierarchyTree.mockImplementation(async (path: string) => ({
     label: path,
     path,
@@ -927,13 +942,15 @@ describe("moving between scopes (#354)", () => {
         "detach:waveform-1:wave",
         JSON.stringify({ load: { mode: "model", model: "m", trace: "t", excluded: [], srcRoot: "" } }),
       );
-      api.loadDesign.mockResolvedValueOnce({ ...loaded(), top: "new_top" });
+      api.forkSession.mockResolvedValueOnce({ ...loaded(), top: "new_top" });
       await bootPage("?pane=waveform&win=waveform-1");
       api.loadDesign.mockClear();
+      api.forkSession.mockClear();
       api.scopeGraph.mockClear();
       await bus.designLoaded.publish("other");
       await flush();
       expect(api.loadDesign).not.toHaveBeenCalled();
+      expect(api.forkSession).not.toHaveBeenCalled();
       expect(api.scopeGraph).not.toHaveBeenCalled();
       expect($("wave-picker-tree").textContent).toContain("new_top");
     });
@@ -1965,6 +1982,7 @@ describe("popping out the waveform (#343)", () => {
 
   it("keeps the lanes' names when its design does not load", async () => {
     await popOut();
+    api.forkSession.mockResolvedValue(null);
     api.loadDesign.mockRejectedValue("no such file");
     api.probeNode.mockRejectedValue("no design loaded");
     await bootPage(windows.opened.mock.lastCall![1]);
@@ -2016,10 +2034,40 @@ describe("popping out the waveform (#343)", () => {
     await popOut();
     ($("trace") as HTMLInputElement).value = "b.fst";
     await load();
+    api.loadDesign.mockClear();
+    api.forkSession.mockClear();
     await enterPopOut();
-    expect(api.loadDesign.mock.lastCall![1]).toBe("a.fst");
+    expect(api.forkSession.mock.lastCall![0]).toBe("waveform-1");
+    expect(api.forkSession.mock.lastCall![1]).toBe("main");
+    expect(api.forkSession.mock.lastCall![2]).toBe("a.fst");
+    expect(api.loadDesign).not.toHaveBeenCalled();
     // A trace entry number means nothing to another session: the lane is found by path.
     expect(laneNames()).toEqual(["top.bus"]);
+  });
+
+  it("forks main's session without re-ingesting, falling back only when fork returns null (#421)", async () => {
+    await popOut();
+    api.loadDesign.mockClear();
+    api.elaborateAndLoad.mockClear();
+    api.forkSession.mockClear();
+    await enterPopOut();
+    expect(api.forkSession).toHaveBeenCalledOnce();
+    expect(api.loadDesign).not.toHaveBeenCalled();
+    expect(api.elaborateAndLoad).not.toHaveBeenCalled();
+
+    // When main no longer holds the matching design, forkSession returns null and
+    // the pop-out falls back to a full load.
+    api.forkSession.mockResolvedValueOnce(null);
+    await enterPopOut();
+    expect(api.loadDesign).toHaveBeenCalledOnce();
+  });
+
+  it("unloads the detached waveform session when its window closes (#421)", async () => {
+    await popOut();
+    const onDestroyed = windows.listeners.get("waveform-1:tauri://destroyed");
+    expect(onDestroyed).toBeTypeOf("function");
+    onDestroyed!();
+    expect(api.unloadDesign).toHaveBeenCalledWith("waveform-1");
   });
 
   it("looks a lane up by path, and names one its trace no longer has", async () => {
@@ -2097,7 +2145,7 @@ describe("popping out the waveform (#343)", () => {
     $("load-trace").click();
     await vi.waitFor(() => expect(logged()).toContain("loaded trace other.fst"));
     await enterPopOut(); // the same window, reloaded
-    expect(api.loadDesign.mock.lastCall![1]).toBe("other.fst");
+    expect(api.forkSession.mock.lastCall![2]).toBe("other.fst");
     expect(laneNames()).toEqual(["top.bus.valid", "top.bus", "top.state"]);
   });
 
@@ -2599,7 +2647,7 @@ describe("acting while a load or a trace swap runs (#337)", () => {
 
   it("keeps what a waveform window is sent while its session loads", async () => {
     const slow = deferred<Loaded>();
-    api.loadDesign.mockReturnValueOnce(slow.promise);
+    api.forkSession.mockReturnValueOnce(slow.promise);
     await bootWavePopOut();
     api.probeNode.mockClear();
     await bus.publish(bus.crossProbeSelection(probe(0), ["waveform"], "main", "waveform-1"));

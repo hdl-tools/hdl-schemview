@@ -436,6 +436,63 @@ fn pick_source_path(src_root: &Path, path: &Path, exists: impl Fn(&Path) -> bool
     }
 }
 
+/// Identifies the design inputs a [`Session`] was built from (excluding `trace`,
+/// which can be swapped independently), so `fork_session` can verify a parent
+/// session still holds the same design before sharing its `Arc<Design>` (#421).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum DesignOrigin {
+    #[serde(rename_all = "camelCase")]
+    Model {
+        model: String,
+        excluded: Vec<String>,
+        src_root: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Filelist {
+        filelist: String,
+        top: String,
+        incdirs: Vec<String>,
+        excluded: Vec<String>,
+        src_root: String,
+        #[serde(default)]
+        hls_src: Vec<String>,
+    },
+}
+
+impl DesignOrigin {
+    /// Normalize all path fields with `f` (e.g. `appimage::user_path`) so comparisons
+    /// agree with the normalized paths used during loading.
+    pub fn map_paths(self, mut f: impl FnMut(String) -> String) -> Self {
+        match self {
+            Self::Model {
+                model,
+                excluded,
+                src_root,
+            } => Self::Model {
+                model: f(model),
+                excluded,
+                src_root: f(src_root),
+            },
+            Self::Filelist {
+                filelist,
+                top,
+                incdirs,
+                excluded,
+                src_root,
+                hls_src,
+            } => Self::Filelist {
+                filelist: f(filelist),
+                top,
+                incdirs: incdirs.into_iter().map(&mut f).collect(),
+                excluded,
+                src_root: f(src_root),
+                hls_src: hls_src.into_iter().map(&mut f).collect(),
+            },
+        }
+    }
+}
+
 /// Opens traces for one session's design. Apart from the session, which can keep
 /// answering for its current trace in the meantime (#337).
 pub struct TraceLoader {
@@ -448,7 +505,8 @@ pub struct TraceLoader {
 pub struct LoadedTrace {
     wave: Option<Arc<Mutex<LoadedWave>>>,
     timescale: Option<TraceTimescale>,
-    links: TraceMatch,
+    links: Arc<TraceMatch>,
+    path: Option<String>,
 }
 
 fn lock_wave(m: &Mutex<LoadedWave>) -> MutexGuard<'_, LoadedWave> {
@@ -469,7 +527,8 @@ impl TraceLoader {
         Ok(LoadedTrace {
             wave: Some(Arc::new(Mutex::new(wave))),
             timescale,
-            links,
+            links: Arc::new(links),
+            path: Some(trace.to_string()),
         })
     }
 }
@@ -495,6 +554,11 @@ pub struct Session {
     /// same design (#176).
     model: Option<PathBuf>,
     opts: MatchOptions,
+    /// Inputs this design was loaded/elaborated from, for verifying `fork_session` (#421).
+    origin: Option<DesignOrigin>,
+    /// Currently open trace path (`None` when opened without a trace), so [`fork`](Self::fork)
+    /// can share `TraceMatch` + `LoadedWave` when the requested trace matches (#421).
+    trace_path: Option<String>,
 }
 
 impl Session {
@@ -509,7 +573,12 @@ impl Session {
         src_root: impl AsRef<Path>,
     ) -> Result<Self> {
         let design = svxprobe_ingest::from_path(model)?;
-        Self::from_design(design, Some(model), trace, excluded, src_root)
+        let origin = DesignOrigin::Model {
+            model: model.to_string(),
+            excluded: excluded.clone(),
+            src_root: src_root.as_ref().to_string_lossy().into_owned(),
+        };
+        Self::from_design(design, Some(model), trace, excluded, src_root, Some(origin))
     }
 
     /// Elaborate a designlist with the external pyslang harness, then load the
@@ -540,8 +609,16 @@ impl Session {
             "elaboration produced no design for top '{top}' — check the top module name \
              and the filelist. Harness output: {log}"
         );
+        let origin = DesignOrigin::Filelist {
+            filelist: filelist.to_string(),
+            top: top.to_string(),
+            incdirs: incdirs.to_vec(),
+            excluded: excluded.clone(),
+            src_root: src_root.as_ref().to_string_lossy().into_owned(),
+            hls_src: hls_src.to_vec(),
+        };
         // No model file on disk (elaborated in-memory), so no wave_index cache key.
-        let session = Self::from_design(design, None, trace, excluded, src_root)?;
+        let session = Self::from_design(design, None, trace, excluded, src_root, Some(origin))?;
         Ok((session, HarnessReport::parse(&log)))
     }
 
@@ -551,6 +628,7 @@ impl Session {
         trace: &str,
         excluded: Vec<String>,
         src_root: impl AsRef<Path>,
+        origin: Option<DesignOrigin>,
     ) -> Result<Self> {
         let wave = match trace {
             "" => None,
@@ -580,6 +658,8 @@ impl Session {
             sources,
             model: model.map(PathBuf::from),
             opts,
+            origin,
+            trace_path: (!trace.is_empty()).then(|| trace.to_string()),
         })
     }
 
@@ -619,6 +699,7 @@ impl Session {
             wave: std::mem::replace(&mut self.wave, trace.wave),
             timescale: std::mem::replace(&mut self.timescale, trace.timescale),
             links: self.cross.swap_trace(trace.links),
+            path: std::mem::replace(&mut self.trace_path, trace.path),
         }
     }
 
@@ -627,13 +708,66 @@ impl Session {
     /// atomically without mutating or blocking in-flight readers of the previous one.
     pub fn with_trace(&self, trace: LoadedTrace) -> Self {
         Self {
-            cross: CrossProbe::from_parts(self.cross.shared_design(), trace.links),
+            cross: CrossProbe::from_shared(self.cross.shared_design(), trace.links),
             wave: trace.wave,
             timescale: trace.timescale,
             sources: Arc::clone(&self.sources),
             model: self.model.clone(),
             opts: self.opts.clone(),
+            origin: self.origin.clone(),
+            trace_path: trace.path,
         }
+    }
+
+    /// Fork this session, sharing its `Arc<Design>` and source-file table (#421).
+    ///
+    /// When `trace` is `None` or matches this session's current trace (including
+    /// both having no trace), also shares `Arc<TraceMatch>` and the `LoadedWave`
+    /// handle with zero disk I/O. When `trace` names a different trace file, opens
+    /// and matches only that trace against the shared `Arc<Design>`.
+    pub fn fork(&self, trace: Option<&str>) -> Result<Self> {
+        let requested = trace.filter(|t| !t.is_empty());
+        if trace.is_none() || requested == self.trace_path.as_deref() {
+            return Ok(Self {
+                cross: CrossProbe::from_shared(
+                    self.cross.shared_design(),
+                    self.cross.shared_trace(),
+                ),
+                wave: self.wave.as_ref().map(Arc::clone),
+                timescale: self.timescale.clone(),
+                sources: Arc::clone(&self.sources),
+                model: self.model.clone(),
+                opts: self.opts.clone(),
+                origin: self.origin.clone(),
+                trace_path: self.trace_path.clone(),
+            });
+        }
+        match requested {
+            None => Ok(Self {
+                cross: CrossProbe::from_parts(self.cross.shared_design(), TraceMatch::default()),
+                wave: None,
+                timescale: None,
+                sources: Arc::clone(&self.sources),
+                model: self.model.clone(),
+                opts: self.opts.clone(),
+                origin: self.origin.clone(),
+                trace_path: None,
+            }),
+            Some(path) => {
+                let loaded = self.trace_loader().open(path)?;
+                Ok(self.with_trace(loaded))
+            }
+        }
+    }
+
+    /// Shared handle to the elaborated design (for sharing checks and tests, #421).
+    pub fn shared_design(&self) -> Arc<Design> {
+        self.cross.shared_design()
+    }
+
+    /// The design inputs this session was loaded or elaborated from (#421).
+    pub fn origin(&self) -> Option<&DesignOrigin> {
+        self.origin.as_ref()
     }
 
     pub fn design_top(&self) -> String {

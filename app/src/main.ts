@@ -5289,10 +5289,15 @@ async function refetchLanes(due: (t: WaveTrace) => boolean): Promise<string[]> {
   return lost;
 }
 
-// (Re)load `id`'s backend session on a design (#170) — a pre-elaborated model, or a
-// designlist re-elaborated by the harness. `id` undefined targets the "main" session.
-// What the elaboration reported needs no repeating: the window it popped out of showed it.
-function loadPaneSession(spec: LoadSpec, id?: string): Promise<Loaded> {
+// (Re)load `id`'s backend session on a design (#170, #421) — preferring to fork
+// `"main"`'s already-ingested/elaborated `Arc<Design>` when it holds the same
+// design inputs, and falling back to a full model load or harness elaboration only
+// when `"main"` is unloaded or has moved on to another design.
+async function loadPaneSession(spec: LoadSpec, id?: string): Promise<Loaded> {
+  if (id) {
+    const forked = await api.forkSession(id, "main", spec.trace, spec);
+    if (forked) return forked;
+  }
   return spec.mode === "filelist"
     ? api.elaborateAndLoad(
         spec.filelist,

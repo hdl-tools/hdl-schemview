@@ -136,7 +136,9 @@ pub struct CrossProbe {
     /// Shared, so a new trace can be matched without holding on to the engine. Its own
     /// `wave_index` is not used: `trace` holds the links.
     design: Arc<Design>,
-    trace: TraceMatch,
+    /// Shared so forked sessions opening the same trace reuse the matched tables
+    /// without re-matching or duplicating memory (#421).
+    trace: Arc<TraceMatch>,
     context: Option<NodeId>,
 }
 
@@ -167,6 +169,11 @@ impl CrossProbe {
 
     /// Build an engine from an already-shared design and a matched trace (#420).
     pub fn from_parts(design: Arc<Design>, trace: TraceMatch) -> Self {
+        Self::from_shared(design, Arc::new(trace))
+    }
+
+    /// Build an engine from already-shared design and trace-match handles (#421).
+    pub fn from_shared(design: Arc<Design>, trace: Arc<TraceMatch>) -> Self {
         Self {
             design,
             trace,
@@ -180,7 +187,7 @@ impl CrossProbe {
 
     /// Switch to another trace of the same design (#176), and return the previous one.
     /// `trace` must have been matched against [`shared_design`](Self::shared_design).
-    pub fn swap_trace(&mut self, trace: TraceMatch) -> TraceMatch {
+    pub fn swap_trace(&mut self, trace: Arc<TraceMatch>) -> Arc<TraceMatch> {
         // `context` is a NodeId into the (unchanged) design, so it stays valid.
         std::mem::replace(&mut self.trace, trace)
     }
@@ -193,6 +200,11 @@ impl CrossProbe {
     /// use.
     pub fn shared_design(&self) -> Arc<Design> {
         Arc::clone(&self.design)
+    }
+
+    /// Shared handle to the matched trace tables for zero-copy session forking (#421).
+    pub fn shared_trace(&self) -> Arc<TraceMatch> {
+        Arc::clone(&self.trace)
     }
 
     /// The node ↔ trace signal links of the current trace.
