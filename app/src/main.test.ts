@@ -1416,6 +1416,32 @@ describe("adding a signal to the waveform (#340)", () => {
     await vi.waitFor(() => expect(added()).toEqual(["top.bus.valid"]));
   });
 
+  it("moves the schematic palette highlight with arrows without rebuilding rows (#428)", async () => {
+    $("show-schematic").click();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    const list = $("schem-palette-list");
+    await vi.waitFor(() => expect(list.querySelectorAll(".snode").length).toBeGreaterThanOrEqual(2));
+    const before = [...list.querySelectorAll<HTMLElement>(".snode")];
+    const input = $("schem-palette-input");
+    expect(before[0].classList.contains("active")).toBe(true);
+    expect(input.getAttribute("aria-activedescendant")).toBe(before[0].id);
+
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    const afterDown = [...list.querySelectorAll<HTMLElement>(".snode")];
+    expect(afterDown).toHaveLength(before.length);
+    afterDown.forEach((el, i) => expect(el).toBe(before[i]));
+    expect(before[0].classList.contains("active")).toBe(false);
+    expect(before[0].hasAttribute("aria-selected")).toBe(false);
+    expect(before[1].classList.contains("active")).toBe(true);
+    expect(before[1].getAttribute("aria-selected")).toBe("true");
+    expect(input.getAttribute("aria-activedescendant")).toBe(before[1].id);
+
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+    expect(before[0].classList.contains("active")).toBe(true);
+    expect(before[1].classList.contains("active")).toBe(false);
+    expect(input.getAttribute("aria-activedescendant")).toBe(before[0].id);
+  });
+
   it("adds the full bus next to its sub-bus", async () => {
     await pick("top.bus");
     subBus(0, 7, 0);

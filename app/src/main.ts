@@ -1,11 +1,14 @@
 // hdl-schemview frontend: three panes (schematic / source / waveform) linked by
 // one selection, resolved through the cross-probe commands.
 import { api } from "./api";
-import { resolveHit, isWireLit } from "./schemhit";
+import { resolveHit } from "./schemhit";
 import {
+  cancelLayout,
   chooseLabelSegment,
   CONTAINER_LABEL_H,
   CONTAINER_PAD,
+  edgeLabelKey,
+  edgeLabelText,
   FF_LABEL_PAD,
   fitZoom,
   gatherBar,
@@ -102,6 +105,7 @@ import {
   normalizeGroups,
   panWindow,
   reresolveLane,
+  shownPaths,
   sliceValues,
   TRACK_H,
   valueAtMarker,
@@ -750,12 +754,12 @@ function renderSignalList(sigs: SignalEntry[]) {
   }
   // Mark the signals already pinned, so a re-click reads as a no-op rather than looking
   // broken (addToWaveform dedupes silently).
-  const lanes = laneList();
+  const shown = shownPaths(laneList());
   for (const s of sigs) {
     const row = document.createElement("div");
     row.className = "snode";
     if (!s.in_trace) row.classList.add("dim");
-    if (isShown(lanes, s.path)) row.classList.add("added");
+    if (shown.has(s.path)) row.classList.add("added");
     const name = document.createElement("span");
     name.className = "sname";
     name.textContent = s.name;
@@ -789,6 +793,7 @@ async function pickSignal(path: string) {
 
 let paletteSigs: SignalEntry[] = []; // the current scope's signals (unfiltered)
 let paletteRows: SignalEntry[] = []; // the rendered (filtered) subset
+let paletteRowEls: HTMLElement[] = []; // DOM rows matching `paletteRows` (#428)
 let paletteActive = 0; // keyboard-highlighted index into paletteRows
 // Monotonic token so a slow scopeSignals response for an old scope can't overwrite a
 // newer one (rapid drilling while the palette is open) — only the latest load renders.
@@ -836,16 +841,35 @@ function setupSchemPalette() {
   input.addEventListener("keydown", onPaletteNav);
 }
 
+// Move the keyboard highlight in place without tearing down the row DOM (#428).
+function setPaletteActive(next: number) {
+  if (next === paletteActive) return;
+  const prevRow = paletteRowEls[paletteActive];
+  if (prevRow) {
+    prevRow.classList.remove("active");
+    prevRow.removeAttribute("aria-selected");
+  }
+  paletteActive = next;
+  const nextRow = paletteRowEls[paletteActive];
+  const input = $("schem-palette-input");
+  if (nextRow) {
+    nextRow.classList.add("active");
+    nextRow.setAttribute("aria-selected", "true");
+    input.setAttribute("aria-activedescendant", nextRow.id);
+    nextRow.scrollIntoView({ block: "nearest" });
+  } else {
+    input.removeAttribute("aria-activedescendant");
+  }
+}
+
 // Arrow keys move the highlight, Enter traces the highlighted signal.
 function onPaletteNav(e: KeyboardEvent) {
   if (e.key === "ArrowDown") {
     e.preventDefault();
-    paletteActive = moveIndex(paletteActive, 1, paletteRows.length);
-    renderPaletteList();
+    setPaletteActive(moveIndex(paletteActive, 1, paletteRows.length));
   } else if (e.key === "ArrowUp") {
     e.preventDefault();
-    paletteActive = moveIndex(paletteActive, -1, paletteRows.length);
-    renderPaletteList();
+    setPaletteActive(moveIndex(paletteActive, -1, paletteRows.length));
   } else if (e.key === "Enter") {
     e.preventDefault();
     const s = paletteRows[paletteActive];
@@ -916,9 +940,12 @@ function refreshSchemPalette() {
 
 function renderPaletteList() {
   paletteRows = filterSignals(paletteSigs, ($("schem-palette-input") as HTMLInputElement).value);
+  paletteRowEls = [];
   if (paletteActive >= paletteRows.length) paletteActive = Math.max(0, paletteRows.length - 1);
   const host = $("schem-palette-list");
   host.innerHTML = "";
+  const input = $("schem-palette-input");
+  input.removeAttribute("aria-activedescendant");
   if (!paletteRows.length) {
     const empty = document.createElement("div");
     empty.className = "empty";
@@ -928,9 +955,7 @@ function renderPaletteList() {
   }
   // Already-pinned lanes (main's own pane) — a re-pick is a silent no-op, so mark it
   // rather than let it look broken (as the picker does).
-  const lanes = laneList();
-  const input = $("schem-palette-input");
-  input.removeAttribute("aria-activedescendant");
+  const shown = shownPaths(laneList());
   paletteRows.forEach((s, i) => {
     const row = document.createElement("div");
     row.className = "snode";
@@ -938,7 +963,7 @@ function renderPaletteList() {
     row.setAttribute("role", "option");
     const usable = canPick(s);
     if (!usable) row.classList.add("dim");
-    if (isShown(lanes, s.path)) row.classList.add("added");
+    if (shown.has(s.path)) row.classList.add("added");
     if (i === paletteActive) {
       row.classList.add("active");
       row.setAttribute("aria-selected", "true");
@@ -961,10 +986,11 @@ function renderPaletteList() {
           ? s.path
           : `${s.path} — ${whyNotInTrace()}`;
     if (usable) row.onclick = () => void pickPaletteSignal(s.path);
+    paletteRowEls.push(row);
     host.appendChild(row);
   });
   // Keep the keyboard-highlighted row visible as the user arrows through a long list.
-  host.querySelector<HTMLElement>(".snode.active")?.scrollIntoView({ block: "nearest" });
+  paletteRowEls[paletteActive]?.scrollIntoView({ block: "nearest" });
 }
 
 // Trace the picked signal: resolve it, then publish an addressed cross-probe to the
@@ -999,7 +1025,7 @@ async function pickPaletteSignal(path: string) {
 // already — so picking a signal in a large scope jumps to where it's drawn (#219).
 function focusSignalInSchematic(path: string) {
   selectWire(path);
-  const el = $("schematic").querySelector<SVGGraphicsElement>(".wire.sel");
+  const el = lit.find((e) => e.classList.contains("wire")) as SVGGraphicsElement | undefined;
   el?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
@@ -1388,7 +1414,7 @@ function pinHit(cx: number, cy: number, sp: SchPort, fallbackId: number, r = 6):
   // Keying selection on a pin id is safe: node ids and synthesized pin ids are
   // disjoint by construction (pins start at 1 << 30), so a selected pin can
   // never light up an unrelated box.
-  hit.dataset.nodeId = String(sp.id);
+  indexNodeEl(hit, sp.id);
   // No `stopPropagation` needed any more: the delegated listener resolves with
   // `closest()`, so this pin wins over the box it sits inside by being nearer.
   stampProbe(hit, sp, fallbackId);
@@ -1514,28 +1540,31 @@ let schemGen = 0;
 /** Leave only `text` on the canvas, and drop a drawing still being laid out. */
 function clearCanvas(text = "") {
   schemGen++;
+  cancelLayout();
   $("schematic").textContent = text;
   room = NO_ROOM;
   // The index describes the DOM just discarded, so it dies with it — otherwise it would
-  // point at detached elements until `indexSelectable` refills it (#267).
-  nodeEls = new Map();
-  wireEls = [];
-  lit = [];
+  // point at detached elements until the next render refills it (#267, #428).
+  resetSelectionIndex();
 }
 
 /** Returns the laid-out graph, or null if a newer drawing overtook this one. */
 async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Promise<any> {
-  clearCanvas();
+  clearCanvas(graph.nodes.length ? "Laying out schematic…" : "");
   const gen = schemGen;
   const host = $("schematic");
   if (!graph.nodes.length) {
     host.textContent = "(empty scope)";
     return {};
   }
+  // Compute bundle trunk groups once and hand them to `toElk` (#428), so the
+  // layout and renderer share the same grouping without scanning twice.
+  const trunks = trunkGroups(graph);
   // Reserve the outboard gutter only where the controls are actually drawn, so the
   // hierarchy view's spacing is untouched (#244 PR4).
-  const laid: any = await layout(graph, { affordances: schemMode === "trace" });
-  if (gen !== schemGen) return null; // superseded by a newer scope
+  const laid: any = await layout(graph, { affordances: schemMode === "trace", trunks });
+  if (gen !== schemGen || !laid) return null; // superseded by a newer scope
+  resetSelectionIndex();
   const baseW = Math.max(laid.width ?? 400, 200);
   const baseH = Math.max(laid.height ?? 300, 150);
   const svg = document.createElementNS(SVGNS, "svg");
@@ -1585,7 +1614,7 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
   // to one ELK edge (keyed by the first member's id); the trunk cross-probes
   // the bundle itself, and the members re-fan at the consumer wall below.
   const trunkByRep = new Map<number, TrunkGroup>();
-  for (const tg of trunkGroups(graph)) trunkByRep.set(tg.edges[0].id, tg);
+  for (const tg of trunks) trunkByRep.set(tg.edges[0].id, tg);
   // Left-click a wire: highlight the net only — a plain click selects/cross-probes
   // but never navigates away (#147). Jumping to source is the explicit right-click
   // "Show in source" action. Right-click: highlight + open the action menu (append
@@ -1613,6 +1642,7 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
       path.setAttribute("class", netPath ? "wire clickable" : "wire");
       path.setAttribute("points", points);
       if (netPath) path.dataset.netPath = netPath;
+      indexWireEl(path, netPath);
       root.appendChild(path);
       // A wire is a 1.5px line; lay a transparent fat hit-line over it so the net
       // is comfortably clickable. Boxes are drawn after wires, so a box still wins
@@ -1630,9 +1660,13 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
       }
       for (let i = 0; i < pts.length - 1; i++) segs.push([pts[i], pts[i + 1]]);
     }
-    const text = e.labels?.[0]?.text;
+    // `toElk` attaches a sized ELK label to only one representative edge per
+    // `(netPath, text)` group (#428), so derive the text from the model edge here
+    // and accumulate segments across *all* wires of the net so the single `<text>`
+    // label still follows any visible branch into view.
+    const text = sch ? edgeLabelText(sch, trunk) : e.labels?.[0]?.text;
     if (text && segs.length) {
-      const key = `${netPath} ${text}`;
+      const key = edgeLabelKey(netPath, text);
       let item = labelOf.get(key);
       if (!item) {
         const t = document.createElementNS(SVGNS, "text");
@@ -1655,6 +1689,7 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
           t.classList.add("clickable");
           t.dataset.netPath = netPath;
         }
+        indexWireEl(t, netPath);
         item = { el: t, segs: [], geom: { aabb: null, fallback: null }, last: null };
         labelOf.set(key, item);
         labelItems.push(item); // position + rotation set by placeWireLabels
@@ -1677,6 +1712,7 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
     path.setAttribute("points", points);
     if (netPath) path.dataset.netPath = netPath;
     if (trunkPath) path.dataset.trunkPath = trunkPath;
+    indexWireEl(path, netPath, trunkPath);
     root.appendChild(path);
     if (netPath) {
       const hit = document.createElementNS(SVGNS, "polyline");
@@ -1804,7 +1840,7 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
     rect.setAttribute("width", String(c.width));
     rect.setAttribute("height", String(c.height));
     rect.setAttribute("rx", "4");
-    rect.dataset.nodeId = String(id);
+    indexNodeEl(rect, id);
     g.appendChild(rect);
 
     // Title: instance name, with the module type on a second line (like a
@@ -1817,7 +1853,7 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
     name.setAttribute("y", String(node?.module ? cy - 4 : cy + 4));
     name.setAttribute("text-anchor", "middle");
     name.textContent = (c.labels?.[0]?.text ?? "") + (node?.expandable ? " ▸" : "");
-    name.dataset.nodeId = String(id);
+    indexNodeEl(name, id);
     name.style.pointerEvents = "none";
     g.appendChild(name);
     if (node?.module) {
@@ -1827,7 +1863,7 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
       mod.setAttribute("y", String(cy + 12));
       mod.setAttribute("text-anchor", "middle");
       mod.textContent = `(${node.module})`;
-      mod.dataset.nodeId = String(id);
+      indexNodeEl(mod, id);
       mod.style.pointerEvents = "none";
       g.appendChild(mod);
     }
@@ -1864,7 +1900,7 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
       // A pin selects + highlights (left) and cross-probes to source + waveform
       // (right) by its own model path; if the pin has no path, fall back to the
       // containing box so right-click is never a dead gesture.
-      arrow.dataset.nodeId = String(pid);
+      indexNodeEl(arrow, pid);
       stampProbe(arrow, sp, id);
       g.appendChild(arrow);
       drawPinAffordances(g, sp, edgeX, py, west ? "west" : "east");
@@ -1879,7 +1915,7 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
         t.setAttribute("y", String(py + 3));
         t.setAttribute("text-anchor", west ? "start" : "end");
         t.textContent = sp.width ? `${sp.name}${sp.width}` : sp.name;
-        t.dataset.nodeId = String(pid);
+        indexNodeEl(t, pid);
         stampProbe(t, sp, id);
         g.appendChild(t);
       } else if (sp?.dangling && sp.name) {
@@ -1894,7 +1930,7 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
         t.setAttribute("y", String(py + 3));
         t.setAttribute("text-anchor", west ? "end" : "start");
         t.textContent = sp.width ? `${sp.name}${sp.width}` : sp.name;
-        t.dataset.nodeId = String(pid);
+        indexNodeEl(t, pid);
         stampProbe(t, sp, id);
         g.appendChild(t);
       }
@@ -1913,8 +1949,8 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
   // A view change (drill-in / breadcrumb-jump): zoom-to-fit so the whole scope
   // is visible, scrolled top-left — unless we're navigating back, in which case
   // restore the viewport we left. (Manual zoom via setZoom is unaffected after.)
-  indexSelectable(root);
   zoom.k = restore ? restore.k : fitZoom(baseW, baseH, host.clientWidth, host.clientHeight);
+  host.textContent = "";
   host.appendChild(svg);
   applyZoom(svg);
   host.scrollLeft = restore ? restore.scrollLeft : 0;
@@ -2007,7 +2043,7 @@ function renderContainer(
   rect.setAttribute("rx", "4");
   // Only a container backed by a model node answers to clicks; the guard is what
   // keeps a synthetic one inert, so the id is stamped inside it (#267).
-  if (node) rect.dataset.nodeId = String(id);
+  if (node) indexNodeEl(rect, id);
   g.appendChild(rect);
 
   // The instance path in the band `toElk` reserved at the top, left-aligned so
@@ -2041,7 +2077,7 @@ function renderContainer(
     );
     // The id was previously implicit in the handler closure; delegation needs it
     // on the element. `pid` is also the probe fallback here, not the box's id.
-    tri.dataset.nodeId = String(pid);
+    indexNodeEl(tri, pid);
     stampProbe(tri, sp, pid);
     g.appendChild(tri);
     drawPinAffordances(g, sp, px, py, west ? "west" : "east");
@@ -2085,7 +2121,7 @@ function renderBoundaryPin(parent: SVGElement, c: any, node: SchNode, id: number
   // Stamped only when it is a real pin: a constant tie-off carries no id, which
   // is what keeps it inert now that the listener is delegated (#267).
   if (!isConst) {
-    arrow.dataset.nodeId = String(id);
+    indexNodeEl(arrow, id);
     stampProbe(arrow, undefined, id);
   }
   g.appendChild(arrow);
@@ -2100,7 +2136,7 @@ function renderBoundaryPin(parent: SVGElement, c: any, node: SchNode, id: number
   t.setAttribute("text-anchor", input ? "end" : "start");
   t.textContent = sp?.width ? `${sp.name}${sp.width}` : (sp?.name ?? node.label);
   if (!isConst) {
-    t.dataset.nodeId = String(id);
+    indexNodeEl(t, id);
     stampProbe(t, undefined, id);
   }
   g.appendChild(t);
@@ -2132,7 +2168,7 @@ function renderBundlePin(parent: SVGElement, c: any, node: SchNode, id: number) 
   const square = document.createElementNS(SVGNS, "path");
   square.setAttribute("class", "pin bundle-pin" + (state.selected === id ? " sel" : ""));
   square.setAttribute("d", `M${edgeX - SQ},${cy - SQ} h${2 * SQ} v${2 * SQ} h${-2 * SQ} Z`);
-  square.dataset.nodeId = String(id);
+  indexNodeEl(square, id);
   stampProbe(square, undefined, id);
   g.appendChild(square);
 
@@ -2146,7 +2182,7 @@ function renderBundlePin(parent: SVGElement, c: any, node: SchNode, id: number) 
   name.setAttribute("y", String(cy - 2));
   name.setAttribute("text-anchor", anchor);
   name.textContent = node.label;
-  name.dataset.nodeId = String(id);
+  indexNodeEl(name, id);
   stampProbe(name, undefined, id);
   g.appendChild(name);
   if (node.module) {
@@ -2156,7 +2192,7 @@ function renderBundlePin(parent: SVGElement, c: any, node: SchNode, id: number) 
     mod.setAttribute("y", String(cy + 10));
     mod.setAttribute("text-anchor", anchor);
     mod.textContent = `(${node.module}.${node.modport})`;
-    mod.dataset.nodeId = String(id);
+    indexNodeEl(mod, id);
     stampProbe(mod, undefined, id);
     g.appendChild(mod);
   }
@@ -2182,7 +2218,7 @@ function renderStorage(parent: SVGElement, c: any, node: SchNode, id: number) {
   rect.setAttribute("width", String(W));
   rect.setAttribute("height", String(H));
   rect.setAttribute("rx", "3");
-  rect.dataset.nodeId = String(id);
+  indexNodeEl(rect, id);
   stampProbe(rect, undefined, id);
   g.appendChild(rect);
 
@@ -2191,7 +2227,7 @@ function renderStorage(parent: SVGElement, c: any, node: SchNode, id: number) {
   t.setAttribute("x", String(W / 2));
   t.setAttribute("y", String(H / 2 + 1));
   t.setAttribute("text-anchor", "middle");
-  t.dataset.nodeId = String(id);
+  indexNodeEl(t, id);
   t.style.pointerEvents = "none";
   t.textContent = c.labels?.[0]?.text ?? "FF";
   g.appendChild(t);
@@ -2207,7 +2243,7 @@ function renderStorage(parent: SVGElement, c: any, node: SchNode, id: number) {
     // A pin selects + highlights (left) and cross-probes (right) by its own
     // model path, falling back to the box so right-click is never dead.
     const wirePin = (el: SVGElement) => {
-      el.dataset.nodeId = String(pid);
+      indexNodeEl(el, pid);
       stampProbe(el, sp, id);
       g.appendChild(el);
     };
@@ -2316,7 +2352,7 @@ function renderGate(parent: SVGElement, c: any, node: SchNode, id: number) {
 
   const sel = state.selected === id ? " sel" : "";
   const wireBody = (el: SVGElement) => {
-    el.dataset.nodeId = String(id);
+    indexNodeEl(el, id);
     stampProbe(el, undefined, id);
     g.appendChild(el);
   };
@@ -2355,6 +2391,7 @@ function renderGate(parent: SVGElement, c: any, node: SchNode, id: number) {
     wireBody(rect);
     const t = document.createElementNS(SVGNS, "text");
     t.setAttribute("class", "box-label" + sel);
+    if (sel) lit.push(t);
     t.setAttribute("x", String(W / 2));
     t.setAttribute("y", String(midY + 4));
     t.setAttribute("text-anchor", "middle");
@@ -2405,6 +2442,7 @@ function renderGate(parent: SVGElement, c: any, node: SchNode, id: number) {
     // the output wire connects to the right of the circle.
     const circ = document.createElementNS(SVGNS, "circle");
     circ.setAttribute("class", "gate-bubble" + sel);
+    if (sel) lit.push(circ);
     circ.setAttribute("cx", String(bodyR + bubbleR));
     circ.setAttribute("cy", String(midY));
     circ.setAttribute("r", String(bubbleR));
@@ -2438,6 +2476,7 @@ function renderGate(parent: SVGElement, c: any, node: SchNode, id: number) {
     if (inverted) {
       const circ = document.createElementNS(SVGNS, "circle");
       circ.setAttribute("class", "gate-bubble" + sel);
+      if (sel) lit.push(circ);
       // Datapath's rect starts at the wall, so its bubble sits just inside; a boolean
       // gate seats it outside with the right edge on the shape's back.
       circ.setAttribute("cx", String(datapath ? bubbleR : ex - bubbleR));
@@ -2518,7 +2557,7 @@ function renderMux(parent: SVGElement, c: any, node: SchNode, id: number) {
   const body = document.createElementNS(SVGNS, "path");
   body.setAttribute("class", "box mux" + sel);
   body.setAttribute("d", `M0,0 L${W},${inset} L${W},${H - inset} L0,${H} Z`);
-  body.dataset.nodeId = String(id);
+  indexNodeEl(body, id);
   stampProbe(body, undefined, id);
   g.appendChild(body);
 
@@ -2561,7 +2600,7 @@ function renderMux(parent: SVGElement, c: any, node: SchNode, id: number) {
     lab.setAttribute("x", String(px));
     lab.setAttribute("y", String(H - 4));
     lab.setAttribute("text-anchor", "middle");
-    lab.dataset.nodeId = String(pid);
+    indexNodeEl(lab, pid);
     stampProbe(lab, sp, id);
     lab.textContent = "sel";
     g.appendChild(lab);
@@ -2616,7 +2655,7 @@ function renderInterface(parent: SVGElement, c: any, node: SchNode, id: number) 
     `M${W / 2},0 L${W},${IFACE_CAP} L${W},${H - IFACE_CAP} L${W / 2},${H} ` +
       `L0,${H - IFACE_CAP} L0,${IFACE_CAP} Z`,
   );
-  body.dataset.nodeId = String(id);
+  indexNodeEl(body, id);
   stampProbe(body, undefined, id);
   g.appendChild(body);
 
@@ -2634,7 +2673,7 @@ function renderInterface(parent: SVGElement, c: any, node: SchNode, id: number) 
   name.setAttribute("y", String(type_ ? cy - 4 : cy + 4));
   name.setAttribute("text-anchor", "middle");
   name.textContent = inst + (node.expandable ? " ▸" : "");
-  name.dataset.nodeId = String(id);
+  indexNodeEl(name, id);
   name.style.pointerEvents = "none";
   g.appendChild(name);
   if (type_) {
@@ -2644,7 +2683,7 @@ function renderInterface(parent: SVGElement, c: any, node: SchNode, id: number) 
     mod.setAttribute("y", String(cy + 12));
     mod.setAttribute("text-anchor", "middle");
     mod.textContent = type_;
-    mod.dataset.nodeId = String(id);
+    indexNodeEl(mod, id);
     mod.style.pointerEvents = "none";
     g.appendChild(mod);
   }
@@ -2675,7 +2714,7 @@ function renderInterface(parent: SVGElement, c: any, node: SchNode, id: number) 
           ? `M${edgeX},${py - 4} L${edgeX},${py + 4} L${edgeX + PIN},${py} Z`
           : `M${edgeX},${py - 4} L${edgeX},${py + 4} L${edgeX - PIN},${py} Z`,
     );
-    arrow.dataset.nodeId = String(pid);
+    indexNodeEl(arrow, pid);
     stampProbe(arrow, sp, id);
     g.appendChild(arrow);
     drawPinAffordances(g, sp, edgeX, py, west ? "west" : "east");
@@ -2686,7 +2725,7 @@ function renderInterface(parent: SVGElement, c: any, node: SchNode, id: number) 
       t.setAttribute("y", String(py + 3));
       t.setAttribute("text-anchor", west ? "start" : "end");
       t.textContent = sp.width ? `${sp.name}${sp.width}` : sp.name;
-      t.dataset.nodeId = String(pid);
+      indexNodeEl(t, pid);
       stampProbe(t, sp, id);
       g.appendChild(t);
     }
@@ -2712,7 +2751,7 @@ function renderAssign(parent: SVGElement, c: any, node: SchNode, id: number) {
   rect.setAttribute("height", String(c.height));
   rect.setAttribute("rx", "2");
   rect.setAttribute("ry", "2");
-  rect.dataset.nodeId = String(id);
+  indexNodeEl(rect, id);
   stampProbe(rect, undefined, id);
   const tip = document.createElementNS(SVGNS, "title");
   tip.textContent = "assign";
@@ -2765,6 +2804,7 @@ function renderMemory(parent: SVGElement, c: any, node: SchNode, id: number) {
   for (const off of [6, 3]) {
     const back = document.createElementNS(SVGNS, "rect");
     back.setAttribute("class", "box memory mem-stack" + selCls);
+    if (selCls) lit.push(back);
     back.setAttribute("x", String(off));
     back.setAttribute("y", String(-off));
     back.setAttribute("width", String(W));
@@ -2779,7 +2819,7 @@ function renderMemory(parent: SVGElement, c: any, node: SchNode, id: number) {
   rect.setAttribute("width", String(W));
   rect.setAttribute("height", String(H));
   rect.setAttribute("rx", "3");
-  rect.dataset.nodeId = String(id);
+  indexNodeEl(rect, id);
   stampProbe(rect, undefined, id);
   g.appendChild(rect);
 
@@ -2798,6 +2838,7 @@ function renderMemory(parent: SVGElement, c: any, node: SchNode, id: number) {
   // Title: array name, then a depth×width (or [0:N]) sublabel.
   const t = document.createElementNS(SVGNS, "text");
   t.setAttribute("class", "box-label" + selCls);
+  if (selCls) lit.push(t);
   t.setAttribute("x", String(W / 2));
   t.setAttribute("y", "12");
   t.setAttribute("text-anchor", "middle");
@@ -2809,6 +2850,7 @@ function renderMemory(parent: SVGElement, c: any, node: SchNode, id: number) {
   if (size != null) {
     const s = document.createElementNS(SVGNS, "text");
     s.setAttribute("class", "box-sublabel" + selCls);
+    if (selCls) lit.push(s);
     s.setAttribute("x", String(W / 2));
     s.setAttribute("y", "24");
     s.setAttribute("text-anchor", "middle");
@@ -2852,7 +2894,7 @@ function renderMemory(parent: SVGElement, c: any, node: SchNode, id: number) {
     const py = p.y ?? 0;
     const east = sp.side === "east";
     const wirePin = (el: SVGElement) => {
-      el.dataset.nodeId = String(pid);
+      indexNodeEl(el, pid);
       stampProbe(el, sp, id);
       g.appendChild(el);
     };
@@ -3295,32 +3337,44 @@ function selectNode(id: number) {
 // a node selection also drops any highlighted wire (and `selectWire` drops the
 // node selection in return).
 /**
- * Selection index, rebuilt once per render (#267).
+ * Selection index, populated incrementally during SVG construction (#267, #428).
  *
- * Selecting used to re-query the whole pane on every click — including an
- * unindexed `[data-node-id="…"]` attribute selector, which walks every
- * descendant. One pass at render time answers the same question, and `lit`
- * tracks what currently carries `.sel` so clearing touches only those elements
- * rather than sweeping for them.
+ * Selecting used to re-query the whole pane on every click — and later built its
+ * index via three `querySelectorAll` sweeps at the end of `renderSchematic` while
+ * `selectWire` still linearly scanned every wire element. Recording elements as
+ * they are created removes all three sweeps and makes wire selection O(wires on net).
  */
 let nodeEls = new Map<number, Element[]>();
-let wireEls: SVGElement[] = [];
+let wireElsByNet = new Map<string, SVGElement[]>();
+let wireElsByTrunk = new Map<string, SVGElement[]>();
 let lit: Element[] = [];
 
-function indexSelectable(root: SVGElement) {
+function resetSelectionIndex() {
   nodeEls = new Map();
-  for (const el of root.querySelectorAll<SVGElement>("[data-node-id]")) {
-    const id = Number(el.dataset.nodeId);
-    if (!Number.isFinite(id)) continue;
-    const bucket = nodeEls.get(id);
+  wireElsByNet = new Map();
+  wireElsByTrunk = new Map();
+  lit = [];
+}
+
+function indexNodeEl(el: SVGElement, id: number) {
+  el.dataset.nodeId = String(id);
+  const bucket = nodeEls.get(id);
+  if (bucket) bucket.push(el);
+  else nodeEls.set(id, [el]);
+  if (el.classList.contains("sel")) lit.push(el);
+}
+
+function indexWireEl(el: SVGElement, netPath?: string, trunkPath?: string) {
+  if (netPath) {
+    const bucket = wireElsByNet.get(netPath);
     if (bucket) bucket.push(el);
-    else nodeEls.set(id, [el]);
+    else wireElsByNet.set(netPath, [el]);
   }
-  wireEls = [...root.querySelectorAll<SVGElement>(".wire, .wire-label")];
-  // Glyphs are drawn with `.sel` already applied when they are the selection
-  // (a trace expansion re-renders, and the highlight has to survive it), so
-  // seed `lit` from the DOM rather than assuming a fresh render starts clean.
-  lit = [...root.querySelectorAll(".sel")];
+  if (trunkPath) {
+    const bucket = wireElsByTrunk.get(trunkPath);
+    if (bucket) bucket.push(el);
+    else wireElsByTrunk.set(trunkPath, [el]);
+  }
 }
 
 function applySelection() {
@@ -3445,13 +3499,19 @@ async function schematicMenu(ev: MouseEvent, path: string) {
 function selectWire(netPath: string, trunk?: string) {
   state.selected = null;
   applySelection();
-  // `applySelection` above cleared whatever was lit; light only the matches and
-  // record them, so the next selection clears exactly these (#267).
-  for (const el of wireEls) {
-    if (!isWireLit(el.dataset, netPath, trunk)) continue;
-    el.classList.add("sel");
-    lit.push(el);
-  }
+  // `applySelection` above cleared whatever was lit; light only the indexed
+  // matches and record them, so the next selection clears exactly these (#267, #428).
+  const light = (els: SVGElement[] | undefined) => {
+    if (!els) return;
+    for (const el of els) {
+      if (el.classList.contains("sel")) continue;
+      el.classList.add("sel");
+      lit.push(el);
+    }
+  };
+  light(wireElsByNet.get(netPath));
+  light(wireElsByTrunk.get(netPath));
+  if (trunk !== undefined) light(wireElsByNet.get(trunk));
 }
 
 // -- apply a cross-probe result to source + waveform -----------------------
@@ -4837,13 +4897,11 @@ async function showInSchematic(anchor: NodeRef) {
     // highlight. Selection is single-object, so pick the channel that matches:
     // a drawn node wins, otherwise try the anchor's path as a net.
     if (scopePath !== anchor.path) {
-      const host = $("schematic");
-      const boxEl = host.querySelector<SVGGraphicsElement>(
-        `[data-node-id="${anchor.id}"]`,
-      );
+      const boxEl = nodeEls.get(anchor.id)?.[0] as SVGGraphicsElement | undefined;
       if (boxEl) selectNode(anchor.id);
       else selectWire(anchor.path);
-      const el = boxEl ?? host.querySelector<SVGGraphicsElement>(".wire.sel");
+      const el =
+        boxEl ?? (lit.find((e) => e.classList.contains("wire")) as SVGGraphicsElement | undefined);
       el?.scrollIntoView({ block: "center", inline: "center" });
     }
     return;

@@ -26,6 +26,7 @@ import {
   laneCounterSeeds,
   flattenLanes,
   isShown,
+  shownPaths,
   visibleLanes,
   withTrailingEmptyGroup,
   normalizeGroups,
@@ -627,6 +628,18 @@ describe("isShown", () => {
   it("compares trace entries for a signal without a path", () => {
     expect(isShown([lane(5, "top.a")], undefined, 5)).toBe(true);
     expect(isShown([lane(5, "top.a")], undefined, 6)).toBe(false);
+  });
+
+  it("shownPaths collects full-signal paths and excludes sub-bus slices (#428)", () => {
+    const lanes = [
+      lane(5, "top.bus.valid"),
+      lane(-1, "top.bus", { hi: 7, lo: 0 }),
+      lane(8, undefined),
+    ];
+    const set = shownPaths(lanes);
+    expect(set.has("top.bus.valid")).toBe(true);
+    expect(set.has("top.bus")).toBe(false);
+    expect(set.size).toBe(1);
   });
 });
 

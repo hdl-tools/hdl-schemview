@@ -93,6 +93,16 @@ export function isShown(
   return lanes.some((l) => (path === undefined ? l.ref === ref : l.path === path && !l.slice));
 }
 
+// Set of model paths currently shown as full-signal lanes (non-slice), for O(1)
+// membership checks when rendering signal lists (#428). Matches `isShown`'s path rule.
+export function shownPaths(lanes: readonly WaveTrace[]): Set<string> {
+  const set = new Set<string>();
+  for (const l of lanes) {
+    if (l.path !== undefined && !l.slice) set.add(l.path);
+  }
+  return set;
+}
+
 // The lanes actually drawn: those of non-collapsed groups, in order. A collapsed group
 // contributes its header row but none of its tracks, so `redrawTracks` maps canvases
 // against this, not `flattenLanes`.

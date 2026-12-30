@@ -506,6 +506,9 @@ export interface LayoutOpts {
   /// Reserve an outboard gutter on each wall for trace mode's ◀/▶ expand controls
   /// and its "+N more" badge. Off for the hierarchy view, which draws neither.
   affordances?: boolean;
+  /// Precomputed bundle trunk groups (#428), so the renderer does not compute
+  /// `trunkGroups(graph)` twice per render. Computed lazily when omitted.
+  trunks?: TrunkGroup[];
 }
 
 /// Width of the outboard band a trace affordance occupies, per wall.
@@ -827,15 +830,29 @@ export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
   // cross-probing on the stubs. Only layout sees the collapse.
   const trunks = new Map<number, TrunkGroup>();
   const droppedMembers = new Set<number>();
-  for (const g of trunkGroups(graph)) {
+  for (const g of opts.trunks ?? trunkGroups(graph)) {
     trunks.set(g.edges[0].id, g);
     for (const m of g.edges.slice(1)) droppedMembers.add(m.id);
   }
+  // #428: `renderSchematic` collapses all edges of one `(netPath, text)` group
+  // onto a single `<text>` label (#355). Giving ELK a sized label on *every*
+  // fan-out edge creates hundreds of dummy label nodes for high-fanout nets like
+  // `clk`, so attach the ELK label only to the first representative edge in each
+  // group while keeping `edgeLabelText` shared with the renderer.
+  const seenLabels = new Set<string>();
+  const takeLabel = (netPath: string | undefined, text: string | undefined): ElkLabel[] | undefined => {
+    if (!text) return undefined;
+    const key = edgeLabelKey(netPath, text);
+    if (seenLabels.has(key)) return undefined;
+    seenLabels.add(key);
+    return [{ text, width: text.length * 5.5, height: 11 }];
+  };
   const edges: ElkEdge[] = graph.edges
     .filter((e) => !droppedMembers.has(e.id))
     .map((e) => {
       const g = trunks.get(e.id);
-      if (g)
+      if (g) {
+        const text = edgeLabelText(e, g);
         return {
           id: `e${e.id}`,
           // The representative is itself a member-pin <-> bundle-port edge, so
@@ -845,18 +862,19 @@ export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
           sources: [endpoint(e.source)],
           targets: [endpoint(e.target)],
           // The trunk is the whole bundle, so it carries the bundle's name.
-          labels: [{ text: g.name, width: g.name.length * 5.5, height: 11 }],
+          labels: takeLabel(g.path || undefined, text),
         };
+      }
       // A tied net says so on its own wire (#298), and ELK must reserve space for
       // the value too — an estimate covering only the name lets wires cross the
       // text they belong to.
-      const text = e.net === undefined ? undefined : e.net + tieSuffix(e.constant);
+      const text = edgeLabelText(e);
       return {
         id: `e${e.id}`,
         sources: [endpoint(e.source)],
         targets: [endpoint(e.target)],
-        // Give ELK the net label so it reserves space and returns a placement.
-        labels: text ? [{ text, width: text.length * 5.5, height: 11 }] : undefined,
+        // Give ELK the net label once per (netPath, text) group so it reserves space.
+        labels: takeLabel(e.net_path, text),
         ...(through.has(e.id) ? { layoutOptions: { "elk.insideSelfLoops.yo": "true" } } : {}),
       };
     });
@@ -1009,36 +1027,113 @@ export function gatherBar(pins: Pt[], dir: 1 | -1): { bar: [Pt, Pt]; stubs: [Pt,
 /// static import of either therefore throws at module load anywhere without
 /// `Worker` — which took out all of `elk.test.ts` at collection time, not just
 /// the one test that lays a graph out.
-let elkInstance: Promise<{ layout(g: unknown): Promise<unknown> }> | null = null;
+export interface ElkRunner {
+  layout(g: unknown): Promise<unknown>;
+  terminateWorker?(): void;
+}
 
-async function getElk() {
-  if (elkInstance) return elkInstance;
-  elkInstance = (async () => {
-    // Vitest's `node` environment has no `Worker`, so fall back to the
-    // self-contained build, which runs the same GWT-compiled algorithm inline.
-    // Gated on `!PROD` as well so Rollup drops this branch — and the 1.4 MB
-    // bundled chunk with it — from the app build, where `Worker` always exists.
-    if (!import.meta.env.PROD && typeof Worker === "undefined") {
-      const { default: BundledELK } = await import("elkjs/lib/elk.bundled.js");
-      return new BundledELK();
-    }
-    const [{ default: ELK }, { default: ElkWorker }] = await Promise.all([
-      import("elkjs/lib/elk-api.js"),
-      import("elkjs/lib/elk-worker.min.js?worker"),
-    ]);
-    return new ELK({ workerFactory: () => new ElkWorker() });
-  })();
+type ElkFactory = () => Promise<ElkRunner>;
+
+async function defaultElkFactory(): Promise<ElkRunner> {
+  // Vitest's `node` environment has no `Worker`, so fall back to the
+  // self-contained build, which runs the same GWT-compiled algorithm inline.
+  // Gated on `!PROD` as well so Rollup drops this branch — and the 1.4 MB
+  // bundled chunk with it — from the app build, where `Worker` always exists.
+  if (!import.meta.env.PROD && typeof Worker === "undefined") {
+    const { default: BundledELK } = await import("elkjs/lib/elk.bundled.js");
+    const bundled = new BundledELK();
+    // BundledELK inherits `terminateWorker()` from `ELK`, which throws because
+    // its in-process `FakeWorker` has no `terminate()`. Omit it here so only
+    // real Worker-backed instances terminate and respawn on cancel (#428).
+    return { layout: (g) => bundled.layout(g as any) };
+  }
+  const [{ default: ELK }, { default: ElkWorker }] = await Promise.all([
+    import("elkjs/lib/elk-api.js"),
+    import("elkjs/lib/elk-worker.min.js?worker"),
+  ]);
+  return new ELK({ workerFactory: () => new ElkWorker() });
+}
+
+let elkFactory: ElkFactory = defaultElkFactory;
+let elkInstance: Promise<ElkRunner> | null = null;
+let activeLayout: { cancel: () => void } | null = null;
+
+function getElk(): Promise<ElkRunner> {
+  if (!elkInstance) {
+    const p = elkFactory().catch((err) => {
+      if (elkInstance === p) elkInstance = null;
+      throw err;
+    });
+    elkInstance = p;
+  }
   return elkInstance;
 }
 
-/// Lay out a SchematicGraph; returns the ELK graph with x/y/edge sections.
+/**
+ * Cancel any in-flight ELK layout (#428).
+ *
+ * When a layout is running in a Web Worker, terminating the worker immediately
+ * stops the abandoned job instead of letting it head-of-line block subsequent
+ * navigations; the next `layout()` call spawns a fresh worker. The superseded
+ * `layout()` promise resolves to `null`.
+ */
+export function cancelLayout(): void {
+  activeLayout?.cancel();
+}
+
+/** Test-only hook for injecting a fake worker-backed ELK runner. */
+export function _setElkFactoryForTest(factory: ElkFactory | null): void {
+  cancelLayout();
+  elkInstance = null;
+  elkFactory = factory ?? defaultElkFactory;
+}
+
+/// Lay out a SchematicGraph; returns the ELK graph with x/y/edge sections, or
+/// `null` if cancelled / superseded by a newer `layout()` or `cancelLayout()`
+/// call (#428).
 ///
 /// The work happens off the UI thread, so callers must expect a real await here
-/// — a scope changed mid-layout needs a generation token to discard the stale
-/// result, the way `renderTrace`/`refreshSchemPalette` already guard themselves.
+/// — a scope changed mid-layout cancels the old worker and still guards with a
+/// generation token so stale work can never draw over newer state.
 export async function layout(graph: SchematicGraph, opts: LayoutOpts = {}): Promise<any> {
-  const elk = await getElk();
-  return elk.layout(toElk(graph, opts) as any);
+  cancelLayout();
+  let cancelled = false;
+  let settleCancel: (() => void) | null = null;
+  let inFlightRunner: ElkRunner | null = null;
+  let inFlightPromise: Promise<ElkRunner> | null = null;
+  const token = {
+    cancel() {
+      if (cancelled) return;
+      cancelled = true;
+      if (activeLayout === token) activeLayout = null;
+      if (inFlightRunner?.terminateWorker) {
+        inFlightRunner.terminateWorker();
+        if (elkInstance === inFlightPromise) elkInstance = null;
+      }
+      settleCancel?.();
+    },
+  };
+  activeLayout = token;
+  const elkGraph = toElk(graph, opts);
+  const p = getElk();
+  const elk = await p;
+  if (cancelled) return null;
+  inFlightRunner = elk;
+  inFlightPromise = p;
+  try {
+    return await new Promise<any>((resolve, reject) => {
+      settleCancel = () => resolve(null);
+      elk.layout(elkGraph as any).then(
+        (laid) => resolve(cancelled ? null : laid),
+        (err) => {
+          if (cancelled) resolve(null);
+          else reject(err);
+        },
+      );
+    });
+  } finally {
+    if (activeLayout === token) activeLayout = null;
+  }
 }
 
 /// Zoom factor that fits a laid-out graph (`baseW`x`baseH`) inside a pane
@@ -1137,6 +1232,21 @@ export function paneAxis(
  */
 export function tieSuffix(constant?: string): string {
   return constant ? ` = ${constant}` : "";
+}
+
+/**
+ * Display text for a schematic wire (or collapsed bundle trunk), shared between
+ * `toElk` and the renderer (#428) so non-representative fan-out edges still
+ * contribute their routed segments to the single `<text>` wire label.
+ */
+export function edgeLabelText(e: SchEdge, trunk?: TrunkGroup): string | undefined {
+  if (trunk) return trunk.name || undefined;
+  return e.net === undefined ? undefined : e.net + tieSuffix(e.constant);
+}
+
+/** Label-deduplication key shared by `toElk` (#428) and `renderSchematic` (#355). */
+export function edgeLabelKey(netPath: string | undefined, text: string): string {
+  return `${netPath} ${text}`;
 }
 
 export interface Pt {
