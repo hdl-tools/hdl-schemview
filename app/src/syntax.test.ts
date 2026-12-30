@@ -184,4 +184,21 @@ describe("tokenizeLines (C/C++, #224)", () => {
     ].join("\n");
     expect(roundTrips(src, "c")).toBe(true);
   });
+
+  it("lexes wide lines with thousands of SV and C literals without slicing (#424)", () => {
+    const svParts: string[] = [];
+    const cParts: string[] = [];
+    for (let i = 0; i < 4000; i++) {
+      svParts.push(i % 2 === 0 ? `32'h${i.toString(16)}` : `'d${i}`);
+      cParts.push(i % 2 === 0 ? `0x${i.toString(16)}u` : `${i}.5f`);
+    }
+    const svLine = `assign y = ${svParts.join(" + ")};`;
+    const cLine = `int y = ${cParts.join(" + ")};`;
+    const [svRow] = tokenizeLines(svLine, "sv");
+    const [cRow] = tokenizeLines(cLine, "c");
+    expect(svRow.map((t) => t.text).join("")).toBe(svLine);
+    expect(cRow.map((t) => t.text).join("")).toBe(cLine);
+    expect(svRow.filter((t) => t.cls === "number").length).toBe(4000);
+    expect(cRow.filter((t) => t.cls === "number").length).toBe(4000);
+  });
 });

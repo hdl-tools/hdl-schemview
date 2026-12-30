@@ -80,10 +80,11 @@ const C_KEYWORDS = new Set([
 ]);
 
 // SystemVerilog: sized literal (32'hFF, 'd5) before a plain decimal so it isn't split.
-const SV_NUM = /^(?:\d[\d_]*)?'[sS]?[bBoOdDhH][0-9a-fA-FxXzZ_]+|^\d[\d_]*(?:\.\d[\d_]*)?/;
+// Sticky (/y) matches directly at `lastIndex = i` without copying `line.slice(i)` (#424).
+const SV_NUM = /(?:\d[\d_]*)?'[sS]?[bBoOdDhH][0-9a-fA-FxXzZ_]+|\d[\d_]*(?:\.\d[\d_]*)?/y;
 // C/C++: hex and binary before decimal, else 0x1F would lex as 0 then x1F.
 const C_NUM =
-  /^0[xX][0-9a-fA-F]+[uUlL]*|^0[bB][01]+[uUlL]*|^\d+(?:\.\d*)?(?:[eE][+-]?\d+)?[uUlLfF]*/;
+  /0[xX][0-9a-fA-F]+[uUlL]*|0[bB][01]+[uUlL]*|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?[uUlLfF]*/y;
 
 const SV_GRAMMAR: Grammar = {
   keywords: SV_KEYWORDS,
@@ -243,7 +244,8 @@ function scanLine(
       continue;
     }
     if (/[0-9]/.test(c) || (g.tickNumber && c === "'" && /[sSbBoOdDhH]/.test(next))) {
-      const m = g.num.exec(line.slice(i));
+      g.num.lastIndex = i;
+      const m = g.num.exec(line);
       if (m) {
         flushPlain(i);
         tokens.push({ text: m[0], cls: "number" });
@@ -284,17 +286,21 @@ function scanLine(
   return { tokens, inBlock };
 }
 
-// Tokenize a whole source file into one `Token[]` per line. `lang` is the file's
-// `SourceFile.language` (omitted/null ⇒ SystemVerilog).
-export function tokenizeLines(text: string, lang?: string | null): Token[][] {
+// Tokenize already-split lines without a redundant join/split round-trip (#424).
+export function tokenizeLineList(lines: readonly string[], lang?: string | null): Token[][] {
   const g = grammarFor(lang);
-  const lines = splitLines(text);
-  const out: Token[][] = [];
+  const out: Token[][] = new Array(lines.length);
   let inBlock = false;
-  for (const line of lines) {
-    const res = scanLine(line, inBlock, g);
-    out.push(res.tokens);
+  for (let i = 0; i < lines.length; i++) {
+    const res = scanLine(lines[i], inBlock, g);
+    out[i] = res.tokens;
     inBlock = res.inBlock;
   }
   return out;
+}
+
+// Tokenize a whole source file into one `Token[]` per line. `lang` is the file's
+// `SourceFile.language` (omitted/null ⇒ SystemVerilog).
+export function tokenizeLines(text: string, lang?: string | null): Token[][] {
+  return tokenizeLineList(splitLines(text), lang);
 }

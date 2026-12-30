@@ -76,6 +76,35 @@ describe("applyNameRefs", () => {
     const rows = pipeline("assign y = W;", [{ line: 1, col: 12, len: 1, cls: "param" }]);
     expect(rows[0]).toContainEqual({ text: "W", cls: "name-param" });
   });
+
+  it("handles overlapping, boundary-crossing, and wide-line refs in linear time (#424)", () => {
+    // 2,000 identifiers separated by operators on one generated RTL line.
+    const parts: string[] = [];
+    const refs: NameRef[] = [];
+    let col = 1;
+    for (let i = 0; i < 2000; i++) {
+      if (i > 0) {
+        parts.push(" + ");
+        col += 3;
+      }
+      const name = `s${i}`;
+      parts.push(name);
+      refs.push({ line: 1, col, len: name.length, cls: "signal" });
+      if (i % 50 === 0) {
+        // Overlapping duplicate + boundary-crossing ref that spills into ` + `.
+        refs.push({ line: 1, col, len: name.length, cls: "param" });
+        refs.push({ line: 1, col, len: name.length + 2, cls: "param" });
+      }
+      col += name.length;
+    }
+    const line = parts.join("");
+    const [row] = pipeline(line, refs);
+    expect(concat(row)).toBe(line);
+    const signals = row.filter((t) => t.cls === "name-signal");
+    expect(signals.length).toBe(2000);
+    expect(signals[0].text).toBe("s0");
+    expect(signals[1999].text).toBe("s1999");
+  });
 });
 
 // Guard the shape assumption applyNameRefs relies on: a bare identifier stays `plain`.

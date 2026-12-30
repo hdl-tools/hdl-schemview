@@ -47,37 +47,41 @@ export function applyNameRefs(lines: Token[][], refs: NameRef[]): RenderToken[][
   });
 }
 
-// Overlay one line's refs onto its tokens. `col` tracks the 0-based column at each
-// token's start (== the running character count), so a ref's line-column maps straight
-// into token-local slice indices.
+// Overlay one line's refs onto its tokens in O(T + R) via a two-pointer scan (#424).
+// `col` tracks the 0-based column at each token's start (== the running character count),
+// so a ref's line-column maps straight into token-local slice indices.
 function splitLine(toks: Token[], refs: NameRef[]): RenderToken[] {
   const sorted = [...refs].sort((a, b) => a.col - b.col);
   const out: RenderToken[] = [];
   let col = 0;
+  let ri = 0;
   for (const t of toks) {
     const start = col;
     const end = col + t.text.length;
     col = end;
+    while (ri < sorted.length && sorted[ri].col - 1 < start) ri++;
     if (t.cls !== "plain") {
       out.push(t);
       continue;
     }
-    // Refs fully inside this plain token, in column order.
-    const hits = sorted.filter((r) => r.col - 1 >= start && r.col - 1 + r.len <= end);
-    if (!hits.length) {
-      out.push(t);
-      continue;
-    }
     let pos = start;
-    for (const r of hits) {
+    let split = false;
+    while (ri < sorted.length && sorted[ri].col - 1 < end) {
+      const r = sorted[ri++];
       const s = r.col - 1;
       const e = s + r.len;
+      if (e > end) continue; // crosses token boundary — skip
       if (s < pos) continue; // overlaps an already-emitted ref — skip (keeps concat exact)
       if (s > pos) out.push({ text: t.text.slice(pos - start, s - start), cls: "plain" });
       out.push({ text: t.text.slice(s - start, e - start), cls: "name-" + r.cls });
       pos = e;
+      split = true;
     }
-    if (pos < end) out.push({ text: t.text.slice(pos - start), cls: "plain" });
+    if (!split) {
+      out.push(t);
+    } else if (pos < end) {
+      out.push({ text: t.text.slice(pos - start), cls: "plain" });
+    }
   }
   return out;
 }

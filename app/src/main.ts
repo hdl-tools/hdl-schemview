@@ -73,7 +73,7 @@ import {
 } from "./schempick";
 import { blocksSpaceHotkey, panTarget, shouldStartPan } from "./pan";
 import { highlightLineRange, splitLines } from "./source";
-import { tokenizeLines } from "./syntax";
+import { tokenizeLineList } from "./syntax";
 import type { Token } from "./syntax";
 import { applyNameRefs } from "./names";
 import { lineColumn } from "./srcoffset";
@@ -3631,7 +3631,7 @@ function drawLines(
   // spans — lexer authoritative for lexical classes, model for names. Skipped when the
   // pane is lexical-only, the toggle is off, or the model carries no refs; the concat
   // invariant `lineColumn` relies on holds either way (applyNameRefs preserves it).
-  const lexed = (cached.lexed ??= tokenizeLines(lines.join("\n"), lang));
+  const lexed = (cached.lexed ??= tokenizeLineList(lines, lang));
   const lineTokens = names?.length ? applyNameRefs(lexed, names) : lexed;
 
   host.innerHTML = "";
