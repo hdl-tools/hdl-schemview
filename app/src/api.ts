@@ -22,6 +22,8 @@ import type {
   TreeNode,
 } from "./types";
 
+import type { LoadSpec } from "./snapshot";
+
 export const api = {
   // An empty `trace` loads the design without one (#339); loadTrace can add it later.
   loadDesign: (
@@ -53,6 +55,16 @@ export const api = {
       srcRoot,
       hlsSrc,
     }),
+  // Fork an existing session, sharing its Arc<Design> (+ TraceMatch/LoadedWave when
+  // the trace matches) without re-ingesting or re-elaborating (#421). Returns null
+  // when `fromSessionId` is absent or holds a different design so callers fall back
+  // to loadDesign/elaborateAndLoad.
+  forkSession: (
+    sessionId: string,
+    fromSessionId?: string,
+    trace?: string,
+    origin?: LoadSpec,
+  ) => invoke<Loaded | null>("fork_session", { fromSessionId, sessionId, trace, origin }),
   // Swap a session's trace, keeping its design (#176) — far cheaper than a full
   // loadDesign/elaborateAndLoad, which re-ingests (or re-elaborates) an unchanged design.
   loadTrace: (trace: string, sessionId?: string) =>
