@@ -189,7 +189,10 @@ impl LoadedWave {
     /// Load a signal (by its wellen signal-ref index) and return its value changes over
     /// the whole trace. Lazy: only the requested signal is materialized.
     pub fn signal_values(&mut self, signal_ref: u32) -> Result<SignalValues> {
-        let Some(sr) = SignalRef::from_index(signal_ref as usize) else {
+        let Some(sr) = (signal_ref < u32::MAX)
+            .then(|| SignalRef::from_index(signal_ref as usize))
+            .flatten()
+        else {
             return Ok(SignalValues::default());
         };
         guarded(&self.path, || self.wave.load_signals(&[sr]))?;
@@ -212,6 +215,21 @@ impl LoadedWave {
             times,
             values,
         })
+    }
+
+    /// Release decoded change buffers held by wellen for `signal_refs` (#426).
+    /// Safe for already-unloaded or out-of-range refs; a later `signal_values`
+    /// call transparently reloads the signal.
+    pub fn unload_signals(&mut self, signal_refs: &[u32]) {
+        let refs: Vec<SignalRef> = signal_refs
+            .iter()
+            .filter(|&&r| r < u32::MAX)
+            .filter_map(|&r| SignalRef::from_index(r as usize))
+            .filter(|&sr| self.wave.get_signal(sr).is_some())
+            .collect();
+        if !refs.is_empty() {
+            self.wave.unload_signals(&refs);
+        }
     }
 
     pub fn summary(&self) -> WaveSummary {

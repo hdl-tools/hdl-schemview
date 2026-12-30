@@ -852,6 +852,13 @@ impl Session {
         }
     }
 
+    /// Release decoded waveform buffers for signals no longer displayed (#426).
+    pub fn unload_signals(&self, signal_refs: &[u32]) {
+        if let Some(wave) = &self.wave {
+            lock_wave(wave).unload_signals(signal_refs);
+        }
+    }
+
     /// The trace's timescale (tick → physical time), for time-axis labelling.
     /// Read from the snapshot taken at open time, so it never blocks on a waveform decode.
     pub fn trace_timescale(&self) -> Option<TraceTimescale> {

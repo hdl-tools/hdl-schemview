@@ -22,6 +22,7 @@ const api = vi.hoisted(() => ({
   probeNode: vi.fn(),
   probeSource: vi.fn(),
   signalValues: vi.fn(),
+  unloadSignals: vi.fn(),
   startupArgs: vi.fn(),
 }));
 vi.mock("./api", () => ({ api }));

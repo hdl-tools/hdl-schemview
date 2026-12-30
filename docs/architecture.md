@@ -380,6 +380,7 @@ to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.
 | `probe_signal` | `fullName, context?` | `ProbeResponse \| null` |
 | `probe_source` | `file` (id), `line, col, context?` | `ProbeResponse \| null` |
 | `signal_values` | `signalRef` | `SignalValues` — `{kind, times[], values[]}` |
+| `unload_signals` | `signalRefs[]` | `()` — frees wellen's decoded buffers for closed lanes; idempotent |
 | `source_text` | `file` (id) | `String` |
 | `source_files` | — | `SourceFile[]` (each with a `language` tag) |
 | `name_refs` | `file` (id) | `NameRefDto[]` — every identifier occurrence in the file |
