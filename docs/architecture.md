@@ -240,7 +240,8 @@ that stays true once the box is known. It is keyed on the *scope*, never a calle
 reached subset, because `resolve`'s bundle-member rule anchors only when **one** bundle
 views the member, an arity test that answers differently against a subset. `box_set` is
 cached apart from the rest, since the walk-up tests membership at every ancestor while
-only a box that anchors a wire needs the (quadratic) `boundary_of` pass.
+only a box that anchors a wire needs full anchoring (with `boundary_of` built in O(ports)
+via `nodes_at_path`, #422).
 
 **Invariants worth knowing before you touch this crate:**
 

@@ -463,11 +463,15 @@ fn is_gate(design: &Design, id: NodeId) -> bool {
     design.node(id).is_some_and(|n| is_gate_kind(n.kind()))
 }
 
+/// Zero-allocation iterator over the edges incident on `id`.
+#[inline]
+fn iter_edges(design: &Design, id: NodeId) -> impl Iterator<Item = EdgeView<'_>> + '_ {
+    design.edge_indices_of(id).iter().map(|&i| design.edge(i))
+}
+
 /// The single operand a `Not` primitive inverts (the node driving its `in` edge).
 fn not_operand(design: &Design, not_id: NodeId) -> Option<NodeId> {
-    design
-        .edges_of(not_id)
-        .iter()
+    iter_edges(design, not_id)
         .find(|e| e.port == not_id && e.dir != Dir::Out)
         .map(|e| e.endpoint)
 }
@@ -481,27 +485,33 @@ fn is_foldable_not(design: &Design, id: NodeId) -> bool {
     if design.node(id).map(|n| n.kind()) != Some(NodeKind::Not) {
         return false;
     }
-    let incident = design.edges_of(id);
-    // A root inverter drives a scope signal via an `out` edge — keep it visible.
-    if incident.iter().any(|e| e.port == id && e.dir == Dir::Out) {
-        return false;
+    let mut reader: Option<NodeId> = None;
+    let mut has_operand = false;
+    for e in iter_edges(design, id) {
+        // A root inverter drives a scope signal via an `out` edge — keep it visible.
+        if e.port == id {
+            if e.dir == Dir::Out {
+                return false;
+            }
+            has_operand = true;
+        }
+        // The Not must have exactly one reader and it must be a gate (single fan-out
+        // into one operator) — so folding it away never drops another consumer.
+        if e.endpoint == id && e.dir == Dir::In {
+            if reader.is_some() {
+                return false;
+            }
+            reader = Some(e.port);
+        }
     }
-    // The Not must have exactly one reader and it must be a gate (single fan-out
-    // into one operator) — so folding it away never drops another consumer.
-    let readers: Vec<_> = incident
-        .iter()
-        .filter(|e| e.endpoint == id && e.dir == Dir::In)
-        .collect();
-    readers.len() == 1 && is_gate(design, readers[0].port) && not_operand(design, id).is_some()
+    has_operand && reader.is_some_and(|r| is_gate(design, r))
 }
 
 /// The one gate that reads a foldable inverter — the box its bubble is drawn on.
 /// Meaningful only for an id [`is_foldable_not`] accepts, which is what
 /// guarantees the reader exists and is unique.
 fn not_reader(design: &Design, id: NodeId) -> Option<NodeId> {
-    design
-        .edges_of(id)
-        .iter()
+    iter_edges(design, id)
         .find(|e| e.endpoint == id && e.dir == Dir::In)
         .map(|e| e.port)
 }
@@ -664,11 +674,13 @@ fn access_ports(design: &Design, iface: NodeId) -> (Vec<(NodeId, String, Side)>,
     // Only edges incident on the bundle or its interior can touch it — gather
     // those via conn_index instead of scanning every edge. BTreeSet dedups the
     // port/endpoint dual-listing so a raw port's tap is counted once.
-    let mut cand: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut cand: Vec<u32> = Vec::new();
     cand.extend(design.edge_indices_of(iface).iter().copied());
     for c in n.children().iter() {
         cand.extend(design.edge_indices_of(c).iter().copied());
     }
+    cand.sort_unstable();
+    cand.dedup();
     for &ci in &cand {
         let e = design.edge(ci);
         // A connection *into* the bundle: its endpoint is the instance, one of
@@ -735,48 +747,46 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
     // bundle is the consumer's boundary to the outside, so its pin sides are
     // mirrored like the scope's own boundary pins (see `boundary_side`).
     let mirror = n.kind() == NodeKind::Interface && n.modport().is_some();
-    // Generate blocks have no ports; instances expose their Port children.
-    let mut ports: Vec<SchPort> = n
-        .children()
-        .iter()
-        .filter(|&c| is_kind(design, c, NodeKind::Port))
-        .map(|pid| {
-            let node = design.node(pid);
-            // A pin with no model edge and no constant tie-off is floating in
-            // the design (#118): shown, but marked so the frontend dims it. An
-            // expression on the port is a box outside that wires to it (#330).
-            let dangling = !design
-                .edges_of(pid)
-                .iter()
-                .any(|e| e.port == pid || !within_box(design, e.port, bx))
-                && node.is_some_and(|n| n.const_value().is_none());
-            // Prefer the port's declared direction so even unconnected pins land
-            // on the correct side; fall back to an incident edge, then West.
-            let side = node
-                .and_then(|n| n.dir())
-                .or_else(|| {
-                    design
-                        .edges_of(pid)
-                        .iter()
-                        .find(|e| e.port == pid)
-                        .map(|e| e.dir)
-                })
-                .map(if mirror { boundary_side } else { side_of })
-                .unwrap_or(Side::West);
-            SchPort {
-                more: None,
-                id: pid,
-                name: node.map(|n| n.name().to_string()).unwrap_or_default(),
-                side,
-                path: node.map(|n| n.path().to_string()).unwrap_or_default(),
-                width: node.and_then(|n| pin_width(design, n)),
-                role: None,
-                bundle: false,
-                dangling,
-                constant: None,
+    // Single pass over `n.children()` collects Port children and modport-qualified
+    // Interface children in model order without re-scanning all internal children.
+    let mut ports: Vec<SchPort> = Vec::new();
+    let mut iface_ports: Vec<NodeId> = Vec::new();
+    for c in n.children().iter() {
+        let Some(node) = design.node(c) else { continue };
+        match node.kind() {
+            NodeKind::Port => {
+                // A pin with no model edge and no constant tie-off is floating in
+                // the design (#118): shown, but marked so the frontend dims it. An
+                // expression on the port is a box outside that wires to it (#330).
+                let dangling = node.const_value().is_none()
+                    && !iter_edges(design, c)
+                        .any(|e| e.port == c || !within_box(design, e.port, bx));
+                // Prefer the port's declared direction so even unconnected pins land
+                // on the correct side; fall back to an incident edge, then West.
+                let side = node
+                    .dir()
+                    .or_else(|| iter_edges(design, c).find(|e| e.port == c).map(|e| e.dir))
+                    .map(if mirror { boundary_side } else { side_of })
+                    .unwrap_or(Side::West);
+                ports.push(SchPort {
+                    more: None,
+                    id: c,
+                    name: node.name().to_string(),
+                    side,
+                    path: node.path().to_string(),
+                    width: pin_width(design, node),
+                    role: None,
+                    bundle: false,
+                    dangling,
+                    constant: None,
+                });
             }
-        })
-        .collect();
+            NodeKind::Interface if node.modport().is_some() => {
+                iface_ports.push(c);
+            }
+            _ => {}
+        }
+    }
     // A bare interface instance aggregates its connections into access ports
     // (#96): one per consuming modport view — carried by the `Modport` node,
     // so wires and cross-probes anchor on the view — plus one raw port, named
@@ -819,12 +829,9 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
     // consuming instance (#106) — the modport connection sits in the port row;
     // its members stay on the drilled view's bundle box. The pin id/path are
     // the interface-port node's own, so wires and cross-probes anchor to it.
-    for c in n.children().iter() {
+    for c in iface_ports {
         let Some(cn) = design.node(c) else { continue };
-        if cn.kind() != NodeKind::Interface
-            || cn.modport().is_none()
-            || !design.edges_of(c).iter().any(|e| e.port == c)
-        {
+        if !iter_edges(design, c).any(|e| e.port == c) {
             continue;
         }
         // Side from the members' direction majority: a mostly-input view reads
@@ -925,9 +932,7 @@ fn make_const_node(lit: &str, port: NodeId) -> SchNode {
 /// FFs sharing a net (e.g. clk) keep distinct pins.
 fn make_ff_box(design: &Design, ff: NodeId, scope: &str, pins: &mut PinAlloc) -> Option<SchNode> {
     let n = design.node(ff)?;
-    let ports: Vec<SchPort> = design
-        .edges_of(ff)
-        .iter()
+    let ports: Vec<SchPort> = iter_edges(design, ff)
         .filter(|e| e.port == ff)
         .map(|e| {
             let sig = design.node(e.endpoint);
@@ -984,9 +989,7 @@ fn make_ff_box(design: &Design, ff: NodeId, scope: &str, pins: &mut PinAlloc) ->
 /// process box vs an assign function node.
 fn make_logic_box(design: &Design, bx: NodeId, pins: &mut PinAlloc) -> Option<SchNode> {
     let n = design.node(bx)?;
-    let ports: Vec<SchPort> = design
-        .edges_of(bx)
-        .iter()
+    let ports: Vec<SchPort> = iter_edges(design, bx)
         .filter(|e| e.port == bx)
         .map(|e| {
             let sig = design.node(e.endpoint);
@@ -1049,9 +1052,7 @@ fn make_memory_box(
     // One pin per accessed signal; the harness already dedups byte-lane writes,
     // but guard against a repeat endpoint collapsing onto a duplicate pin id.
     let mut seen: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
-    let ports: Vec<SchPort> = design
-        .edges_of(mem)
-        .iter()
+    let ports: Vec<SchPort> = iter_edges(design, mem)
         .filter(|e| e.port == mem && e.mem_port.is_some() && seen.insert(e.endpoint))
         .map(|e| {
             let sig = design.node(e.endpoint);
@@ -1102,9 +1103,7 @@ fn make_memory_box(
 /// frontend can place it on the trapezoid's south wall.
 fn make_gate_box(design: &Design, gate: NodeId, pins: &mut PinAlloc) -> Option<SchNode> {
     let n = design.node(gate)?;
-    let mut ports: Vec<SchPort> = design
-        .edges_of(gate)
-        .iter()
+    let mut ports: Vec<SchPort> = iter_edges(design, gate)
         .filter(|e| e.port == gate && e.dir != Dir::Out)
         .map(|e| {
             // Fold a single-fanout `~operand` inverter into a bubble on this pin:
@@ -1347,6 +1346,8 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
     let mut edges = Vec::new();
     let mut next_edge = 0u32;
     let mut seen: std::collections::HashSet<(NodeId, NodeId)> = std::collections::HashSet::new();
+    let mut ties: std::collections::HashMap<NodeId, Option<String>> =
+        std::collections::HashMap::new();
     for (&sig, ds) in &drivers {
         let Some(ls) = loads.get(&sig) else { continue };
         let signode = design.node(sig);
@@ -1354,7 +1355,7 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
         let net_path = signode.map(|n| n.path().to_string());
         // Whatever node supplies `net`/`net_path` supplies the tie (#298), so the
         // interface interior is not the one view that hides it.
-        let tie = net_tie(design, sig);
+        let tie = cached_net_tie(&mut ties, design, sig).map(str::to_string);
         for &d in ds {
             for &l in ls {
                 if d == l || !seen.insert((d.min(l), d.max(l))) {
@@ -1427,7 +1428,7 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
                 target: pin,
                 net: signode.map(|n| relative_to(n.path(), scope_path)),
                 net_path: signode.map(|n| n.path().to_string()),
-                constant: net_tie(design, sig),
+                constant: cached_net_tie(&mut ties, design, sig).map(str::to_string),
             });
             next_edge += 1;
         }
@@ -1484,6 +1485,8 @@ impl ScopeAnchors {
         // Boundary I/O: the scope's *own* ports, drawn as frame pins (inputs left,
         // outputs right). An edge that reaches such a port — or its same-path backing
         // net/var — anchors to that pin so the connection is visible.
+        // Lookup via `path_index` (`nodes_at_path`) stays O(own_ports) instead of
+        // scanning all scope children per port (#422).
         let own_ports: Vec<NodeId> = design
             .node(scope)
             .map(|n| {
@@ -1494,13 +1497,12 @@ impl ScopeAnchors {
             })
             .unwrap_or_default();
         let mut boundary_of: std::collections::HashMap<NodeId, NodeId> =
-            std::collections::HashMap::new();
-        if let Some(scope_node) = design.node(scope) {
-            for &p in &own_ports {
-                boundary_of.insert(p, p);
-                let ppath = design.node(p).map(|n| n.path());
-                for sib in scope_node.children().iter() {
-                    if sib != p && design.node(sib).map(|n| n.path()) == ppath {
+            std::collections::HashMap::with_capacity(own_ports.len() * 2);
+        for &p in &own_ports {
+            boundary_of.insert(p, p);
+            if let Some(ppath) = design.node(p).map(|n| n.path()) {
+                for &sib in design.nodes_at_path(ppath) {
+                    if sib != p && design.node(sib).and_then(|n| n.parent()) == Some(scope) {
                         boundary_of.insert(sib, p);
                     }
                 }
@@ -1523,7 +1525,7 @@ impl ScopeAnchors {
                 if !is_kind(design, pid, NodeKind::Port) {
                     continue;
                 }
-                for e in design.edges_of(pid) {
+                for e in iter_edges(design, pid) {
                     if e.port == pid {
                         iface_pin.entry(e.endpoint).or_default().push((b, pid));
                     }
@@ -1686,8 +1688,11 @@ pub fn scope_graph_with(
     // wiring branch below so wires resolve to the pins built here.
     let mut pins = PinAlloc::new();
     let mut nodes: Vec<SchNode> = Vec::new();
+    let mut mem_node_idx: std::collections::HashMap<NodeId, usize> =
+        std::collections::HashMap::new();
     for &b in &anchors.boxes {
-        let node = match design.node(b).map(|n| n.kind()) {
+        let kind = design.node(b).map(|n| n.kind());
+        let node = match kind {
             Some(NodeKind::Ff) => make_ff_box(design, b, scope_path, &mut pins),
             Some(NodeKind::Comb) | Some(NodeKind::Latch) | Some(NodeKind::Assign) => {
                 make_logic_box(design, b, &mut pins)
@@ -1698,7 +1703,12 @@ pub fn scope_graph_with(
             Some(k) if is_gate_kind(k) => make_gate_box(design, b, &mut pins),
             _ => make_box(design, b, scope_path),
         };
-        nodes.extend(node);
+        if let Some(node) = node {
+            if kind == Some(NodeKind::Memory) {
+                mem_node_idx.insert(b, nodes.len());
+            }
+            nodes.push(node);
+        }
     }
 
     // Boundary I/O: the scope's *own* ports, drawn as frame pins (inputs left,
@@ -1713,29 +1723,48 @@ pub fn scope_graph_with(
     );
 
     // Gather the scope-local candidate edges once (the structural and signal-join
-    // passes below share it). Every edge those passes act on has its `port`
-    // incident on an in-scope box, one of a box's child ports, or the scope
-    // boundary — so the union of incident edges over those nodes is a superset of
-    // what a full scan would touch (extra candidates hit the same `continue`
-    // guards). BTreeSet<u32> dedups the port/endpoint dual-listing AND preserves
-    // ascending `doc.edges` position order, so edge ids, `seen` winners, pin
-    // allocation, and the `next_edge` sequence stay byte-identical to the scan.
-    let mut cand: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    // passes below share it). Only boundary-relevant children of child boxes are
+    // seeded (#422): `Port`/`Interface` children of `Instance` boxes (skipping
+    // internal nets/FFs/combs/sub-instances that always collapse to `sb == tb`),
+    // all children of `Interface` bundles, and `b` itself for logic/memory/gate
+    // boxes (avoiding pulling gate primitives of undissolved blocks at ProcessLevel).
+    // Sorting + deduping a `Vec<u32>` preserves ascending `doc.edges` position
+    // order so edge ids, `seen` winners, and pin allocation stay byte-identical.
+    let mut cand: Vec<u32> = Vec::new();
     {
         let mut seed: std::collections::HashSet<NodeId> = anchors.box_set.clone();
         for &b in &anchors.boxes {
-            if let Some(bn) = design.node(b) {
-                seed.extend(bn.children().iter());
+            let Some(bn) = design.node(b) else { continue };
+            match bn.kind() {
+                NodeKind::Instance => {
+                    for c in bn.children().iter() {
+                        if matches!(
+                            design.node(c).map(|n| n.kind()),
+                            Some(NodeKind::Port | NodeKind::Interface)
+                        ) {
+                            seed.insert(c);
+                        }
+                    }
+                }
+                NodeKind::Interface => {
+                    seed.extend(bn.children().iter());
+                }
+                _ => {}
             }
         }
         seed.extend(anchors.boundary_of.keys().copied());
+        seed.extend(anchors.iface_pin.keys().copied());
         for &id in &seed {
             cand.extend(design.edge_indices_of(id).iter().copied());
         }
+        cand.sort_unstable();
+        cand.dedup();
     }
 
     let mut edges = Vec::new();
     let mut seen: std::collections::HashSet<(NodeId, NodeId)> = std::collections::HashSet::new();
+    let mut ties: std::collections::HashMap<NodeId, Option<String>> =
+        std::collections::HashMap::new();
     for &i in &cand {
         let e = design.edge(i);
         // Logic boxes and gate primitives wire through the scope-level signals
@@ -1760,16 +1789,21 @@ pub fn scope_graph_with(
                 let net =
                     endpoint.map(|n| with_select(relative_to(n.path(), scope_path), e.select));
                 let net_path = endpoint.map(|n| n.path().to_string());
+                // Same rule as the signal join: the node that names the wire
+                // states its tie, and a bit-selected wire carries only part of
+                // the net, so the whole-net literal is not its value (#298).
+                let constant = if e.select.is_none() {
+                    cached_net_tie(&mut ties, design, e.endpoint).map(str::to_string)
+                } else {
+                    None
+                };
                 edges.push(SchEdge {
                     id: i,
                     source: src,
                     target: tgt,
                     net,
                     net_path,
-                    // Same rule as the signal join: the node that names the wire
-                    // states its tie, and a bit-selected wire carries only part of
-                    // the net, so the whole-net literal is not its value (#298).
-                    constant: net_tie(design, e.endpoint).filter(|_| e.select.is_none()),
+                    constant,
                 });
             }
         }
@@ -1931,7 +1965,8 @@ pub fn scope_graph_with(
         for &b in &anchors.boxes {
             if is_kind(design, b, NodeKind::Memory) && loads.contains_key(&b) {
                 let pid = pins.pin(b, b);
-                if let Some(node) = nodes.iter_mut().find(|n| n.id == b) {
+                if let Some(&idx) = mem_node_idx.get(&b) {
+                    let node = &mut nodes[idx];
                     if !node.ports.iter().any(|p| p.id == pid) {
                         node.ports.push(SchPort {
                             more: None,
@@ -1956,18 +1991,22 @@ pub fn scope_graph_with(
                 drivers.entry(b).or_default().push((pid, None));
             }
         }
-        // BTreeSet for a deterministic wire order across runs.
-        let signals: std::collections::BTreeSet<NodeId> =
-            drivers.keys().chain(loads.keys()).copied().collect();
+        // Sorted signal ids for a deterministic wire order across runs.
+        let mut signals: Vec<NodeId> = drivers
+            .keys()
+            .filter(|k| loads.contains_key(k))
+            .copied()
+            .collect();
+        signals.sort_unstable();
         for sig in signals {
             let (Some(ds), Some(ls)) = (drivers.get(&sig), loads.get(&sig)) else {
                 continue;
             };
-            let tie = net_tie(design, sig);
+            let tie = cached_net_tie(&mut ties, design, sig);
             join_signal(
                 JoinNet {
                     node: design.node(sig),
-                    tie: tie.as_deref(),
+                    tie,
                 },
                 scope_path,
                 ds,
@@ -1984,6 +2023,9 @@ pub fn scope_graph_with(
     // the consumer and routes other wires around them.
     for &b in &anchors.boxes {
         let Some(bn) = design.node(b) else { continue };
+        if !matches!(bn.kind(), NodeKind::Instance | NodeKind::Interface) {
+            continue;
+        }
         for pid in bn.children().iter() {
             if !is_kind(design, pid, NodeKind::Port) {
                 continue;
@@ -2030,21 +2072,20 @@ pub fn scope_graph_with(
         // floating wire then stays visible and cross-probeable, mirroring a dangling
         // FF Q's in-box net label (#118). A logic box's output pin already carries its
         // signal name/path, and a nested gate has no `out` edge, so both are left as-is.
-        let driven_net = gate
-            .then(|| {
-                design
-                    .edges_of(node.id)
-                    .into_iter()
-                    .find(|e| e.port == node.id && e.dir == Dir::Out)
-                    .and_then(|e| design.node(e.endpoint))
-            })
-            .flatten();
+        let mut driven_net: Option<Option<NodeView<'_>>> = None;
         for p in &mut node.ports {
             if p.side == Side::East && !wired.contains(&p.id) {
                 p.dangling = true;
-                if let Some(net) = driven_net {
-                    p.name = net.name().to_string();
-                    p.path = net.path().to_string();
+                if gate {
+                    let net = *driven_net.get_or_insert_with(|| {
+                        iter_edges(design, node.id)
+                            .find(|e| e.port == node.id && e.dir == Dir::Out)
+                            .and_then(|e| design.node(e.endpoint))
+                    });
+                    if let Some(net) = net {
+                        p.name = net.name().to_string();
+                        p.path = net.path().to_string();
+                    }
                 }
             }
         }
@@ -2105,34 +2146,90 @@ fn join_signal(
     next_edge: &mut u32,
     out: &mut Vec<SchEdge>,
 ) {
+    if drivers.is_empty() || loads.is_empty() {
+        return;
+    }
     let label = net.node.map(|n| relative_to(n.path(), scope_path));
     let net_path = net.node.map(|n| n.path().to_string());
-    for &(dpin, ref dsel) in drivers {
-        for &(lpin, ref lsel) in loads {
-            // No self-loop (a box reading and writing the same signal); a
-            // driver and a load touching *different* bits of a vector are
-            // not connected (#116: core 0 drives core_trap[0], lane 1's FF
-            // reads [1]); dedup against the shared `seen` set last so a
-            // skipped pair doesn't block a legitimate one.
-            if dpin == lpin
-                || matches!((dsel, lsel), (Some(a), Some(b)) if a != b)
-                || !seen.insert((dpin.min(lpin), dpin.max(lpin)))
-            {
-                continue;
+    let mut emit = |dpin: NodeId, dsel: Option<&str>, lpin: NodeId, lsel: Option<&str>| {
+        // No self-loop (a box reading and writing the same signal); a
+        // driver and a load touching *different* bits of a vector are
+        // not connected (#116: core 0 drives core_trap[0], lane 1's FF
+        // reads [1]); dedup against the shared `seen` set last so a
+        // skipped pair doesn't block a legitimate one.
+        if dpin == lpin
+            || matches!((dsel, lsel), (Some(a), Some(b)) if a != b)
+            || !seen.insert((dpin.min(lpin), dpin.max(lpin)))
+        {
+            return;
+        }
+        let select = dsel.or(lsel);
+        let wire_net = label.as_deref().map(|b| match select {
+            Some(s) => format!("{b}{s}"),
+            None => b.to_string(),
+        });
+        out.push(SchEdge {
+            id: *next_edge,
+            source: dpin,
+            target: lpin,
+            net: wire_net,
+            net_path: net_path.clone(),
+            // A bit-selected wire carries part of the net, so the whole-net
+            // literal is not its value: `y[3] = 32'h0` would read as a lie.
+            constant: net.tie.filter(|_| select.is_none()).map(str::to_string),
+        });
+        *next_edge += 1;
+    };
+
+    if drivers.len() * loads.len() <= 64 || !drivers.iter().any(|(_, s)| s.is_some()) {
+        for (dpin, dsel) in drivers {
+            for (lpin, lsel) in loads {
+                emit(*dpin, dsel.as_deref(), *lpin, lsel.as_deref());
             }
-            let select = dsel.as_deref().or(lsel.as_deref());
-            let wire_net = label.clone().map(|b| with_select(b, select));
-            out.push(SchEdge {
-                id: *next_edge,
-                source: dpin,
-                target: lpin,
-                net: wire_net,
-                net_path: net_path.clone(),
-                // A bit-selected wire carries part of the net, so the whole-net
-                // literal is not its value: `y[3] = 32'h0` would read as a lie.
-                constant: net.tie.filter(|_| select.is_none()).map(str::to_string),
-            });
-            *next_edge += 1;
+        }
+        return;
+    }
+
+    // Bucket loads by select while preserving ascending load-index order, then
+    // merge `unselected` and `by_sel[ds]` in lockstep so edge ordering and `seen`
+    // tie-breaks stay byte-identical to the unbucketed Cartesian scan (#422).
+    let mut unselected: Vec<usize> = Vec::new();
+    let mut by_sel: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (idx, (_, lsel)) in loads.iter().enumerate() {
+        match lsel.as_deref() {
+            Some(s) => by_sel.entry(s).or_default().push(idx),
+            None => unselected.push(idx),
+        }
+    }
+    for (dpin, dsel) in drivers {
+        let Some(ds) = dsel.as_deref() else {
+            for (lpin, lsel) in loads {
+                emit(*dpin, None, *lpin, lsel.as_deref());
+            }
+            continue;
+        };
+        let matched = by_sel.get(ds).map(Vec::as_slice).unwrap_or_default();
+        let (mut iu, mut im) = (0usize, 0usize);
+        while iu < unselected.len() && im < matched.len() {
+            let idx = if unselected[iu] < matched[im] {
+                let v = unselected[iu];
+                iu += 1;
+                v
+            } else {
+                let v = matched[im];
+                im += 1;
+                v
+            };
+            let (lpin, ref lsel) = loads[idx];
+            emit(*dpin, Some(ds), lpin, lsel.as_deref());
+        }
+        for &idx in &unselected[iu..] {
+            let (lpin, ref lsel) = loads[idx];
+            emit(*dpin, Some(ds), lpin, lsel.as_deref());
+        }
+        for &idx in &matched[im..] {
+            let (lpin, ref lsel) = loads[idx];
+            emit(*dpin, Some(ds), lpin, lsel.as_deref());
         }
     }
 }
@@ -2444,7 +2541,7 @@ fn group_of(
 ///   is the third, net-level case, and it must not restate either of the others.
 fn net_tie(design: &Design, sig: NodeId) -> Option<String> {
     let group = signal_group(design, sig);
-    let mut driver: Option<(EdgeView<'_>, NodeId)> = None;
+    let mut tie: Option<&str> = None;
     for &m in &group {
         for &i in design.edge_indices_of(m) {
             let e = design.edge(i);
@@ -2455,19 +2552,29 @@ fn net_tie(design: &Design, sig: NodeId) -> Option<String> {
             if group.contains(&other) || !edge_drives(e, m) {
                 continue;
             }
-            if driver.replace((e, other)).is_some() {
-                return None; // two drivers: not tied, whatever either states
+            // Early exit on a second driver, a bit-selected driver, or any
+            // non-constant driver — avoiding scanning all loads of live nets (#422).
+            if tie.is_some() || e.select.is_some() {
+                return None;
             }
+            let n = design.node(other)?;
+            if !matches!(n.kind(), NodeKind::Assign | NodeKind::Comb) {
+                return None;
+            }
+            tie = Some(n.const_value()?);
         }
     }
-    let (e, other) = driver?;
-    if e.select.is_some() {
-        return None;
-    }
-    let n = design.node(other)?;
-    matches!(n.kind(), NodeKind::Assign | NodeKind::Comb)
-        .then(|| n.const_value().map(str::to_string))
-        .flatten()
+    tie.map(str::to_string)
+}
+
+fn cached_net_tie<'a>(
+    ties: &'a mut std::collections::HashMap<NodeId, Option<String>>,
+    design: &Design,
+    sig: NodeId,
+) -> Option<&'a str> {
+    ties.entry(sig)
+        .or_insert_with(|| net_tie(design, sig))
+        .as_deref()
 }
 
 /// The box a reached node belongs to, plus the scope that box lives in.
@@ -2538,9 +2645,7 @@ fn cone_box_of(
 /// The two halves are cached apart because they are wanted in very different
 /// volumes. [`cone_box_of`]'s walk-up tests membership at *every* ancestor —
 /// blocks, generate wrappers, instances — while only a box that actually
-/// anchors a wire needs the full anchoring. Building all of it per ancestor
-/// costs a `boundary_of` pass that is quadratic in a scope's ports x children,
-/// which measurably slowed the `nav` benchmark's cone for nothing.
+/// anchors a wire needs the full anchoring.
 #[derive(Default)]
 struct ScopeCache {
     boxes: std::collections::HashMap<NodeId, std::collections::HashSet<NodeId>>,
@@ -2586,31 +2691,58 @@ fn cone_box_node(
     }
 }
 
-/// The signals on the far side of a dissolved `block` that a trace arriving over `e`
-/// has to be wired to directly, because the block's gates do not connect them (#330).
-///
-/// The gates leave out the variable index of a select, a branch that is a bare signal
-/// and the arguments of a call. A signal pair is left to them only when they carry both
-/// ends: that they do not carry one is all the model says, so the wire is drawn then.
-fn left_out_by_gates(design: &Design, block: NodeId, e: EdgeView<'_>) -> Vec<NodeId> {
-    let end = |x: EdgeView<'_>| (x.endpoint, x.dir == Dir::Out);
-    let carried: std::collections::HashSet<(NodeId, bool)> = design
-        .node(block)
-        .into_iter()
-        .flat_map(|n| n.children().iter())
-        .filter(|&c| is_gate(design, c))
-        .flat_map(|g| design.edges_of(g).into_iter().filter(move |x| x.port == g))
-        .map(end)
-        .collect();
-    let near = end(e);
-    design
-        .edges_of(block)
-        .into_iter()
-        .filter(|x| x.port == block)
-        .map(end)
-        .filter(|far| far.1 != near.1 && !(carried.contains(&near) && carried.contains(far)))
-        .map(|far| far.0)
-        .collect()
+/// Cached gate-coverage summary for a dissolved combinational block (#330, #422).
+/// Built once per dissolved block per `trace_graph` call so large gate-level
+/// blocks do not rebuild their gate edge set on every incident signal.
+struct DissolvedBlock {
+    carried: std::collections::HashSet<(NodeId, bool)>,
+    in_ends: Vec<NodeId>,
+    out_ends: Vec<NodeId>,
+}
+
+/// Look up or build the [`DissolvedBlock`] summary for `block` under `GateLevel`,
+/// returning `None` if `block` is not dissolved.
+fn dissolved_block<'a>(
+    cache: &'a mut std::collections::HashMap<NodeId, Option<DissolvedBlock>>,
+    design: &Design,
+    block: NodeId,
+) -> Option<&'a DissolvedBlock> {
+    cache
+        .entry(block)
+        .or_insert_with(|| {
+            if !is_dissolved(design, block, Projection::GateLevel) {
+                return None;
+            }
+            let mut carried = std::collections::HashSet::new();
+            if let Some(n) = design.node(block) {
+                for c in n.children().iter() {
+                    if is_gate(design, c) {
+                        for x in iter_edges(design, c) {
+                            if x.port == c {
+                                carried.insert((x.endpoint, x.dir == Dir::Out));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut in_ends = Vec::new();
+            let mut out_ends = Vec::new();
+            for x in iter_edges(design, block) {
+                if x.port == block {
+                    if x.dir == Dir::Out {
+                        out_ends.push(x.endpoint);
+                    } else {
+                        in_ends.push(x.endpoint);
+                    }
+                }
+            }
+            Some(DissolvedBlock {
+                carried,
+                in_ends,
+                out_ends,
+            })
+        })
+        .as_ref()
 }
 
 /// Whether `id` is `bx` or lives somewhere under it.
@@ -2760,8 +2892,7 @@ fn box_signals(design: &Design, bx: NodeId, projection: Projection) -> Vec<NodeI
         let tie = gate_level && is_gate(design, e.port) && is_kind(design, s, NodeKind::Param);
         tie || is_drawn_inline(design, s, projection)
     };
-    let edges = design.edges_of(bx).into_iter();
-    edges
+    iter_edges(design, bx)
         .map(|e| (e, signal(e)))
         .filter(|&(e, s)| !inline(e, s))
         .map(|(_, s)| s)
@@ -2901,7 +3032,7 @@ fn wire_drawn_signals(
         let free = n.ports.iter().filter(|p| p.constant.is_none());
         let free: std::collections::HashSet<NodeId> = free.map(|p| p.id).collect();
         for holder in holders {
-            for e in design.edges_of(holder) {
+            for e in iter_edges(design, holder) {
                 if e.port != holder {
                     continue;
                 }
@@ -2950,28 +3081,99 @@ fn wire_drawn_signals(
     }
     drop(nets);
 
-    let mut late = std::collections::HashMap::new();
-    for (rep, anchor, ends) in signals {
-        let before = edges.len();
-        let tie = ties.entry(rep).or_insert_with(|| net_tie(design, rep));
-        // With its own place on the canvas a signal is wired through it, but the walk may
-        // have wired some pins to each other: those need nothing more.
-        let open = |x: &&PinEnd| {
-            let mut others = ends.iter().filter(|o| o.drives != x.drives).peekable();
-            others.peek().is_none()
-                || others.any(|o| {
+    // Filter one side's pins for an anchored signal: a pin already wired directly to
+    // `anchor` can emit no new edge through `anchor` anyway, and bucketing `others` by
+    // `select` avoids O(|drivers| x |loads|) incompatible-select scans (#422).
+    fn filter_open_for_anchor(
+        mine: &[&PinEnd],
+        others: &[&PinEnd],
+        anchor: NodeId,
+        seen_pairs: &std::collections::HashSet<(NodeId, NodeId)>,
+    ) -> Vec<(NodeId, Option<String>)> {
+        let mut out = Vec::new();
+        let use_buckets = mine.len() * others.len() > 64
+            && (mine.iter().any(|x| x.select.is_some())
+                || others.iter().any(|o| o.select.is_some()));
+        let mut unselected: Vec<NodeId> = Vec::new();
+        let mut by_sel: std::collections::HashMap<&str, Vec<NodeId>> =
+            std::collections::HashMap::new();
+        if use_buckets {
+            for o in others {
+                match o.select.as_deref() {
+                    Some(s) => by_sel.entry(s).or_default().push(o.pin),
+                    None => unselected.push(o.pin),
+                }
+            }
+        }
+        for x in mine {
+            // `join_signal` with `anchor` would drop this pair regardless.
+            if x.pin == anchor || seen_pairs.contains(&(x.pin.min(anchor), x.pin.max(anchor))) {
+                continue;
+            }
+            let is_open = if others.is_empty() {
+                true
+            } else if use_buckets {
+                match x.select.as_deref() {
+                    None => others.iter().any(|o| {
+                        o.pin != x.pin
+                            && !seen_pairs.contains(&(o.pin.min(x.pin), o.pin.max(x.pin)))
+                    }),
+                    Some(sel) => {
+                        let any_unseen = |pins: &[NodeId]| {
+                            pins.iter().any(|&op| {
+                                op != x.pin && !seen_pairs.contains(&(op.min(x.pin), op.max(x.pin)))
+                            })
+                        };
+                        any_unseen(&unselected)
+                            || by_sel.get(sel).is_some_and(|pins| any_unseen(pins))
+                    }
+                }
+            } else {
+                others.iter().any(|o| {
                     let pair = (o.pin.min(x.pin), o.pin.max(x.pin));
                     let same = o.pin == x.pin
                         || matches!((&o.select, &x.select), (Some(a), Some(b)) if a != b);
                     !same && !seen_pairs.contains(&pair)
                 })
+            };
+            if is_open {
+                out.push((x.pin, x.select.clone()));
+            }
+        }
+        out
+    }
+
+    let mut late = std::collections::HashMap::new();
+    for (rep, anchor, ends) in signals {
+        let before = edges.len();
+        let tie = ties.entry(rep).or_insert_with(|| net_tie(design, rep));
+        let mut raw_drivers: Vec<&PinEnd> = Vec::new();
+        let mut raw_loads: Vec<&PinEnd> = Vec::new();
+        for x in &ends {
+            if x.drives {
+                raw_drivers.push(x);
+            } else {
+                raw_loads.push(x);
+            }
+        }
+        // With its own place on the canvas a signal is wired through it, but the walk may
+        // have wired some pins to each other: those need nothing more.
+        let (drivers, loads) = match anchor {
+            Some(a) => (
+                filter_open_for_anchor(&raw_drivers, &raw_loads, a, seen_pairs),
+                filter_open_for_anchor(&raw_loads, &raw_drivers, a, seen_pairs),
+            ),
+            None => (
+                raw_drivers
+                    .iter()
+                    .map(|x| (x.pin, x.select.clone()))
+                    .collect(),
+                raw_loads
+                    .iter()
+                    .map(|x| (x.pin, x.select.clone()))
+                    .collect(),
+            ),
         };
-        let side = |drives: bool| -> Vec<(NodeId, Option<String>)> {
-            let ends = ends.iter().filter(|x| x.drives == drives);
-            let ends = ends.filter(|x| anchor.is_none() || open(x));
-            ends.map(|x| (x.pin, x.select.clone())).collect()
-        };
-        let (drivers, loads) = (side(true), side(false));
         let mut join = |from: &[(NodeId, Option<String>)], to: &[(NodeId, Option<String>)]| {
             let net = JoinNet {
                 node: design.node(rep),
@@ -3106,6 +3308,8 @@ pub fn trace_graph(
     let mut scopes = ScopeCache::default();
     let mut drops: Vec<Dropped> = Vec::new();
     let mut ties: std::collections::HashMap<NodeId, Option<String>> =
+        std::collections::HashMap::new();
+    let mut dissolved_cache: std::collections::HashMap<NodeId, Option<DissolvedBlock>> =
         std::collections::HashMap::new();
 
     let mut visited: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
@@ -3248,12 +3452,27 @@ pub fn trace_graph(
                     let followed = follows(e, near, step.dir);
                     // A block the scope graph dissolves is no place to stop: its gates
                     // go on from here, and what they leave out is wired across it.
-                    if !is_dissolved(design, other, projection) {
-                        cands.push((near, other, i, e, followed));
-                    } else if followed {
-                        let ends = left_out_by_gates(design, other, e);
-                        cands.extend(ends.into_iter().map(|far| (near, far, i, e, true)));
+                    if projection == Projection::GateLevel {
+                        if let Some(db) = dissolved_block(&mut dissolved_cache, design, other) {
+                            if followed {
+                                let near_end = (e.endpoint, e.dir == Dir::Out);
+                                let near_carried = db.carried.contains(&near_end);
+                                let far_is_out = !near_end.1;
+                                let fars = if far_is_out {
+                                    &db.out_ends
+                                } else {
+                                    &db.in_ends
+                                };
+                                for &far in fars {
+                                    if !(near_carried && db.carried.contains(&(far, far_is_out))) {
+                                        cands.push((near, far, i, e, true));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                     }
+                    cands.push((near, other, i, e, followed));
                 }
                 let mut total = cands.iter().filter(|(.., f)| *f).count();
                 let mut kept = 0usize;
@@ -3694,6 +3913,7 @@ pub fn trace_graph(
     // engine can anchor.
     let mut containers: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
     if !nodes.is_empty() {
+        let mut existing: std::collections::HashSet<NodeId> = nodes.iter().map(|x| x.id).collect();
         let mut want: Vec<NodeId> = Vec::new();
         for n in &nodes {
             // An expression on the port of an interface instance ends on that port, and
@@ -3705,7 +3925,7 @@ pub fn trace_graph(
                 .filter(|&p| is_kind(design, p, NodeKind::Interface));
             let mut cur = interface.or_else(|| containing_instance(design, n.id));
             while let Some(c) = cur {
-                if !nodes.iter().any(|x| x.id == c) && !want.contains(&c) {
+                if existing.insert(c) {
                     want.push(c);
                 }
                 cur = containing_instance(design, c);
@@ -3879,7 +4099,7 @@ pub fn cone(design: &Design, start: NodeId, dir: Dir, depth: usize) -> Schematic
     for _ in 0..depth.max(1) {
         let mut next = Vec::new();
         for &node in &frontier {
-            for e in design.edges_of(node) {
+            for e in iter_edges(design, node) {
                 // Direction filter: downstream follows 'out' from the node side.
                 let keep = match dir {
                     Dir::Out => e.dir == Dir::Out,
@@ -3942,5 +4162,114 @@ fn nearest_instance(design: &Design, node: NodeId) -> Option<NodeId> {
             return Some(cur);
         }
         cur = n.parent()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Brute-force reference oracle for `join_signal` so the select-bucketed path
+    /// (#422) is verified byte-identical in edge order, ids, labels, and `seen` dedup.
+    fn join_signal_reference(
+        net: JoinNet<'_>,
+        scope_path: &str,
+        drivers: &[(NodeId, Option<String>)],
+        loads: &[(NodeId, Option<String>)],
+        seen: &mut std::collections::HashSet<(NodeId, NodeId)>,
+        next_edge: &mut u32,
+        out: &mut Vec<SchEdge>,
+    ) {
+        let label = net.node.map(|n| relative_to(n.path(), scope_path));
+        let net_path = net.node.map(|n| n.path().to_string());
+        for &(dpin, ref dsel) in drivers {
+            for &(lpin, ref lsel) in loads {
+                if dpin == lpin
+                    || matches!((dsel, lsel), (Some(a), Some(b)) if a != b)
+                    || !seen.insert((dpin.min(lpin), dpin.max(lpin)))
+                {
+                    continue;
+                }
+                let select = dsel.as_deref().or(lsel.as_deref());
+                let wire_net = label.clone().map(|b| with_select(b, select));
+                out.push(SchEdge {
+                    id: *next_edge,
+                    source: dpin,
+                    target: lpin,
+                    net: wire_net,
+                    net_path: net_path.clone(),
+                    constant: net.tie.filter(|_| select.is_none()).map(str::to_string),
+                });
+                *next_edge += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn bucketed_join_signal_matches_reference_order_and_dedup() {
+        let doc = r#"{
+            "schema_version": 1, "design": "u", "files": [], "edges": [],
+            "nodes": [
+                {"id": 0, "kind": "Instance", "name": "u", "path": "u", "children": [1], "symbol_key": "u"},
+                {"id": 1, "kind": "Net", "name": "bus", "path": "u.bus", "parent": 0, "children": [], "symbol_key": "u.bus"}
+            ]
+        }"#;
+        let d = svxprobe_ingest::from_slice(doc.as_bytes()).unwrap();
+        let net = JoinNet {
+            node: d.node(1),
+            tie: Some("16'h0"),
+        };
+        // > 64 driver x load pairs, mixing bit-selects, whole-bus None entries,
+        // self-loop pins, and repeated pairs to exercise both the merge and `seen`.
+        let mut drivers = Vec::new();
+        let mut loads = Vec::new();
+        for i in 0..16u32 {
+            drivers.push((100 + i, Some(format!("[{i}]"))));
+            if i % 5 == 0 {
+                drivers.push((200 + i, None));
+            }
+            if i % 4 == 0 {
+                loads.push((300 + i, None));
+            }
+            loads.push((400 + i, Some(format!("[{i}]"))));
+            if i % 3 == 0 {
+                // Intentional self-loop candidate + repeated select.
+                loads.push((100 + i, Some(format!("[{i}]"))));
+                loads.push((500 + i, Some(format!("[{i}]"))));
+            }
+        }
+        assert!(drivers.len() * loads.len() > 64);
+
+        let mut seen_got = std::collections::HashSet::new();
+        let mut seen_ref = std::collections::HashSet::new();
+        // Pre-seed one pair to verify pre-existing `seen` entries behave identically.
+        seen_got.insert((100, 300));
+        seen_ref.insert((100, 300));
+
+        let (mut next_got, mut next_ref) = (10u32, 10u32);
+        let (mut edges_got, mut edges_ref) = (Vec::new(), Vec::new());
+        join_signal(
+            net,
+            "u",
+            &drivers,
+            &loads,
+            &mut seen_got,
+            &mut next_got,
+            &mut edges_got,
+        );
+        join_signal_reference(
+            net,
+            "u",
+            &drivers,
+            &loads,
+            &mut seen_ref,
+            &mut next_ref,
+            &mut edges_ref,
+        );
+
+        assert_eq!(edges_got, edges_ref);
+        assert_eq!(next_got, next_ref);
+        assert_eq!(seen_got, seen_ref);
+        assert!(!edges_got.is_empty());
     }
 }

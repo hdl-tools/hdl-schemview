@@ -690,6 +690,22 @@ Measured on a 4-core Linux cloud VM (Intel Xeon @ 2.00 GHz, 16.8 GB RAM, rustc 1
   peak RSS hits **101.23 MB** (5.6× file size) for just two signals — currently executing
   synchronously on Tauri's main UI thread.
 
+### Wave 4a schematic scan fixes (2026-12-29, #422)
+
+Same 4-core Linux cloud VM, release `scenario`, before vs after eliminating super-linear
+scans in `svxprobe-schematic` (byte-identical JSON across all golden and `realistic` scopes
+and cones):
+
+| metric | before | after | speedup |
+| --- | --: | --: | --: |
+| `realistic` `scope_dense` `u_xbar` (`struct_ms`, 329 boxes / 943 edges) | 14.23 ms | **2.95 ms** | **4.8×** |
+| `realistic` `scope_dense` `u_alu` ProcessLevel (`leaf_proc_ms`, 81 boxes) | 4.71 ms | **1.27 ms** | **3.7×** |
+| `realistic` `scope_dense` `u_alu` GateLevel (`leaf_gate_ms`, 5,137 boxes) | 36.93 ms | **26.78 ms** | **1.4×** |
+| `realistic` `nav` `scope_graph` max / mean | 3,881 / 147.8 µs | **197 / 53.4 µs** | **19.7× / 2.8×** |
+| `realistic` `nav` `cone_with` (502 boxes, truncated) | 7.96 ms | **4.96 ms** | **1.6×** |
+| `golden` `nav` `scope_graph` p50 / mean | 1,240 / 1,326 µs | **184 / 348 µs** | **6.7× / 3.8×** |
+| `golden` `nav` `cone_with` (102 boxes, truncated) | 14.50 ms | **6.44 ms** | **2.25×** |
+
 ## Handing the results over
 
 Paste the whole generated markdown file. It is self-contained: environment (CPU, RAM,
