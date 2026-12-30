@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
 
@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 pub use source::Source;
 pub use startup::{StartupArgs, StartupError};
 use svxprobe_matcher::MatchOptions;
-use svxprobe_model::{Design, Dir, EnumMember, NameRefView, NodeId, NodeKind, NodeView, Range};
+pub use svxprobe_model::Dir;
+use svxprobe_model::{Design, EnumMember, NameRefView, NodeId, NodeKind, NodeView, Range};
 use svxprobe_schematic::{
     is_navigable_scope, module_of, pin_width, scope_graph, scope_graph_with, trace_graph, TraceStep,
 };
@@ -445,14 +446,20 @@ pub struct TraceLoader {
 
 /// A trace that is open and matched against a session's design, or a session's lack of one.
 pub struct LoadedTrace {
-    wave: Option<LoadedWave>,
+    wave: Option<Arc<Mutex<LoadedWave>>>,
+    timescale: Option<TraceTimescale>,
     links: TraceMatch,
+}
+
+fn lock_wave(m: &Mutex<LoadedWave>) -> MutexGuard<'_, LoadedWave> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl TraceLoader {
     /// Open `trace` and match it. Takes seconds for a large one.
     pub fn open(&self, trace: &str) -> Result<LoadedTrace> {
         let wave = LoadedWave::open(trace)?;
+        let timescale = wave.timescale();
         // With the model on disk, the new trace's index is cached like a fresh load's
         // (#153); an in-memory (elaborated) design has no cache key, so it matches.
         let links = match &self.model {
@@ -460,19 +467,28 @@ impl TraceLoader {
             None => TraceMatch::new(&self.design, &wave, &self.opts),
         };
         Ok(LoadedTrace {
-            wave: Some(wave),
+            wave: Some(Arc::new(Mutex::new(wave))),
+            timescale,
             links,
         })
     }
 }
 
 /// A loaded design + trace: the state behind the GUI.
+///
+/// Query methods take `&self` and waveform reads lock only `wave` (#420), so a
+/// shared `Arc<Session>` can serve concurrent schematic/source/probe/waveform
+/// requests off the UI thread without contending on one session mutex.
 pub struct Session {
     cross: CrossProbe,
     /// `None` until a trace is loaded, for a design opened without one (#339).
-    wave: Option<LoadedWave>,
+    /// Held behind its own `Mutex` so slow waveform reads never block probes or
+    /// schematic queries on the same session (#420).
+    wave: Option<Arc<Mutex<LoadedWave>>>,
+    /// Immutable timescale snapshot from `wave`, read lock-free even during a decode.
+    timescale: Option<TraceTimescale>,
     /// The design's source files by id, each with its text once that has been shown.
-    sources: HashMap<u32, Arc<Source>>,
+    sources: Arc<HashMap<u32, Arc<Source>>>,
     /// The model file the design was ingested from — `None` when it was elaborated
     /// in-memory (no on-disk path, so no wave_index cache key). Kept, with `opts`,
     /// so [`load_trace`](Self::load_trace) can re-match a new trace against this
@@ -540,6 +556,7 @@ impl Session {
             "" => None,
             path => Some(LoadedWave::open(path)?),
         };
+        let timescale = wave.as_ref().and_then(LoadedWave::timescale);
         let opts = MatchOptions {
             excluded_scopes: excluded,
             anchor: None,
@@ -555,10 +572,11 @@ impl Session {
         };
         let source = |path: &str| Arc::new(Source::new(src_root.as_ref(), path));
         let files = cross.design().files();
-        let sources = files.map(|f| (f.id, source(f.path))).collect();
+        let sources = Arc::new(files.map(|f| (f.id, source(f.path))).collect());
         Ok(Self {
             cross,
-            wave,
+            wave: wave.map(|w| Arc::new(Mutex::new(w))),
+            timescale,
             sources,
             model: model.map(PathBuf::from),
             opts,
@@ -578,7 +596,7 @@ impl Session {
     ///
     /// Keeps the session borrowed throughout. To go on using it meanwhile, run the two
     /// steps separately: [`trace_loader`](Self::trace_loader), then
-    /// [`swap_trace`](Self::swap_trace).
+    /// [`swap_trace`](Self::swap_trace) or [`with_trace`](Self::with_trace).
     pub fn load_trace(&mut self, trace: &str) -> Result<()> {
         let trace = self.trace_loader().open(trace)?;
         self.swap_trace(trace);
@@ -599,7 +617,22 @@ impl Session {
     pub fn swap_trace(&mut self, trace: LoadedTrace) -> LoadedTrace {
         LoadedTrace {
             wave: std::mem::replace(&mut self.wave, trace.wave),
+            timescale: std::mem::replace(&mut self.timescale, trace.timescale),
             links: self.cross.swap_trace(trace.links),
+        }
+    }
+
+    /// Build a replacement session sharing this session's design and source-file
+    /// table with a newly loaded `trace` (#420). Lets callers swap an `Arc<Session>`
+    /// atomically without mutating or blocking in-flight readers of the previous one.
+    pub fn with_trace(&self, trace: LoadedTrace) -> Self {
+        Self {
+            cross: CrossProbe::from_parts(self.cross.shared_design(), trace.links),
+            wave: trace.wave,
+            timescale: trace.timescale,
+            sources: Arc::clone(&self.sources),
+            model: self.model.clone(),
+            opts: self.opts.clone(),
         }
     }
 
@@ -812,33 +845,29 @@ impl Session {
         Ok(refs.filter_map(dto).collect())
     }
 
-    pub fn signal_values(&mut self, signal_ref: u32) -> Result<SignalValues> {
-        match &mut self.wave {
-            Some(wave) => wave.signal_values(signal_ref),
+    pub fn signal_values(&self, signal_ref: u32) -> Result<SignalValues> {
+        match &self.wave {
+            Some(wave) => lock_wave(wave).signal_values(signal_ref),
             None => Ok(SignalValues::default()),
         }
     }
 
     /// The trace's timescale (tick → physical time), for time-axis labelling.
+    /// Read from the snapshot taken at open time, so it never blocks on a waveform decode.
     pub fn trace_timescale(&self) -> Option<TraceTimescale> {
-        self.wave.as_ref()?.timescale()
+        self.timescale.clone()
     }
 
     // -- cross-probe --------------------------------------------------------
 
-    pub fn probe_signal(
-        &mut self,
-        full_name: &str,
-        context: Option<&str>,
-    ) -> Option<ProbeResponse> {
-        self.set_context(context);
+    pub fn probe_signal(&self, full_name: &str, _context: Option<&str>) -> Option<ProbeResponse> {
         let r = self.cross.from_signal(full_name)?;
         Some(self.response(r))
     }
 
-    pub fn probe_node(&mut self, path: &str, context: Option<&str>) -> Option<ProbeResponse> {
-        self.set_context(context);
-        let r = self.cross.from_node_path(path)?;
+    pub fn probe_node(&self, path: &str, context: Option<&str>) -> Option<ProbeResponse> {
+        let ctx = self.resolve_context(context);
+        let r = self.cross.from_node_path_in(path, ctx)?;
         Some(self.response(r))
     }
 
@@ -846,25 +875,22 @@ impl Session {
     /// `col` counts UTF-16 units, as a browser does. The text has to be read first: a place
     /// is only known in the text that was shown.
     pub fn probe_source(
-        &mut self,
+        &self,
         file: u32,
         line: u32,
         col: u32,
         context: Option<&str>,
     ) -> Result<Option<ProbeResponse>> {
         let offset = self.source(file)?.text()?.offset_at(line, col);
-        self.set_context(context);
-        let r = offset.and_then(|offset| self.cross.from_source(file, offset));
+        let ctx = self.resolve_context(context);
+        let r = offset.and_then(|offset| self.cross.from_source_in(file, offset, ctx));
         Ok(r.map(|r| self.response(r)))
     }
 
     // -- helpers ------------------------------------------------------------
 
-    fn set_context(&mut self, context: Option<&str>) {
-        match context.and_then(|c| self.cross.design().nodes_at_path(c).first().copied()) {
-            Some(id) => self.cross.set_context(id),
-            None => self.cross.clear_context(),
-        }
+    fn resolve_context(&self, context: Option<&str>) -> Option<NodeId> {
+        context.and_then(|c| self.cross.design().nodes_at_path(c).first().copied())
     }
 
     fn node_ref(&self, id: NodeId) -> NodeRef {
@@ -1070,5 +1096,54 @@ mod tests {
         let abs = Path::new("/abs/rtl/x.sv");
         let picked = pick_source_path(Path::new("/root"), abs, |_| false);
         assert_eq!(picked, PathBuf::from("/abs/rtl/x.sv"));
+    }
+
+    #[test]
+    fn wave_lock_does_not_block_probes_or_queries() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let fx = root.join("fixtures/picorv32_soc");
+        let session = Arc::new(
+            super::Session::load(
+                fx.join("golden/hierarchy.json").to_str().unwrap(),
+                fx.join("traces/picorv32_soc.fst").to_str().unwrap(),
+                vec!["TOP".into(), "tb".into(), "soc_pkg".into()],
+                &root,
+            )
+            .expect("load fixture"),
+        );
+
+        // Hold the waveform mutex on this thread, simulating a slow signal decode.
+        let wave_guard = super::lock_wave(session.wave.as_ref().expect("trace loaded"));
+
+        let s = Arc::clone(&session);
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let probed = s
+                .probe_node("picorv32_soc.clk", None)
+                .expect("probe_node while wave locked");
+            assert!(probed.wave.in_trace);
+            assert!(s.scope_graph("picorv32_soc").is_some());
+            assert!(s.hierarchy_tree("picorv32_soc", 1).is_some());
+            assert!(s.scope_signals("picorv32_soc").is_some());
+            assert!(s.trace_timescale().is_some());
+            let files = s.source_files();
+            assert!(!files.is_empty());
+            let _ = s.source_text(files[0].id).expect("source_text");
+            let _ = s.name_refs(files[0].id).expect("name_refs");
+            tx.send(probed.wave.signal_ref).unwrap();
+        });
+
+        let sig_ref = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("non-waveform queries must not block on the wave mutex");
+        worker.join().unwrap();
+
+        // Once the wave mutex is released, waveform reads succeed normally.
+        drop(wave_guard);
+        let vals = session.signal_values(sig_ref).expect("signal_values");
+        assert!(!vals.times.is_empty());
     }
 }

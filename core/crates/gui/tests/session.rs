@@ -219,7 +219,7 @@ fn trace_graph_accumulates_across_steps() {
 
 #[test]
 fn probe_signal_links_all_views() {
-    let mut s = session();
+    let s = session();
     let r = s
         .probe_signal("tb.dut.g_lane[0].bus.valid", None)
         .expect("resolves");
@@ -257,9 +257,9 @@ fn name_refs_feeds_the_source_pane() {
 
 #[test]
 fn probe_source_picker_with_context() {
-    let mut s = session();
+    let s = session();
     s.source_text(0).unwrap();
-    let mut probe = |line, col, context| {
+    let probe = |line, col, context| {
         let r = s.probe_source(0, line, col, context).unwrap();
         r.expect("resolves")
     };
@@ -281,7 +281,7 @@ fn probe_source_picker_with_context() {
 
 #[test]
 fn not_in_trace_is_explicit() {
-    let mut s = session();
+    let s = session();
     let r = s.probe_node("picorv32_soc.g_lane[0].core", None).unwrap();
     assert!(!r.wave.in_trace, "an instance has no waveform");
 }
@@ -372,7 +372,7 @@ fn load_trace_persists_the_wave_index_cache() {
 #[test]
 fn a_probe_names_the_c_source_of_generated_rtl() {
     let model = fixture("../hls_min/golden/hierarchy.json");
-    let mut s = Session::load(&model, "", vec![], repo_root()).unwrap();
+    let s = Session::load(&model, "", vec![], repo_root()).unwrap();
     let r = s.probe_node("mac.$assign10", None).unwrap();
     assert_eq!(r.source.unwrap().path, "fixtures/hls_min/foo.sv");
     let c = r.mapped_source.expect("the C line it came from");
@@ -384,8 +384,8 @@ fn a_probe_names_the_c_source_of_generated_rtl() {
 /// The waveform shows an enum by its names, so it needs them with the signal (#81).
 #[test]
 fn a_probe_carries_the_names_of_an_enum() {
-    let mut s = session();
-    let mut names = |path: &str| {
+    let s = session();
+    let names = |path: &str| {
         let wave = s.probe_node(path, None).unwrap().wave;
         assert!(wave.in_trace, "{path}");
         let members = wave.enum_map?;
@@ -456,6 +456,53 @@ fn a_session_answers_for_its_old_trace_until_the_new_one_is_swapped_in() {
     assert_eq!(new.full_name, "picorv32_soc.clk");
     assert!(!reset_linked(&mut s), "the new trace has no reset");
     assert_eq!(s.signal_values(new.signal_ref).unwrap().times, [0, 7]);
+}
+
+// Queries and waveform reads must not require exclusive &mut Session access, so
+// concurrent Tauri commands never contend on one session lock (#420).
+#[test]
+fn session_is_sync_and_serves_queries_and_wave_reads_by_shared_ref() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Session>();
+
+    let s = session(); // shared &Session, never mut
+    let _ = s.source_text(0).unwrap();
+    let probe = s.probe_node("picorv32_soc.clk", None).unwrap();
+    assert_eq!(probe.wave.full_name, "tb.dut.clk");
+    assert!(s.probe_signal("tb.dut.clk", None).is_some());
+    assert!(s.probe_source(0, 27, 29, None).unwrap().is_some());
+    assert!(
+        s.signal_values(probe.wave.signal_ref).unwrap().times.len() > 2,
+        "shared &Session serves signal_values through its own wave lock"
+    );
+
+    // `with_trace` builds a replacement session sharing the design without
+    // mutating or invalidating the existing `&Session`.
+    let dir = std::env::temp_dir().join(format!("svxprobe-gui-with-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vcd = dir.join("other.vcd");
+    std::fs::write(
+        &vcd,
+        "$timescale 1ns $end\n$scope module picorv32_soc $end\n\
+         $var wire 1 ! clk $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n#9\n1!\n",
+    )
+    .unwrap();
+    let trace = s.trace_loader().open(vcd.to_str().unwrap()).unwrap();
+    let swapped = s.with_trace(trace);
+    assert_eq!(
+        s.probe_node("picorv32_soc.clk", None)
+            .unwrap()
+            .wave
+            .full_name,
+        "tb.dut.clk"
+    );
+    let new_clk = swapped.probe_node("picorv32_soc.clk", None).unwrap().wave;
+    assert_eq!(new_clk.full_name, "picorv32_soc.clk");
+    assert_eq!(
+        swapped.signal_values(new_clk.signal_ref).unwrap().times,
+        [0, 9]
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A copy of the fixture model and VCD whose wave_index cache write lands on the trace
@@ -557,7 +604,7 @@ fn scope_signals_collapses_the_port_backing_net_dual_node() {
 // `to_wave` path this delegates to; the picker's dimmed rendering is a manual check.
 #[test]
 fn scope_signals_in_trace_agrees_with_probe_node() {
-    let mut s = session();
+    let s = session();
     let mut checked = 0;
     for scope in [
         "picorv32_soc.g_lane[0].bus",
@@ -957,7 +1004,7 @@ fn elaborate_and_load_names_a_negative_enum_value() {
     if !harness_available("elaborate_and_load_names_a_negative_enum_value") {
         return;
     }
-    let (mut s, _) = Session::elaborate_and_load(
+    let (s, _) = Session::elaborate_and_load(
         &fixture("../neg_enum/neg_enum.f"),
         "neg_enum",
         &[],
@@ -1007,7 +1054,7 @@ fn shown_lines(text: &str) -> Vec<Vec<u16>> {
 }
 
 /// Click on each `word` of `file` and return the paths that answer.
-fn click(s: &mut Session, file: u32, word: &str) -> Vec<String> {
+fn click(s: &Session, file: u32, word: &str) -> Vec<String> {
     let word: Vec<u16> = word.encode_utf16().collect();
     let mut paths = Vec::new();
     for (line, text) in (1..).zip(shown_lines(&s.source_text(file).unwrap())) {
@@ -1072,11 +1119,11 @@ fn source_clicks_and_names_land_right_in_any_encoding() {
             let test = format!("{encoding}-{ends}");
             let lines: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
             let text = lines.join(end.as_bytes());
-            let (mut s, root) = session_on(&test, &[("m.sv", &text)], &[]);
+            let (s, root) = session_on(&test, &[("m.sv", &text)], &[]);
 
-            assert_eq!(click(&mut s, 0, "early"), ["m.early"; 2], "{test}");
-            assert_eq!(click(&mut s, 0, "late"), ["m.late"; 3], "{test}");
-            assert_eq!(click(&mut s, 0, "clk"), ["m.clk"; 2], "{test}");
+            assert_eq!(click(&s, 0, "early"), ["m.early"; 2], "{test}");
+            assert_eq!(click(&s, 0, "late"), ["m.late"; 3], "{test}");
+            assert_eq!(click(&s, 0, "clk"), ["m.clk"; 2], "{test}");
 
             let lines = shown_lines(&s.source_text(0).unwrap());
             let refs = s.name_refs(0).unwrap();
@@ -1127,7 +1174,7 @@ fn c_source_clicks_land_right_in_any_encoding() {
             latin1(&c.replace('\n', "\r")),
         ),
     ] {
-        let (mut s, root) = session_on(test, &[("m.sv", &rtl), ("foo.cpp", &c)], &["foo.cpp"]);
+        let (s, root) = session_on(test, &[("m.sv", &rtl), ("foo.cpp", &c)], &["foo.cpp"]);
         let file = |s: &Session, name: &str| {
             let files = s.source_files();
             files.iter().find(|f| f.path.ends_with(name)).unwrap().id
@@ -1160,7 +1207,7 @@ fn c_source_clicks_land_right_in_any_encoding() {
 fn source_clicks_are_places_in_the_text_that_was_shown() {
     let root = std::env::temp_dir().join(format!("svxprobe-gui-edited-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let mut s = Session::load(
+    let s = Session::load(
         &fixture("golden/hierarchy.json"),
         &fixture("traces/picorv32_soc.fst"),
         vec![],

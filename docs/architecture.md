@@ -332,11 +332,19 @@ mechanics are in [releasing.md](releasing.md).
 `app/src-tauri/src/lib.rs` ↔ `app/src/api.ts`. Every command delegates to a session in
 `AppState`, which maps each session id to a `Slot`.
 
-**Threads and locks.** Tauri runs a non-async command on the UI thread, so what can take
-long is `async` and runs on a thread of its own. A `Slot` has two locks:
+**Threads and locks.** Tauri runs a non-async command on the UI thread, so only cheap
+point lookups (`probe_*`, `trace_timescale`, `startup_args`) stay synchronous. Loads,
+source reads, graph extraction (`scope_graph`, `trace_graph`), tree/signal queries
+(`hierarchy_tree`, `scope_signals`, `source_files`, `name_refs`), and waveform decodes
+(`signal_values`) are `async` and run on `spawn_blocking` threads (#337, #420). A `Slot`
+has two locks:
 
-- `session` is held for one answer, or to put a finished load in place. A model or trace
-  is loaded, and a source file read, without it, so the UI thread never waits for those.
+- `session` holds `Option<Arc<Session>>` and is locked only long enough to clone the `Arc`
+  or swap in a finished load — never across a query, graph build, source read, or waveform
+  decode. Inside `Session`, every read/probe method takes `&self` (passing cross-probe
+  `context` per call), `trace_timescale` reads an immutable snapshot, and only
+  `signal_values` locks `LoadedWave`'s dedicated mutex — so slow waveform decodes never
+  block probes, schematics, or source views.
 - `changing` is held by a load, a trace swap or an unload from start to end. Those of one
   session therefore run one at a time, normally in the order they were asked for. Tauri
   does not promise that order for two commands sent back to back, so nothing should rely
