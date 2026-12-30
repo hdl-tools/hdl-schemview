@@ -729,6 +729,9 @@ pub struct Design {
     /// `src_index`'s narrowest-covering-node outcome: a usage span is finer than the
     /// enclosing declaration and would silently alter every existing click-to-probe.
     name_ref_index: HashMap<u32, Lapper<usize, usize>>,
+    /// True when `doc.name_refs` is monotonically non-decreasing by `file`, enabling
+    /// O(log R + R_file) binary search in `name_refs_in_file` (#424).
+    name_refs_sorted_by_file: bool,
     /// Set by the matcher's `run_match`. A cross-probe engine keeps its links with the
     /// trace instead, so that it can switch traces while the design is shared.
     pub wave_index: WaveIndex,
@@ -794,8 +797,14 @@ impl Design {
 
         // Name-ref index (#225): one interval tree per file over the identifier spans.
         let mut nr_ivs: HashMap<u32, Vec<Interval<usize, usize>>> = HashMap::new();
+        let mut name_refs_sorted_by_file = true;
+        let mut prev_file: Option<u32> = None;
         for (i, r) in doc.name_refs.iter().enumerate() {
             let r = NameRefView::from(r);
+            if prev_file.is_some_and(|p| r.file < p) {
+                name_refs_sorted_by_file = false;
+            }
+            prev_file = Some(r.file);
             let (lo, hi) = r.span();
             let stop = if hi > lo { hi } else { lo + 1 };
             nr_ivs.entry(r.file).or_default().push(Interval {
@@ -817,6 +826,7 @@ impl Design {
             gen_map_index,
             src_map_index,
             name_ref_index,
+            name_refs_sorted_by_file,
             wave_index: WaveIndex::default(),
         }
     }
@@ -852,6 +862,15 @@ impl Design {
     }
 
     pub fn file(&self, id: u32) -> Option<FileView<'_>> {
+        if let Some(f) = self.doc().files.get(id as usize) {
+            if f.id.to_native() == id {
+                return Some(FileView {
+                    id,
+                    path: &f.path,
+                    language: f.language.as_deref(),
+                });
+            }
+        }
         self.files().find(|f| f.id == id)
     }
 
@@ -970,10 +989,18 @@ impl Design {
 
     /// Every identifier occurrence in `file`, in `(file, offset)` order (#225). The
     /// bulk feed for the source pane's semantic coloring — one call per rendered file
-    /// instead of a point probe per token.
+    /// instead of a point probe per token. Binary-searched in O(log R + R_file) when
+    /// `doc.name_refs` is sorted by `file` (#424).
     pub fn name_refs_in_file(&self, file: u32) -> impl Iterator<Item = NameRefView<'_>> {
-        self.doc()
-            .name_refs
+        let all = self.doc().name_refs.as_slice();
+        let slice = if self.name_refs_sorted_by_file {
+            let lo = all.partition_point(|r| r.file.to_native() < file);
+            let hi = lo + all[lo..].partition_point(|r| r.file.to_native() == file);
+            &all[lo..hi]
+        } else {
+            all
+        };
+        slice
             .iter()
             .filter(move |r| r.file.to_native() == file)
             .map(NameRefView::from)
@@ -1237,6 +1264,102 @@ mod tests {
         assert_eq!(d.name_refs_in_file(1).count(), 0);
         // Absolute-path marker round-trips.
         assert_eq!(d.name_ref_at(0, 10).unwrap().absolute_path(), None);
+    }
+
+    #[test]
+    fn name_refs_in_file_binary_searches_sorted_and_falls_back_when_unsorted() {
+        let mk = |file: u32, offset: u32| NameRef {
+            file,
+            line: 1,
+            col: offset + 1,
+            offset,
+            len: 2,
+            class: NameClass::Signal,
+            rel: "x".into(),
+        };
+        let files = vec![
+            FileEntry {
+                id: 0,
+                path: "a.sv".into(),
+                language: None,
+            },
+            FileEntry {
+                id: 2,
+                path: "c.sv".into(),
+                language: None,
+            },
+            FileEntry {
+                id: 5,
+                path: "f.sv".into(),
+                language: None,
+            },
+        ];
+        let sorted = Design::from_document(Document {
+            schema_version: 1,
+            design: "t".into(),
+            generator: Generator::default(),
+            files: files.clone(),
+            nodes: vec![node(0, "t", NodeKind::Instance, None)],
+            edges: vec![],
+            enums: HashMap::new(),
+            source_map: Vec::new(),
+            name_refs: vec![mk(0, 1), mk(0, 5), mk(2, 3), mk(5, 10), mk(5, 20)],
+        });
+        assert!(sorted.name_refs_sorted_by_file);
+        assert_eq!(
+            sorted
+                .name_refs_in_file(0)
+                .map(|r| r.offset)
+                .collect::<Vec<_>>(),
+            vec![1, 5]
+        );
+        assert_eq!(
+            sorted
+                .name_refs_in_file(2)
+                .map(|r| r.offset)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(
+            sorted
+                .name_refs_in_file(5)
+                .map(|r| r.offset)
+                .collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        assert_eq!(sorted.name_refs_in_file(1).count(), 0);
+        assert_eq!(sorted.name_refs_in_file(99).count(), 0);
+        assert_eq!(sorted.file(0).map(|f| f.path), Some("a.sv"));
+        assert_eq!(sorted.file(2).map(|f| f.path), Some("c.sv"));
+        assert_eq!(sorted.file(5).map(|f| f.path), Some("f.sv"));
+        assert!(sorted.file(1).is_none());
+
+        let unsorted = Design::from_document(Document {
+            schema_version: 1,
+            design: "t".into(),
+            generator: Generator::default(),
+            files,
+            nodes: vec![node(0, "t", NodeKind::Instance, None)],
+            edges: vec![],
+            enums: HashMap::new(),
+            source_map: Vec::new(),
+            name_refs: vec![mk(5, 10), mk(0, 1), mk(5, 20), mk(2, 3)],
+        });
+        assert!(!unsorted.name_refs_sorted_by_file);
+        assert_eq!(
+            unsorted
+                .name_refs_in_file(5)
+                .map(|r| r.offset)
+                .collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        assert_eq!(
+            unsorted
+                .name_refs_in_file(0)
+                .map(|r| r.offset)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 
     #[test]
