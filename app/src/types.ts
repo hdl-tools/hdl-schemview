@@ -298,6 +298,25 @@ export interface SignalValues {
   values: string[];
 }
 
+// Inclusive Verilog bit range [hi:lo] (LSB = 0) for lazy Rust-side sub-bus slicing (#423).
+export interface BitSlice {
+  hi: number;
+  lo: number;
+}
+
+// One lane request inside a batched `values_at` query (#423).
+export interface SignalQuery {
+  signalRef: number;
+  slice?: BitSlice;
+}
+
+// Marker readout for one signal at exact 64-bit tick `t` (#423).
+export interface MarkerValue {
+  kind: ValueKind;
+  value: string;
+  prev?: string;
+}
+
 // Trace timescale: each raw tick of SignalValues.times equals `factor` of `unit`
 // (normalized short unit: "fs"/"ps"/"ns"/"us"/"ms"/"s", "" when unknown).
 export interface TraceTimescale {

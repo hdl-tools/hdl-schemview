@@ -23,8 +23,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use serde::Serialize;
 use svxprobe_gui::appimage::user_path;
 use svxprobe_gui::{
-    ConeLimits, DesignOrigin, HarnessReport, NameRefDto, ProbeResponse, Projection, Session,
-    SignalEntry, SourceFile, StartupArgs, StartupError, TraceStepReq, TreeNode,
+    BitSlice, ConeLimits, DesignOrigin, HarnessReport, MarkerValue, NameRefDto, ProbeResponse,
+    Projection, Session, SignalEntry, SignalQuery, SourceFile, StartupArgs, StartupError,
+    TraceStepReq, TreeNode,
 };
 
 mod bench;
@@ -453,6 +454,11 @@ fn probe_source(
     })
 }
 
+fn parse_tick(name: &str, raw: &str) -> CmdResult<u64> {
+    raw.parse::<u64>()
+        .map_err(|_| format!("invalid {name} timestamp '{raw}'"))
+}
+
 /// Waveform decompression + serialization can take hundreds of ms on high-toggle
 /// signals; runs on a blocking thread and locks only the session's `LoadedWave` (#420).
 #[tauri::command]
@@ -463,6 +469,65 @@ async fn signal_values(
 ) -> CmdResult<SignalValues> {
     blocking_session(&state, session_id, move |s| {
         s.signal_values(signal_ref).map_err(fmt_err)
+    })
+    .await
+}
+
+/// Pixel-decimated waveform window over `[t0, t1]` at `width_px`, returned as a raw
+/// binary `tauri::ipc::Response` (zero JSON overhead, exact 64-bit timestamps, #423).
+/// `t0` and `t1` arrive as decimal strings so timestamps > 2^53 never truncate in JSON.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn signal_window(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    signal_ref: u32,
+    t0: String,
+    t1: String,
+    width_px: u32,
+    slice: Option<BitSlice>,
+) -> CmdResult<tauri::ipc::Response> {
+    let t0 = parse_tick("t0", &t0)?;
+    let t1 = parse_tick("t1", &t1)?;
+    let bytes = blocking_session(&state, session_id, move |s| {
+        let win = s
+            .signal_window(signal_ref, t0, t1, width_px, slice)
+            .map_err(fmt_err)?;
+        Ok(win.to_bytes())
+    })
+    .await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Batch marker readout for one or more lanes (with optional sub-bus slices) at exact
+/// 64-bit tick `t`, or the latest sample when `t` is omitted (#423).
+#[tauri::command]
+async fn values_at(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    queries: Vec<SignalQuery>,
+    t: Option<String>,
+) -> CmdResult<Vec<MarkerValue>> {
+    let t = t.as_deref().map(|raw| parse_tick("t", raw)).transpose()?;
+    blocking_session(&state, session_id, move |s| {
+        s.values_at(&queries, t).map_err(fmt_err)
+    })
+    .await
+}
+
+/// Closest value-change timestamp to exact 64-bit tick `t` across `signal_refs`,
+/// returned as a decimal string (#423).
+#[tauri::command]
+async fn nearest_edge(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    signal_refs: Vec<u32>,
+    t: String,
+) -> CmdResult<Option<String>> {
+    let t = parse_tick("t", &t)?;
+    blocking_session(&state, session_id, move |s| {
+        let edge = s.nearest_edge(&signal_refs, t).map_err(fmt_err)?;
+        Ok(edge.map(|v| v.to_string()))
     })
     .await
 }
@@ -531,6 +596,12 @@ fn trace_timescale(
     session_id: Option<String>,
 ) -> CmdResult<Option<TraceTimescale>> {
     with_session(&state, session_id, |s| Ok(s.trace_timescale()))
+}
+
+/// Trace end timestamp as a decimal string (preserving full 64-bit precision, #423).
+#[tauri::command]
+fn trace_max_time(state: State<AppState>, session_id: Option<String>) -> CmdResult<String> {
+    with_session(&state, session_id, |s| Ok(s.trace_max_time().to_string()))
 }
 
 /// The launch arguments parsed from argv (#136), or `null` for a normal launch.
@@ -621,11 +692,15 @@ pub fn run() {
             probe_node,
             probe_source,
             signal_values,
+            signal_window,
+            values_at,
+            nearest_edge,
             unload_signals,
             source_text,
             source_files,
             name_refs,
             trace_timescale,
+            trace_max_time,
             startup_args,
         ])
         .run(tauri::generate_context!())
@@ -1170,5 +1245,66 @@ mod tests {
         assert!(trace_timescale(state.clone(), Some("waveform-99".into())).is_err());
         block_on(unload_design(state.clone(), Some("waveform-99".into()))).unwrap();
         assert!(!lock(&state.0).contains_key("waveform-99"));
+    }
+
+    #[test]
+    fn windowed_waveform_commands_return_binary_and_exact_ticks() {
+        let app = app();
+        let state = app.state::<AppState>();
+        let max_str = trace_max_time(state.clone(), None).unwrap();
+        let max_t: u64 = max_str.parse().unwrap();
+        assert!(max_t > 0);
+
+        let probed = probe_node(state.clone(), None, "picorv32_soc.clk".into(), None)
+            .unwrap()
+            .unwrap();
+        let sig_ref = probed.wave.signal_ref;
+
+        let resp = block_on(signal_window(
+            state.clone(),
+            None,
+            sig_ref,
+            "0".into(),
+            max_str.clone(),
+            100,
+            None,
+        ))
+        .unwrap();
+        use tauri::ipc::IpcResponse;
+        let tauri::ipc::InvokeResponseBody::Raw(bytes) = resp.body().unwrap() else {
+            panic!("signal_window must return raw binary InvokeResponseBody::Raw");
+        };
+        assert!(bytes.len() >= 20);
+        assert_eq!(bytes[0], 1); // version
+        let seg_count = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        assert!(seg_count > 0 && seg_count <= 120);
+
+        let edge = block_on(nearest_edge(state.clone(), None, vec![sig_ref], "0".into()))
+            .unwrap()
+            .expect("nearest edge");
+        let mv = block_on(values_at(
+            state.clone(),
+            None,
+            vec![SignalQuery {
+                signal_ref: sig_ref,
+                slice: None,
+            }],
+            Some(edge),
+        ))
+        .unwrap();
+        assert_eq!(mv.len(), 1);
+        assert!(!mv[0].value.is_empty());
+
+        // Reject non-numeric timestamp strings cleanly.
+        assert!(block_on(signal_window(
+            state.clone(),
+            None,
+            sig_ref,
+            "not-a-tick".into(),
+            max_str,
+            100,
+            None,
+        ))
+        .is_err());
     }
 }

@@ -98,11 +98,15 @@ per-signal. Opening a VCD or GHW reads the whole file, so a session opens its tr
 keeps it (#336). wellen panics on some damaged files; `guarded` turns that into an error that
 names the trace (#357).
 
-`signal_values` answers with every change of one signal, as an array of times and one of
-texts: with an object per change, a signal of a million changes took up to three times the
-memory in the frontend (#360). `kind` is what the texts are — `bits`, `real`, `string`, or
-`event`, which has none — and comes from the encoding wellen gives the signal, never from
-how a text looks (#361).
+`signal_window` (#423) returns a pixel-decimated window of one signal (or lazy Verilog
+`[hi:lo]` `BitSlice`) over exact 64-bit `[t0, t1]` at `width_px` in a compact little-endian
+binary wire format (`SignalWindow::to_bytes`), bounding IPC payloads to `O(width_px)` segments
+and keeping per-signal `UnknownIndex` caches (O(1) for 2-state signals, evicted by
+`unload_signals`). `values_at` and `nearest_edge` answer marker readouts and edge snapping
+directly in Rust on 64-bit timestamps. `signal_values` remains for CLI/legacy callers,
+returning full-history parallel `times`/`values` arrays (#360). `kind` is what the texts are —
+`bits`, `real`, `string`, or `event`, which has none — and comes from the encoding wellen
+gives the signal, never from how a text looks (#361).
 
 ### `matcher` — `svxprobe-matcher`
 
@@ -384,12 +388,16 @@ to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.
 | `probe_node` | `path, context?` | `ProbeResponse \| null` |
 | `probe_signal` | `fullName, context?` | `ProbeResponse \| null` |
 | `probe_source` | `file` (id), `line, col, context?` | `ProbeResponse \| null` |
-| `signal_values` | `signalRef` | `SignalValues` — `{kind, times[], values[]}` |
+| `signal_values` | `signalRef` | `SignalValues` — `{kind, times[], values[]}` (full-history legacy) |
+| `signal_window` | `signalRef, t0, t1, widthPx, slice?` | Raw binary `ArrayBuffer` (`tauri::ipc::Response`, `O(widthPx)` segments, exact `u64` ticks) |
+| `values_at` | `queries: [{signalRef, slice?}], t?` | `MarkerValue[]` — batched marker readout at exact 64-bit tick `t` (or latest if omitted) |
+| `nearest_edge` | `signalRefs[], t` | `string \| null` — closest value-change tick to `t` (decimal `u64` string) |
 | `unload_signals` | `signalRefs[]` | `()` — frees wellen's decoded buffers for closed lanes; idempotent |
 | `source_text` | `file` (id) | `String` |
 | `source_files` | — | `SourceFile[]` (each with a `language` tag) |
 | `name_refs` | `file` (id) | `NameRefDto[]` — every identifier occurrence in the file |
 | `trace_timescale` | — | `TraceTimescale \| null` |
+| `trace_max_time` | — | `string` — trace end timestamp as a decimal `u64` string (lock-free) |
 | `startup_args` | — (no `session_id`) | `StartupArgs \| null` — parsed CLI launch args |
 
 Notes on the less obvious ones:

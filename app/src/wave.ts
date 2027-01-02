@@ -5,10 +5,43 @@
 // here so they are unit-testable the way elk.ts is; the canvas drawing functions
 // (`drawTrack` and its private helpers) are the only DOM-touching code.
 
-import type { SignalValues, ValueKind } from "./types";
+import type { MarkerValue, SignalValues, ValueKind } from "./types";
+
+// One pixel-decimated waveform segment decoded from the Rust `signal_window` binary IPC (#423).
+export interface WindowSegment {
+  t0: bigint;
+  t1: bigint;
+  value: string;
+  merged: boolean;
+  last: boolean;
+  edge: boolean;
+  unknown: boolean;
+}
+
+// Decoded binary `SignalWindow` payload returned by `signal_window` (#423).
+export interface DecodedWindow {
+  kind: ValueKind;
+  digital: boolean;
+  width: number;
+  hasSamples: boolean;
+  maxTime: bigint;
+  segments: WindowSegment[];
+}
+
+// Exact 64-bit integer time window and markers (preserving tick precision above 2^53, #423).
+export interface ExactTimeWindow {
+  t0: bigint;
+  t1: bigint;
+}
+
+export interface ExactMarkers {
+  a: bigint | null;
+  b: bigint | null;
+}
 
 // A signal pinned to the waveform pane: its trace `ref` (the wellen signal_ref used
-// to fetch values), display `name`, and the fetched values.
+// to fetch values), display `name`, and either a pixel-decimated `window` (#423) or
+// legacy full `values` (for pre-#343 inline snapshots and unit tests).
 export interface WaveTrace {
   // Stable per-lane identity (#179). `ref` no longer identifies a lane: a signal can be
   // pinned as several lanes (each with its own radix), so they share a `ref`; a sub-bus
@@ -16,13 +49,24 @@ export interface WaveTrace {
   // the snapshot round-trip, so grouping/addressing has something to hold onto.
   key: number;
   ref: number;
+  // Underlying backend wellen `signal_ref` when `ref` is a synthetic negative sub-bus id (#423).
+  // Lets sub-buses query `signal_window` / `values_at` lazily in Rust without cloning full arrays.
+  sourceRef?: number;
   name: string;
   path?: string; // canonical model node path, so a lane re-resolves across traces (#170)
   // A derived sub-bus of the signal at `path` (#179): `parent[hi:lo]`. Carried so a
   // trace swap or a pop-out re-derives the slice from the parent's values instead of
   // dropping the lane. Absent on a plain lane.
   slice?: { hi: number; lo: number };
+  // Bit width of the signal (or slice) reported by `signal_window`, used by sub-bus UI (#423).
+  width?: number;
   values: SignalValues;
+  // Latest pixel-decimated window fetched from Rust (#423); transient, excluded from snapshots.
+  window?: DecodedWindow;
+  // Latest marker A readout fetched from Rust (#423); transient, excluded from snapshots.
+  markerVal?: MarkerValue;
+  // Cache key (`${t0}:${t1}:${widthPx}`) for `window`, avoiding redundant IPC on unchanged views.
+  fetchedKey?: string;
   radix?: Radix; // per-signal display radix; defaults to hex for multi-bit buses
   enumMap?: Map<number, string>; // value→name for enum/FSM signals (#81)
   showName?: boolean; // when an enumMap is present, show the state name (default true)
@@ -586,6 +630,221 @@ export function tickMarks(t0: number, t1: number, w: number): Tick[] {
 
 const UNKNOWN = "#e57373"; // x/z
 
+const WIRE_KINDS: readonly ValueKind[] = ["bits", "real", "string", "event"];
+const utf8Decoder = new TextDecoder();
+const utf8Encoder = new TextEncoder();
+
+// Decode the compact little-endian binary payload produced by Rust `SignalWindow::to_bytes` (#423).
+export function decodeSignalWindow(buf: ArrayBuffer | Uint8Array): DecodedWindow {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  if (bytes.byteLength < 20) {
+    throw new Error(`signal_window payload too short (${bytes.byteLength} bytes)`);
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const version = dv.getUint8(0);
+  if (version !== 1) throw new Error(`unsupported signal_window version ${version}`);
+  const kind = WIRE_KINDS[dv.getUint8(1)] ?? "bits";
+  const hdrFlags = dv.getUint8(2);
+  const digital = (hdrFlags & 1) !== 0;
+  const hasSamples = (hdrFlags & 2) !== 0;
+  const width = dv.getUint32(4, true);
+  const maxTime = dv.getBigUint64(8, true);
+  const segCount = dv.getUint32(16, true);
+  const segments: WindowSegment[] = new Array(segCount);
+  let off = 20;
+  for (let i = 0; i < segCount; i++) {
+    const t0 = dv.getBigUint64(off, true);
+    off += 8;
+    const t1 = dv.getBigUint64(off, true);
+    off += 8;
+    const sf = dv.getUint8(off);
+    off += 1;
+    const valLen = dv.getUint32(off, true);
+    off += 4;
+    const value = valLen > 0 ? utf8Decoder.decode(bytes.subarray(off, off + valLen)) : "";
+    off += valLen;
+    segments[i] = {
+      t0,
+      t1,
+      value,
+      merged: (sf & 1) !== 0,
+      last: (sf & 2) !== 0,
+      edge: (sf & 4) !== 0,
+      unknown: (sf & 8) !== 0,
+    };
+  }
+  return { kind, digital, width, hasSamples, maxTime, segments };
+}
+
+// Mirror of Rust `SignalWindow::to_bytes` — used by tests and mock harnesses (#423).
+export function encodeSignalWindow(win: DecodedWindow): ArrayBuffer {
+  const encodedVals = win.segments.map((s) => utf8Encoder.encode(s.value));
+  let total = 20;
+  for (const v of encodedVals) total += 21 + v.byteLength;
+  const buf = new ArrayBuffer(total);
+  const bytes = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  dv.setUint8(0, 1);
+  dv.setUint8(1, Math.max(0, WIRE_KINDS.indexOf(win.kind)));
+  dv.setUint8(2, (win.digital ? 1 : 0) | (win.hasSamples ? 2 : 0));
+  dv.setUint8(3, 0);
+  dv.setUint32(4, win.width >>> 0, true);
+  dv.setBigUint64(8, win.maxTime, true);
+  dv.setUint32(16, win.segments.length >>> 0, true);
+  let off = 20;
+  for (let i = 0; i < win.segments.length; i++) {
+    const s = win.segments[i];
+    const v = encodedVals[i];
+    dv.setBigUint64(off, s.t0, true);
+    off += 8;
+    dv.setBigUint64(off, s.t1, true);
+    off += 8;
+    dv.setUint8(
+      off,
+      (s.merged ? 1 : 0) | (s.last ? 2 : 0) | (s.edge ? 4 : 0) | (s.unknown ? 8 : 0),
+    );
+    off += 1;
+    dv.setUint32(off, v.byteLength >>> 0, true);
+    off += 4;
+    bytes.set(v, off);
+    off += v.byteLength;
+  }
+  return buf;
+}
+
+// Exact 64-bit delta coordinate transforms (preserve single-tick precision above 2^53, #423).
+export function exactTimeToX(t: bigint, t0: bigint, t1: bigint, w: number): number {
+  const span = t1 - t0;
+  return span > 0n ? (Number(t - t0) / Number(span)) * w : 0;
+}
+
+export function exactXToTime(x: number, t0: bigint, t1: bigint, w: number): bigint {
+  if (w <= 0) return t0;
+  const span = t1 - t0;
+  if (span <= 0n) return t0;
+  const delta = BigInt(Math.round((x / w) * Number(span)));
+  const res = t0 + delta;
+  return res < 0n ? 0n : res;
+}
+
+// Zoom an exact BigInt window about `pivotT`, clamped to [0, max] with minimum span 1 tick (#423).
+export function zoomWindowExact(
+  view: ExactTimeWindow,
+  factor: number,
+  pivotT: bigint,
+  max: bigint,
+): ExactTimeWindow {
+  const span = view.t1 > view.t0 ? view.t1 - view.t0 : 1n;
+  const limit = max > 0n ? max : span;
+  const scaled = Number(span) * factor;
+  let newSpan = BigInt(factor > 1 ? Math.ceil(scaled) : Math.floor(scaled));
+  if (factor > 1 && newSpan <= span) newSpan = span + 1n;
+  if (newSpan < 1n) newSpan = 1n;
+  if (newSpan > limit) newSpan = limit;
+  const frac = span > 0n ? Number(pivotT - view.t0) / Number(span) : 0.5;
+  let t0 = pivotT - BigInt(Math.floor(frac * Number(newSpan)));
+  let t1 = t0 + newSpan;
+  if (t0 < 0n) {
+    t1 -= t0;
+    t0 = 0n;
+  }
+  if (t1 > max && max > 0n) {
+    t0 -= t1 - max;
+    t1 = max;
+  }
+  if (t0 < 0n) t0 = 0n;
+  return { t0, t1 };
+}
+
+// Pan an exact BigInt window by `dt`, preserving its span and clamping to [0, max] (#423).
+export function panWindowExact(
+  view: ExactTimeWindow,
+  dt: bigint,
+  max: bigint,
+): ExactTimeWindow {
+  const span = view.t1 > view.t0 ? view.t1 - view.t0 : 0n;
+  let t0 = view.t0 + dt;
+  let t1 = t0 + span;
+  if (t0 < 0n) {
+    t0 = 0n;
+    t1 = span;
+  }
+  if (max > 0n && t1 > max) {
+    t1 = max;
+    t0 = max - span;
+  }
+  if (t0 < 0n) t0 = 0n;
+  return { t0, t1 };
+}
+
+// Format a backend `MarkerValue` for the lane value column, matching `valueAtMarker` (#423).
+export function formatMarkerValue(
+  mv: MarkerValue,
+  radix: Radix = "bin",
+  enumMap?: Map<number, string>,
+  showName?: boolean,
+): string {
+  const fmt = (v: string) => displayValue(mv.kind, v, radix, enumMap, showName);
+  const cur = fmt(mv.value);
+  if (mv.prev !== undefined) {
+    const prev = fmt(mv.prev);
+    return prev === cur ? cur : `${prev} -> ${cur}`;
+  }
+  return cur;
+}
+
+// Effective trace end time across cached windows, legacy values, and the session's traceMaxTime (#423).
+export function exactMaxTime(traces: readonly WaveTrace[], traceMax = 0n): bigint {
+  let t = traceMax > 1n ? traceMax : 1n;
+  for (const tr of traces) {
+    if (tr.window && tr.window.maxTime > t) t = tr.window.maxTime;
+    const { times } = tr.values;
+    if (times.length) {
+      const last = BigInt(Math.max(0, Math.trunc(times[times.length - 1])));
+      if (last > t) t = last;
+    }
+  }
+  return t;
+}
+
+interface SegLike<T> {
+  t0: T;
+  t1: T;
+  value: string;
+  merged: boolean;
+  last: boolean;
+  edge: boolean;
+  unknown: boolean;
+}
+
+// Draw one trace from a Rust-decimated binary `DecodedWindow` using exact 64-bit timestamps (#423).
+export function drawTrackWindow(
+  canvas: HTMLCanvasElement,
+  win: DecodedWindow,
+  view: ExactTimeWindow,
+  markers: ExactMarkers,
+  radix: Radix = "hex",
+  enumMap?: Map<number, string>,
+  showName?: boolean,
+): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  const xOf = (t: bigint) => exactTimeToX(t, view.t0, view.t1, w);
+  if (win.hasSamples && win.segments.length) {
+    const geom = { hi: 3, lo: h - 3, mid: h / 2, w };
+    if (win.digital) drawDigital(ctx, win.segments, xOf, geom);
+    else drawBus(ctx, win.segments, xOf, geom, win.kind, radix, enumMap, showName);
+    ctx.fillStyle = UNKNOWN;
+    for (const seg of win.segments) {
+      if (seg.unknown) ctx.fillRect(Math.floor(xOf(seg.t0)), geom.hi, 1, geom.lo - geom.hi);
+    }
+  }
+  drawMarkerLines(ctx, markers, xOf, w, h);
+}
+
 // Draw one trace into its own canvas, scaled/clipped to the visible window, with the
 // A/B marker lines overlaid.
 export function drawTrack(
@@ -618,14 +877,14 @@ export function drawTrack(
 }
 
 // Vertical A/B marker lines, drawn only when inside the canvas.
-function drawMarkerLines(
+function drawMarkerLines<T>(
   ctx: CanvasRenderingContext2D,
-  markers: Markers,
-  xOf: (t: number) => number,
+  markers: { a: T | null; b: T | null },
+  xOf: (t: T) => number,
   w: number,
   h: number,
 ): void {
-  const draw = (t: number | null, color: string) => {
+  const draw = (t: T | null, color: string) => {
     if (t == null) return;
     const x = xOf(t);
     if (x < 0 || x > w) return;
@@ -638,6 +897,69 @@ function drawMarkerLines(
   };
   draw(markers.a, "#ffd24d"); // primary A
   draw(markers.b, "#4dd2ff"); // secondary B
+}
+
+// Draw the time-axis ruler for an exact 64-bit window + markers (#423).
+export function drawRulerExact(
+  canvas: HTMLCanvasElement,
+  view: ExactTimeWindow,
+  markers: ExactMarkers,
+  scale = 1,
+): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = "rgba(128,128,128,0.5)";
+  ctx.fillStyle = "#888";
+  ctx.lineWidth = 1;
+  ctx.textBaseline = "bottom";
+  ctx.beginPath();
+  ctx.moveTo(0, h - 0.5);
+  ctx.lineTo(w, h - 0.5);
+  const spanNum = Number(view.t1 - view.t0);
+  const ticks: { x: number; label: string }[] = [];
+  if (spanNum > 0 && w > 0) {
+    if (view.t1 <= BigInt(Number.MAX_SAFE_INTEGER)) {
+      for (const t of tickMarks(Number(view.t0) * scale, Number(view.t1) * scale, w)) {
+        ticks.push({ x: t.x, label: t.label });
+      }
+    } else {
+      // For huge 64-bit ticks past 2^53, step in exact BigInt offsets so labels stay distinct.
+      const stepTicks = BigInt(Math.max(1, Math.round(niceStep(spanNum / Math.max(1, Math.floor(w / 80))))));
+      const rem = view.t0 % stepTicks;
+      const first = rem === 0n ? view.t0 : view.t0 + (stepTicks - rem);
+      for (let tk = first; tk <= view.t1; tk += stepTicks) {
+        ticks.push({
+          x: exactTimeToX(tk, view.t0, view.t1, w),
+          label: scale === 1 ? tk.toString() : `${(Number(tk) * scale).toPrecision(6)}`,
+        });
+      }
+    }
+  }
+  for (const t of ticks) {
+    ctx.moveTo(t.x + 0.5, h);
+    ctx.lineTo(t.x + 0.5, h - 4);
+  }
+  ctx.stroke();
+  for (const t of ticks) {
+    ctx.fillText(t.label, t.x + 2, h - 4);
+  }
+  const tick = (mt: bigint | null, color: string) => {
+    if (mt == null) return;
+    const x = exactTimeToX(mt, view.t0, view.t1, w);
+    if (x < 0 || x > w) return;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(x, h);
+    ctx.lineTo(x - 3, h - 5);
+    ctx.lineTo(x + 3, h - 5);
+    ctx.closePath();
+    ctx.fill();
+  };
+  tick(markers.a, "#ffd24d");
+  tick(markers.b, "#4dd2ff");
 }
 
 // Draw the time-axis ruler: tick marks + labels and the A/B marker positions.
@@ -695,10 +1017,10 @@ interface Geom {
 
 // Single-bit: low/high rails joined by vertical edges; x/z drawn as a shaded band.
 // Batched into one path per stroke style to avoid per-segment Canvas2D state churn (#426).
-function drawDigital(
+function drawDigital<T>(
   ctx: CanvasRenderingContext2D,
-  segs: Segment[],
-  xOf: (t: number) => number,
+  segs: SegLike<T>[],
+  xOf: (t: T) => number,
   g: Geom,
 ): void {
   ctx.lineWidth = 1.5;
@@ -752,10 +1074,10 @@ function drawDigital(
 // Multi-bit bus, real, string or event: parallel top/bottom rails that cross over at each
 // transition (the hexagon look), with the value centred in each segment when it fits.
 // Batched into a single stroke pass for all rails, opening chevrons, and crossovers (#426).
-function drawBus(
+function drawBus<T>(
   ctx: CanvasRenderingContext2D,
-  segs: Segment[],
-  xOf: (t: number) => number,
+  segs: SegLike<T>[],
+  xOf: (t: T) => number,
   g: Geom,
   kind: ValueKind,
   radix: Radix,

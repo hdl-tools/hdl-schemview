@@ -6,7 +6,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import html from "../index.html?raw";
-import type { Loaded, NodeRef, ProbeResponse, SignalValues, SourceFile } from "./types";
+import type {
+  BitSlice,
+  Loaded,
+  MarkerValue,
+  NodeRef,
+  ProbeResponse,
+  SignalQuery,
+  SignalValues,
+  SourceFile,
+} from "./types";
+import { buildSegments, encodeSignalWindow, isDigital, nearestEdge, sliceValues } from "./wave";
 
 const api = vi.hoisted(() => ({
   loadDesign: vi.fn(),
@@ -19,12 +29,16 @@ const api = vi.hoisted(() => ({
   scopeGraph: vi.fn(),
   traceGraph: vi.fn(),
   traceTimescale: vi.fn(),
+  traceMaxTime: vi.fn(),
   sourceFiles: vi.fn(),
   sourceText: vi.fn(),
   nameRefs: vi.fn(),
   probeNode: vi.fn(),
   probeSource: vi.fn(),
   signalValues: vi.fn(),
+  signalWindow: vi.fn(),
+  valuesAt: vi.fn(),
+  nearestEdge: vi.fn(),
   unloadSignals: vi.fn(),
   startupArgs: vi.fn(),
 }));
@@ -159,6 +173,12 @@ beforeEach(async () => {
   api.scopeGraph.mockImplementation(async (root: string) => ({ root, nodes: [], edges: [] }));
   api.traceGraph.mockResolvedValue({ root: "top", nodes: [], edges: [] });
   api.traceTimescale.mockResolvedValue(null);
+  api.traceMaxTime.mockResolvedValue("0");
+  api.signalWindow.mockImplementation(async () => encodeMockWindow({ kind: "bits", times: [], values: [] }, 0, 1, 800));
+  api.valuesAt.mockImplementation(async (queries: SignalQuery[]) =>
+    queries.map(() => ({ kind: "bits", value: "" }) as MarkerValue),
+  );
+  api.nearestEdge.mockResolvedValue(null);
   api.sourceFiles.mockImplementation(async () => files);
   api.sourceText.mockImplementation(async (file: number) => texts[file]);
   api.nameRefs.mockResolvedValue([]);
@@ -1297,6 +1317,104 @@ const signal = (path: string): ProbeResponse =>
     alternatives: [],
   }) as unknown as ProbeResponse;
 
+function encodeMockWindow(
+  raw: SignalValues | undefined,
+  t0: number,
+  t1: number,
+  widthPx: number,
+  slice?: BitSlice,
+  traceMax = 0,
+): ArrayBuffer {
+  const base: SignalValues = raw ?? { kind: "bits", times: [], values: [] };
+  const sig = slice ? sliceValues(base, slice.hi, slice.lo) : base;
+  if (!sig) {
+    return encodeSignalWindow({
+      kind: base.kind,
+      digital: false,
+      width: 0,
+      hasSamples: false,
+      maxTime: BigInt(Math.max(0, Math.trunc(traceMax))),
+      segments: [],
+    });
+  }
+  const sigMax = sig.times.length ? sig.times[sig.times.length - 1] : 0;
+  const maxTime = BigInt(Math.max(0, Math.trunc(Math.max(traceMax, sigMax))));
+  const width =
+    sig.kind === "bits" && sig.values.length
+      ? sig.values[0].length
+      : slice
+        ? slice.hi - slice.lo + 1
+        : 0;
+  const segs = buildSegments(sig, { t0, t1: Math.max(t1, t0) }, Math.max(1, widthPx)).map((s) => ({
+    ...s,
+    t0: BigInt(Math.max(0, Math.trunc(s.t0))),
+    t1: BigInt(Math.max(0, Math.trunc(s.t1))),
+  }));
+  return encodeSignalWindow({
+    kind: sig.kind,
+    digital: sig.kind === "bits" && (sig.values.length ? isDigital(sig) : width <= 1),
+    width,
+    hasSamples: sig.times.length > 0,
+    maxTime,
+    segments: segs,
+  });
+}
+
+function mockMarkerAt(raw: SignalValues | undefined, tStr?: string, slice?: BitSlice): MarkerValue {
+  const base: SignalValues = raw ?? { kind: "bits", times: [], values: [] };
+  const sig = slice ? sliceValues(base, slice.hi, slice.lo) : base;
+  if (!sig || !sig.times.length) return { kind: base.kind, value: "" };
+  if (tStr === undefined) {
+    return { kind: sig.kind, value: sig.values[sig.values.length - 1] };
+  }
+  const t = Number(tStr);
+  let i = 0;
+  while (i < sig.times.length && sig.times[i] < t) i++;
+  if (i < sig.times.length && sig.times[i] === t) {
+    return i > 0
+      ? { kind: sig.kind, value: sig.values[i], prev: sig.values[i - 1] }
+      : { kind: sig.kind, value: sig.values[0] };
+  }
+  return i > 0 ? { kind: sig.kind, value: sig.values[i - 1] } : { kind: sig.kind, value: "" };
+}
+
+function bindTraceMocks(getSig: (ref: number) => SignalValues | undefined, getMax?: () => number) {
+  const maxOf = () => {
+    if (getMax) return getMax();
+    let m = 0;
+    for (const s of Object.values(trace)) {
+      if (s?.times.length) m = Math.max(m, s.times[s.times.length - 1]);
+    }
+    return m;
+  };
+  api.traceMaxTime.mockImplementation(async () => String(maxOf()));
+  api.signalWindow.mockImplementation(
+    async (ref: number, t0: string, t1: string, widthPx: number, slice?: BitSlice) =>
+      encodeMockWindow(getSig(ref), Number(t0), Number(t1), widthPx, slice, maxOf()),
+  );
+  api.valuesAt.mockImplementation(async (queries: SignalQuery[], t?: string) =>
+    queries.map((q) => mockMarkerAt(getSig(q.signalRef), t, q.slice)),
+  );
+  api.nearestEdge.mockImplementation(async (signalRefs: number[], t: string) => {
+    const target = Number(t);
+    let best: number | null = null;
+    let bestD = Infinity;
+    for (const r of signalRefs) {
+      const s = getSig(r);
+      if (!s) continue;
+      const e = nearestEdge(s, target);
+      if (e != null) {
+        const d = Math.abs(e - target);
+        if (d < bestD || (d === bestD && (best === null || e < best))) {
+          bestD = d;
+          best = e;
+        }
+      }
+    }
+    return best != null ? String(best) : null;
+  });
+}
+
 function useSignals() {
   // As in the fixture, a port and the net it connects to share one trace entry.
   refs = { "top.bus.valid": 5, "top.core.mem_valid": 5, "top.bus": 6, "top.state": 7 };
@@ -1307,6 +1425,7 @@ function useSignals() {
   };
   api.probeNode.mockImplementation(async (path: string) => signal(path));
   api.signalValues.mockImplementation(async (ref: number) => trace[ref]);
+  bindTraceMocks((ref) => trace[ref]);
   api.scopeSignals.mockImplementation(async () =>
     Object.keys(refs).map((path) => ({ path, name: path, kind: "Net", in_trace: true })),
   );
@@ -1472,13 +1591,14 @@ describe("adding a signal to the waveform (#340)", () => {
   });
 
   it("adds a slow signal once however often it is clicked", async () => {
-    const slow = deferred<unknown>();
-    api.signalValues.mockReturnValue(slow.promise);
+    const slow = deferred<ArrayBuffer>();
+    api.signalWindow.mockReturnValue(slow.promise);
     await pick("top.bus.valid");
     await pick("top.bus.valid");
-    slow.resolve(trace[5]);
+    slow.resolve(encodeMockWindow(trace[5], 0, 10, 800));
     await flush();
     expect(laneNames()).toEqual(["top.bus.valid"]);
+    expect(api.signalValues).not.toHaveBeenCalled();
   });
 });
 
@@ -1491,13 +1611,15 @@ describe("loading another trace under the lanes (#343)", () => {
   };
   /** Load other.fst, and hold back the values of the first signal it fetches. */
   async function startSwap() {
-    const slow = deferred<unknown>();
+    const slow = deferred<ArrayBuffer>();
     dialog.open.mockResolvedValue("other.fst");
     trace = { 5: changes("1", "0"), 6: changes("0", "1100110000110100"), 7: changes("0", "0") };
-    api.signalValues.mockClear().mockReturnValueOnce(slow.promise);
+    api.signalWindow.mockClear().mockReturnValueOnce(slow.promise);
     $("load-trace").click();
-    await vi.waitFor(() => expect(api.signalValues).toHaveBeenCalled());
-    return () => slow.resolve(trace[api.signalValues.mock.calls[0][0]]);
+    await vi.waitFor(() => expect(api.signalWindow).toHaveBeenCalled());
+    const [ref, t0, t1, w, slice] = api.signalWindow.mock.calls[0];
+    return () =>
+      slow.resolve(encodeMockWindow(trace[ref], Number(t0), Number(t1), w, slice, 10));
   }
 
   beforeEach(async () => {
@@ -1845,7 +1967,7 @@ describe("where a lane's signal is (#321)", () => {
       await vi.waitFor(() => expect(windows.opened).toHaveBeenCalled());
       await bootPage(windows.opened.mock.lastCall![1]);
       await vi.waitFor(() => expect(laneNames()).toHaveLength(2));
-      await vi.waitFor(() => expect(api.signalValues.mock.lastCall![1]).toBe("waveform-1"));
+      await vi.waitFor(() => expect(api.signalWindow.mock.lastCall![5]).toBe("waveform-1"));
       await flush();
       await listen();
       api.probeNode.mockClear();
@@ -1936,11 +2058,21 @@ describe("popping out the waveform (#343)", () => {
       "waveform-1",
       "index.html?pane=waveform&win=waveform-1",
     );
-    api.signalValues.mockClear();
+    api.signalWindow.mockClear();
     await enterPopOut();
     await vi.waitFor(() => expect(pane()).toEqual(shown));
-    // Once per signal, however many lanes show it.
-    expect(api.signalValues.mock.calls).toEqual([5, 6, 7].map((ref) => [ref, "waveform-1"]));
+    // Each unique (signal, slice) pair fetches one bounded window on the pop-out session,
+    // without downloading full-history signalValues (#423).
+    expect(api.signalValues).not.toHaveBeenCalled();
+    expect(
+      api.signalWindow.mock.calls.map(([ref, , , , slice, s]) => [ref, slice ?? null, s]),
+    ).toEqual([
+      [5, null, "waveform-1"],
+      [6, null, "waveform-1"],
+      [6, { hi: 15, lo: 8 }, "waveform-1"],
+      [6, { hi: 11, lo: 8 }, "waveform-1"],
+      [7, null, "waveform-1"],
+    ]);
   });
 
   it("tells what is added in the pop-out from what came along", async () => {
@@ -1960,17 +2092,17 @@ describe("popping out the waveform (#343)", () => {
 
   it("names the lanes and can be used while their values are fetched", async () => {
     await popOut();
-    const slow = deferred<unknown>();
-    api.signalValues.mockReturnValueOnce(slow.promise);
+    const slow = deferred<ArrayBuffer>();
+    api.signalWindow.mockReturnValueOnce(slow.promise);
     await enterPopOut();
-    await vi.waitFor(() => expect(api.signalValues).toHaveBeenCalled());
+    await vi.waitFor(() => expect(api.signalWindow).toHaveBeenCalled());
     expect(pane().slice(1, -1)).toEqual(["top.bus.valid", "", "top.bus", "", "top.state", ""]);
     $("wave-zoom-in").click(); // into nothing yet: must not outlast the wait
     dialog.open.mockResolvedValue(null);
     $("load-trace").click();
     await vi.waitFor(() => expect(dialog.open).toHaveBeenCalled());
 
-    slow.resolve(trace[5]);
+    slow.resolve(encodeMockWindow(trace[5], 0, 10, 800, undefined, 10));
     await vi.waitFor(() =>
       expect(pane().slice(1, -1)).toEqual([
         "top.bus.valid", "1", "top.bus", "ab12", "top.state", "BUSY",
@@ -2088,27 +2220,27 @@ describe("popping out the waveform (#343)", () => {
 
   it("no longer marks a lane as added when it fails to load", async () => {
     await popOut();
-    const slow = deferred<unknown>();
-    api.signalValues.mockReturnValueOnce(slow.promise);
+    const slow = deferred<ArrayBuffer>();
+    api.signalWindow.mockReturnValueOnce(slow.promise);
     await enterPopOut();
     expect(pickerRow("top.bus.valid").classList.contains("added")).toBe(true);
-    slow.resolve(Promise.reject(new Error("trace reader died")));
+    slow.reject(new Error("trace reader died"));
     await vi.waitFor(() => expect(laneNames()).toEqual(["top.bus", "top.state"]));
     expect(pickerRow("top.bus.valid").classList.contains("added")).toBe(false);
   });
 
   it("keeps a signal appended while the lanes are being fetched", async () => {
     await popOut();
-    const slow = deferred<unknown>();
-    api.signalValues.mockReturnValueOnce(slow.promise);
+    const slow = deferred<ArrayBuffer>();
+    api.signalWindow.mockReturnValueOnce(slow.promise);
     refs["top.late"] = 5;
     await bootPage(windows.opened.mock.lastCall![1]);
-    await vi.waitFor(() => expect(api.signalValues).toHaveBeenCalled());
+    await vi.waitFor(() => expect(api.signalWindow).toHaveBeenCalled());
     await bus.publish(
       bus.crossProbeSelection(signal("top.late"), ["waveform"], "main", "waveform-1"),
     );
     await flush();
-    slow.resolve(trace[5]);
+    slow.resolve(encodeMockWindow(trace[5], 0, 10, 800, undefined, 10));
     await vi.waitFor(() =>
       expect(laneNames()).toEqual(["top.bus.valid", "top.bus", "top.state", "top.late"]),
     );
@@ -2471,7 +2603,7 @@ describe("acting while a load or a trace swap runs (#337)", () => {
   beforeEach(() => {
     trace = "old";
     api.probeNode.mockImplementation(async (path: string) => ({ ...probe(0, path), wave: wave() }));
-    api.signalValues.mockResolvedValue(changes("1"));
+    bindTraceMocks(() => changes("1"), () => 10);
     dialog.open.mockResolvedValue("new.vcd");
   });
 
@@ -2513,7 +2645,7 @@ describe("acting while a load or a trace swap runs (#337)", () => {
     trace = "new";
     swap.resolve();
     await vi.waitFor(() => expect(lanes()).toBe(1));
-    expect(api.signalValues.mock.calls.map(([ref]) => ref)).toEqual([2]);
+    expect(api.signalWindow.mock.calls.map(([ref]) => ref)).toEqual([2]);
   });
 
   it("does not use a signal number from before the swap", async () => {
@@ -2523,7 +2655,7 @@ describe("acting while a load or a trace swap runs (#337)", () => {
     await vi.waitFor(() => expect($("status-log").textContent).toContain("loaded trace"));
     await append(menu);
     await vi.waitFor(() => expect(lanes()).toBe(1));
-    expect(api.signalValues.mock.calls.map(([ref]) => ref)).toEqual([2]);
+    expect(api.signalWindow.mock.calls.map(([ref]) => ref)).toEqual([2]);
   });
 
   // Lanes and their menu. A signal's value in the old trace is 1, in the new one 0.
@@ -2551,9 +2683,7 @@ describe("acting while a load or a trace swap runs (#337)", () => {
 
   describe("with a lane", () => {
     beforeEach(async () => {
-      api.signalValues.mockImplementation(async (ref: number) =>
-        changes(ref === refs.old ? "1" : "0"),
-      );
+      bindTraceMocks((ref: number) => changes(ref === refs.old ? "1" : "0"), () => 10);
       await append(probe(0));
       await vi.waitFor(() => expect(laneValues()).toEqual(["1"]));
     });
@@ -2590,15 +2720,15 @@ describe("acting while a load or a trace swap runs (#337)", () => {
         ["0"],
       ],
     ])("keeps a lane %s while the swap ends as it is", async (_, act, values) => {
-      const slow = deferred<unknown>();
+      const slow = deferred<ArrayBuffer>();
       const finish = await startSwap();
-      api.signalValues.mockClear();
-      api.signalValues.mockReturnValueOnce(slow.promise);
+      api.signalWindow.mockClear();
+      api.signalWindow.mockReturnValueOnce(slow.promise);
       finish();
-      await vi.waitFor(() => expect(api.signalValues).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(api.signalWindow).toHaveBeenCalledOnce());
       act();
       expect(laneValues()).toHaveLength(values.length);
-      slow.resolve(changes("0"));
+      slow.resolve(encodeMockWindow(changes("0"), 0, 10, 800, undefined, 10));
       await swapped();
       expect(laneValues()).toEqual(values);
     });
@@ -2614,12 +2744,12 @@ describe("acting while a load or a trace swap runs (#337)", () => {
   });
 
   it("drops a signal whose design the load replaced", async () => {
-    const slow = deferred<unknown>();
-    api.signalValues.mockReturnValueOnce(slow.promise);
+    const slow = deferred<ArrayBuffer>();
+    api.signalWindow.mockReturnValueOnce(slow.promise);
     await append({ ...probe(0), wave: wave() } as ProbeResponse);
     await flush();
     await load();
-    slow.resolve(changes());
+    slow.resolve(encodeMockWindow(changes(), 0, 1, 800));
     await flush();
     expect(lanes()).toBe(0);
   });
@@ -2715,7 +2845,7 @@ describe("acting while a load or a trace swap runs (#337)", () => {
 
 describe("redrawing the waveform (#333)", () => {
   it("draws once per animation frame, from the latest state", async () => {
-    api.signalValues.mockResolvedValue(changes("0", "1"));
+    bindTraceMocks(() => changes("0", "1"), () => 10);
     const wave = { in_trace: true, signal_ref: 1, full_name: "top.s" };
     const resp = { ...probe(0), wave } as unknown as ProbeResponse;
     api.probeNode.mockResolvedValueOnce(resp);
