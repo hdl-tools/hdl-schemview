@@ -178,4 +178,51 @@ describe("createTree", () => {
     // The map cleared too, so a stale path can't resurrect a highlight.
     expect(() => t.highlight("soc.cpu")).not.toThrow();
   });
+
+  it("detaches collapsed DOM subtrees and re-expands from cache without re-fetching (#427)", async () => {
+    const fetchChildren = vi.fn(async (path: string) =>
+      path === "soc" ? top() : node(path, [node(`${path}.regs`)]),
+    );
+    const h = host();
+    const t = createTree({ host: h, fetchChildren, onSelect: () => {} });
+    await t.init("soc");
+
+    const twist = rowFor(h, "soc.cpu")!.querySelector(".twist") as HTMLElement;
+    await click(twist);
+    expect(rowFor(h, "soc.cpu.regs")).toBeTruthy();
+    t.highlight("soc.cpu.regs");
+    expect(rowFor(h, "soc.cpu.regs")!.classList.contains("sel")).toBe(true);
+
+    // Collapsing removes the child DOM subtree completely.
+    await click(twist);
+    expect(rowFor(h, "soc.cpu.regs")).toBeUndefined();
+    expect(h.querySelectorAll("li")).toHaveLength(3);
+
+    // Re-expanding rebuilds from cached children (zero extra IPC) and restores .sel.
+    await click(twist);
+    expect(fetchChildren).toHaveBeenCalledTimes(2);
+    expect(rowFor(h, "soc.cpu.regs")!.classList.contains("sel")).toBe(true);
+  });
+
+  it("paginates wide sibling lists with an explicit Show-more row (#427)", async () => {
+    const { TREE_PAGE_SIZE } = await import("./tree");
+    const many = Array.from({ length: TREE_PAGE_SIZE + 25 }, (_, i) => node(`soc.g_tile[${i}]`));
+    const h = host();
+    const t = createTree({
+      host: h,
+      fetchChildren: async () => node("soc", many),
+      onSelect: () => {},
+    });
+    await t.init("soc");
+
+    expect(h.querySelectorAll(".tnode")).toHaveLength(1 + TREE_PAGE_SIZE);
+    const more = h.querySelector<HTMLButtonElement>(".tmore-btn")!;
+    expect(more).not.toBeNull();
+    expect(more.textContent).toContain("25 remaining");
+
+    more.click();
+    expect(h.querySelectorAll(".tnode")).toHaveLength(1 + TREE_PAGE_SIZE + 25);
+    expect(h.querySelector(".tmore-btn")).toBeNull();
+  });
 });
+

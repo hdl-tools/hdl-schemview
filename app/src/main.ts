@@ -78,10 +78,16 @@ import {
   truncateTrace,
 } from "./schempick";
 import { blocksSpaceHotkey, panTarget, shouldStartPan } from "./pan";
-import { highlightLineRange, splitLines } from "./source";
+import {
+  highlightLineRange,
+  SOURCE_LINE_H,
+  SOURCE_VIRTUAL_THRESHOLD,
+  splitLines,
+  visibleLineRange,
+} from "./source";
 import { tokenizeLineList } from "./syntax";
 import type { Token } from "./syntax";
-import { applyNameRefs } from "./names";
+import { applyNameRefs, type RenderToken } from "./names";
 import { lineColumn } from "./srcoffset";
 import {
   formatExcluded,
@@ -188,6 +194,30 @@ interface CachedSource {
   /** The lines' tokens, made on the first draw. */
   lexed?: Token[][];
   nameRefs?: NameRefDto[];
+  /** Semantic-colored tokens paired with the `nameRefs` array they were built from. */
+  colored?: RenderToken[][];
+  coloredFor?: NameRefDto[];
+}
+
+/** Maximum opened source files kept in JS memory (mirrors Rust `SOURCE_CACHE_CAP`, #427). */
+const SOURCE_CACHE_MAX = 16;
+
+function getCachedSource(file: number): CachedSource | undefined {
+  const hit = state.source.get(file);
+  if (!hit) return undefined;
+  state.source.delete(file);
+  state.source.set(file, hit);
+  return hit;
+}
+
+function putCachedSource(file: number, entry: CachedSource) {
+  if (state.source.has(file)) {
+    state.source.delete(file);
+  } else if (state.source.size >= SOURCE_CACHE_MAX) {
+    const oldest = state.source.keys().next().value;
+    if (oldest !== undefined) state.source.delete(oldest);
+  }
+  state.source.set(file, entry);
 }
 
 const state = {
@@ -421,6 +451,7 @@ function resetDesignState(top: string) {
   for (const pane of [RTL_PANE, CSRC_PANE]) {
     $(pane.hostId).innerHTML = "";
     pane.drawn = undefined;
+    pane.virtual = undefined;
     pane.setFile(null);
   }
   $("csrc-file").innerHTML = "";
@@ -785,7 +816,13 @@ async function showScopeSignals(scope: string) {
   }
 }
 
-function renderSignalList(sigs: SignalEntry[]) {
+/** Maximum signal rows rendered per page in pickers before showing a "Show more" button (#427). */
+const PICKER_PAGE_SIZE = 200;
+/** Debounce palette input filtering when a scope exceeds this many signals (#427). */
+const PALETTE_DEBOUNCE_THRESHOLD = 500;
+const PALETTE_DEBOUNCE_MS = 60;
+
+function renderSignalList(sigs: SignalEntry[], limit = PICKER_PAGE_SIZE) {
   pickerSigs = sigs;
   const host = $("wave-picker-sigs");
   host.innerHTML = "";
@@ -800,7 +837,9 @@ function renderSignalList(sigs: SignalEntry[]) {
   // Mark the signals already pinned, so a re-click reads as a no-op rather than looking
   // broken (addToWaveform dedupes silently).
   const shown = shownPaths(laneList());
-  for (const s of sigs) {
+  const count = Math.min(sigs.length, limit);
+  for (let i = 0; i < count; i++) {
+    const s = sigs[i];
     const row = document.createElement("div");
     row.className = "snode";
     if (!s.in_trace) row.classList.add("dim");
@@ -818,6 +857,15 @@ function renderSignalList(sigs: SignalEntry[]) {
     row.title = s.in_trace ? s.path : `${s.path} — ${whyNotInTrace()}`;
     if (s.in_trace) row.onclick = () => void pickSignal(s.path);
     host.appendChild(row);
+  }
+  if (sigs.length > count) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "show-more";
+    const rem = sigs.length - count;
+    more.textContent = `Showing ${count} of ${sigs.length} — show ${Math.min(PICKER_PAGE_SIZE, rem)} more…`;
+    more.onclick = () => renderSignalList(sigs, count + PICKER_PAGE_SIZE);
+    host.appendChild(more);
   }
 }
 
@@ -838,7 +886,9 @@ async function pickSignal(path: string) {
 
 let paletteSigs: SignalEntry[] = []; // the current scope's signals (unfiltered)
 let paletteRows: SignalEntry[] = []; // the rendered (filtered) subset
-let paletteRowEls: HTMLElement[] = []; // DOM rows matching `paletteRows` (#428)
+let paletteRowEls: HTMLElement[] = []; // DOM rows matching the rendered prefix of `paletteRows` (#428, #427)
+let paletteLimit = PICKER_PAGE_SIZE;
+let paletteFilterTimer: number | undefined;
 let paletteActive = 0; // keyboard-highlighted index into paletteRows
 // Monotonic token so a slow scopeSignals response for an old scope can't overwrite a
 // newer one (rapid drilling while the palette is open) — only the latest load renders.
@@ -881,7 +931,13 @@ function setupSchemPalette() {
   });
   input.addEventListener("input", () => {
     paletteActive = 0;
-    renderPaletteList();
+    paletteLimit = PICKER_PAGE_SIZE;
+    window.clearTimeout(paletteFilterTimer);
+    if (paletteSigs.length > PALETTE_DEBOUNCE_THRESHOLD) {
+      paletteFilterTimer = window.setTimeout(() => renderPaletteList(), PALETTE_DEBOUNCE_MS);
+    } else {
+      renderPaletteList();
+    }
   });
   input.addEventListener("keydown", onPaletteNav);
 }
@@ -889,6 +945,12 @@ function setupSchemPalette() {
 // Move the keyboard highlight in place without tearing down the row DOM (#428).
 function setPaletteActive(next: number) {
   if (next === paletteActive) return;
+  if (next >= paletteRowEls.length && next < paletteRows.length) {
+    paletteActive = next;
+    paletteLimit = Math.max(paletteLimit, next + PICKER_PAGE_SIZE);
+    renderPaletteList();
+    return;
+  }
   const prevRow = paletteRowEls[paletteActive];
   if (prevRow) {
     prevRow.classList.remove("active");
@@ -940,11 +1002,13 @@ async function openSchemPalette() {
       ? "Expand a signal's fan-in / fan-out…  (Esc to close)"
       : "Trace a signal in this scope…  (Esc to close)";
   paletteActive = 0;
+  paletteLimit = PICKER_PAGE_SIZE;
   await loadPaletteSignals(scope);
   input.focus();
 }
 
 function closeSchemPalette() {
+  window.clearTimeout(paletteFilterTimer);
   $("schem-palette").hidden = true;
 }
 
@@ -961,6 +1025,7 @@ async function loadPaletteSignals(scope: string) {
   }
   if (gen !== paletteGen) return; // superseded by a newer load
   paletteSigs = sigs;
+  paletteLimit = PICKER_PAGE_SIZE;
   renderPaletteList();
 }
 
@@ -1001,7 +1066,9 @@ function renderPaletteList() {
   // Already-pinned lanes (main's own pane) — a re-pick is a silent no-op, so mark it
   // rather than let it look broken (as the picker does).
   const shown = shownPaths(laneList());
-  paletteRows.forEach((s, i) => {
+  const count = Math.min(paletteRows.length, Math.max(paletteLimit, paletteActive + 1));
+  for (let i = 0; i < count; i++) {
+    const s = paletteRows[i];
     const row = document.createElement("div");
     row.className = "snode";
     row.id = `schem-opt-${i}`;
@@ -1033,7 +1100,20 @@ function renderPaletteList() {
     if (usable) row.onclick = () => void pickPaletteSignal(s.path);
     paletteRowEls.push(row);
     host.appendChild(row);
-  });
+  }
+  if (paletteRows.length > count) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "show-more";
+    const rem = paletteRows.length - count;
+    more.textContent = `Showing ${count} of ${paletteRows.length} — filter or show ${Math.min(PICKER_PAGE_SIZE, rem)} more…`;
+    more.onclick = (e) => {
+      e.stopPropagation();
+      paletteLimit = count + PICKER_PAGE_SIZE;
+      renderPaletteList();
+    };
+    host.appendChild(more);
+  }
   // Keep the keyboard-highlighted row visible as the user arrows through a long list.
   paletteRowEls[paletteActive]?.scrollIntoView({ block: "nearest" });
 }
@@ -3814,6 +3894,16 @@ async function showInSource(resp: ProbeResponse) {
 
 // One source pane (RTL "Source" or "C/C++ source"): its host element id and where to
 // note the file it shows. Both render the same line-list; only the target differs (#159).
+interface VirtualSourceState {
+  cached: CachedSource;
+  tokens: RenderToken[][];
+  start: number;
+  end: number;
+  hlStart: number;
+  hlEnd: number;
+  rafId: number | null;
+}
+
 interface SourcePane {
   hostId: string;
   /** Whether to overlay model-driven name coloring (#225). The C/C++ pane is lexical
@@ -3822,6 +3912,10 @@ interface SourcePane {
   setFile: (file: number | null) => void;
   /** What its lines were built from, if it has any. */
   drawn?: { text: CachedSource; names?: NameRefDto[] };
+  /** Active virtual-scroller state for large files (> SOURCE_VIRTUAL_THRESHOLD lines, #427). */
+  virtual?: VirtualSourceState;
+  /** Whether the scroll listener has been installed on this pane's host. */
+  scrollWired?: boolean;
   /** Counts renders: the last one asked for wins, whichever file is read first (#337). */
   gen: number;
 }
@@ -3851,12 +3945,12 @@ async function renderSourceInto(
 ): Promise<boolean> {
   const gen = designGen;
   const paneGen = ++pane.gen;
-  let cached = state.source.get(file);
+  let cached = getCachedSource(file);
   if (!cached) {
     const text = await api.sourceText(file);
     if (gen !== designGen) return false;
     cached = { lines: splitLines(text) };
-    state.source.set(file, cached);
+    putCachedSource(file, cached);
   }
   // Semantic name spans (#225), fetched once per file. Only the RTL pane asks: the C
   // pane is lexical-only (no name refs exist for it). Empty for a model built without
@@ -3868,6 +3962,89 @@ async function renderSourceInto(
   if (paneGen !== pane.gen) return false; // overtaken by a newer render
   drawSource(pane, cached, file, line, endLine);
   return true;
+}
+
+function resolveLineTokens(
+  cached: CachedSource,
+  lang: string | null | undefined,
+  names: NameRefDto[] | undefined,
+): RenderToken[][] {
+  const lexed = (cached.lexed ??= tokenizeLineList(cached.lines, lang));
+  if (!names?.length) return lexed;
+  if (cached.colored && cached.coloredFor === names) return cached.colored;
+  const colored = applyNameRefs(lexed, names);
+  cached.colored = colored;
+  cached.coloredFor = names;
+  return colored;
+}
+
+function buildLineElement(
+  i: number,
+  text: string,
+  toks: RenderToken[] | undefined,
+  hl: boolean,
+): HTMLDivElement {
+  const div = document.createElement("div");
+  div.className = hl ? "line hl" : "line";
+  div.dataset.lineIndex = String(i);
+  div.innerHTML = `<span class="ln">${i + 1}</span>`;
+  if (toks && toks.length) {
+    for (const t of toks) {
+      if (t.cls === "plain") {
+        div.appendChild(document.createTextNode(t.text));
+      } else {
+        const s = document.createElement("span");
+        s.className = "tok-" + t.cls;
+        s.textContent = t.text; // textContent, never innerHTML — source text is untrusted
+        div.appendChild(s);
+      }
+    }
+  } else {
+    div.appendChild(document.createTextNode(text));
+  }
+  return div;
+}
+
+function ensureSourceScrollListener(pane: SourcePane, host: HTMLElement) {
+  if (pane.scrollWired) return;
+  pane.scrollWired = true;
+  host.addEventListener("scroll", () => {
+    const v = pane.virtual;
+    if (!v || v.rafId !== null) return;
+    v.rafId = requestAnimationFrame(() => {
+      v.rafId = null;
+      if (pane.virtual === v) renderVirtualWindow(pane, host);
+    });
+  });
+}
+
+function renderVirtualWindow(pane: SourcePane, host: HTMLElement, force = false) {
+  const v = pane.virtual;
+  if (!v) return;
+  const total = v.cached.lines.length;
+  const [start, end] = visibleLineRange(total, host.scrollTop, host.clientHeight);
+  if (!force && start === v.start && end === v.end) return;
+  v.start = start;
+  v.end = end;
+
+  const frag = document.createDocumentFragment();
+  const topSpacer = document.createElement("div");
+  topSpacer.className = "vspacer";
+  topSpacer.style.height = `${start * SOURCE_LINE_H}px`;
+  frag.appendChild(topSpacer);
+
+  for (let i = start; i < end; i++) {
+    const hl = i >= v.hlStart && i <= v.hlEnd;
+    frag.appendChild(buildLineElement(i, v.cached.lines[i], v.tokens[i], hl));
+  }
+
+  const bottomSpacer = document.createElement("div");
+  bottomSpacer.className = "vspacer";
+  bottomSpacer.style.height = `${(total - end) * SOURCE_LINE_H}px`;
+  frag.appendChild(bottomSpacer);
+
+  host.innerHTML = "";
+  host.appendChild(frag);
 }
 
 function drawSource(
@@ -3887,20 +4064,61 @@ function drawSource(
   // LF and CRLF checkouts — unlike a byte-offset lookup, which drifts when the
   // def_range offset basis (set at elaboration) differs from the on-disk source.
   const [hlStart, hlEnd] = highlightLineRange(line, endLine);
-
+  const host = $(pane.hostId);
   const names = pane.semantic && loadSemanticNames() ? cached.nameRefs : undefined;
+
+  // Large files (> SOURCE_VIRTUAL_THRESHOLD lines) render via the fixed-line-height
+  // virtual scroller (#427) so 50K-500K-line generated/HLS files keep DOM bounded.
+  if (cached.lines.length > SOURCE_VIRTUAL_THRESHOLD) {
+    ensureSourceScrollListener(pane, host);
+    const sameFile = pane.drawn?.text === cached && pane.drawn.names === names && !!pane.virtual;
+    if (!sameFile) {
+      const tokens = resolveLineTokens(cached, fileLangs.get(file), names);
+      pane.virtual = {
+        cached,
+        tokens,
+        start: -1,
+        end: -1,
+        hlStart,
+        hlEnd,
+        rafId: null,
+      };
+      pane.drawn = { text: cached, names };
+    } else if (pane.virtual) {
+      pane.virtual.hlStart = hlStart;
+      pane.virtual.hlEnd = hlEnd;
+    }
+    const v = pane.virtual!;
+    const viewH = host.clientHeight || 600;
+    const targetTop = Math.max(0, Math.round(hlStart * SOURCE_LINE_H - viewH / 2));
+    if (sameFile && hlStart >= v.start && hlEnd < v.end) {
+      highlightLines(host, hlStart, hlEnd);
+      host.querySelector(".hl")?.scrollIntoView({ block: "center" });
+    } else {
+      host.scrollTop = targetTop;
+      renderVirtualWindow(pane, host, !sameFile);
+      highlightLines(host, hlStart, hlEnd);
+    }
+    return;
+  }
+
+  // Small/medium files render directly with zero spacer overhead.
+  pane.virtual = undefined;
   if (pane.drawn?.text !== cached || pane.drawn.names !== names) {
-    drawLines($(pane.hostId), cached, fileLangs.get(file), names);
+    drawLines(host, cached, fileLangs.get(file), names);
     pane.drawn = { text: cached, names };
   }
-  highlightLines($(pane.hostId), hlStart, hlEnd);
-  $(pane.hostId).querySelector(".hl")?.scrollIntoView({ block: "center" });
+  highlightLines(host, hlStart, hlEnd);
+  host.querySelector(".hl")?.scrollIntoView({ block: "center" });
 }
 
 /** Move the highlight to the lines `start..=end`, counted from 0. */
 function highlightLines(host: HTMLElement, start: number, end: number) {
   host.querySelectorAll(".line.hl").forEach((el) => el.classList.remove("hl"));
-  for (let i = start; i <= end; i++) host.children[i]?.classList.add("hl");
+  for (const el of host.querySelectorAll<HTMLElement>(".line")) {
+    const idx = Number(el.dataset.lineIndex);
+    if (idx >= start && idx <= end) el.classList.add("hl");
+  }
 }
 
 // Building a large file's lines takes a second or more, so it is done only when a pane
@@ -3912,40 +4130,14 @@ function drawLines(
   names: NameRefDto[] | undefined,
 ) {
   const { lines } = cached;
-  // Lexical syntax highlighting (#223). Tokenized from the same cached lines, so
-  // `lineTokens[i]` lines up with `lines[i]`. Each token renders as a bare text node
-  // (`plain`) or a themed `.tok-*` span; the concatenation is the original line, so
-  // `sourcePositionAt` still finds the column (via `lineColumn`).
-  // Semantic name coloring (#225) then splits `plain` tokens at the model's identifier
-  // spans — lexer authoritative for lexical classes, model for names. Skipped when the
-  // pane is lexical-only, the toggle is off, or the model carries no refs; the concat
-  // invariant `lineColumn` relies on holds either way (applyNameRefs preserves it).
-  const lexed = (cached.lexed ??= tokenizeLineList(lines, lang));
-  const lineTokens = names?.length ? applyNameRefs(lexed, names) : lexed;
+  const lineTokens = resolveLineTokens(cached, lang, names);
 
   host.innerHTML = "";
+  const frag = document.createDocumentFragment();
   lines.forEach((text, i) => {
-    const div = document.createElement("div");
-    div.className = "line";
-    div.dataset.lineIndex = String(i);
-    div.innerHTML = `<span class="ln">${i + 1}</span>`;
-    const toks = lineTokens[i];
-    if (toks && toks.length) {
-      for (const t of toks) {
-        if (t.cls === "plain") {
-          div.appendChild(document.createTextNode(t.text));
-        } else {
-          const s = document.createElement("span");
-          s.className = "tok-" + t.cls;
-          s.textContent = t.text; // textContent, never innerHTML — source text is untrusted
-          div.appendChild(s);
-        }
-      }
-    } else {
-      div.appendChild(document.createTextNode(text));
-    }
-    host.appendChild(div);
+    frag.appendChild(buildLineElement(i, text, lineTokens[i], false));
   });
+  host.appendChild(frag);
 }
 
 const RULER_H = 16;
@@ -4999,6 +5191,7 @@ function renderPicker(
   resp: ProbeResponse,
   onPick: (picked: ProbeResponse, ev: MouseEvent) => void = (r) =>
     void publish(crossProbeSelection(r, ["source"])),
+  limit = PICKER_PAGE_SIZE,
 ) {
   pickerOfMenu = false;
   const pick = $("picker");
@@ -5007,12 +5200,23 @@ function renderPicker(
     return;
   }
   pick.innerHTML = `<b>also matches (${resp.alternatives.length}):</b>`;
-  for (const alt of resp.alternatives) {
+  const count = Math.min(resp.alternatives.length, limit);
+  for (let i = 0; i < count; i++) {
+    const alt = resp.alternatives[i];
     const d = document.createElement("div");
     d.className = "alt";
     d.textContent = alt.path;
     d.onclick = (ev) => api.probeNode(alt.path, context()).then((r) => r && onPick(r, ev));
     pick.appendChild(d);
+  }
+  if (resp.alternatives.length > count) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "show-more";
+    const rem = resp.alternatives.length - count;
+    more.textContent = `Showing ${count} of ${resp.alternatives.length} — show ${Math.min(PICKER_PAGE_SIZE, rem)} more…`;
+    more.onclick = () => renderPicker(resp, onPick, count + PICKER_PAGE_SIZE);
+    pick.appendChild(more);
   }
   pick.style.display = "block";
 }
@@ -5441,7 +5645,7 @@ function initSettings() {
     saveSemanticNames(names.checked);
     // Drawn directly: a render would supersede a jump whose file is still being read.
     const v = state.sourceView;
-    const cached = v && state.source.get(v.file);
+    const cached = v && getCachedSource(v.file);
     if (cached) drawSource(RTL_PANE, cached, v.file, v.line, v.endLine);
   });
 }

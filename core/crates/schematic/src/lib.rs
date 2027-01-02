@@ -490,6 +490,21 @@ pub fn is_navigable_scope(design: &Design, id: NodeId) -> bool {
     }
 }
 
+/// Memoized [`is_navigable_scope`] (#427): caches every visited `GenBlock`'s
+/// design-content verdict in `memo` so walking wide or deeply nested logic-only
+/// generate subtrees (e.g. `hierarchy_tree`) stays linear instead of quadratic.
+pub fn is_navigable_scope_cached(
+    design: &Design,
+    id: NodeId,
+    memo: &mut std::collections::HashMap<NodeId, bool>,
+) -> bool {
+    match design.node(id).map(|n| n.kind()) {
+        Some(NodeKind::Instance) => true,
+        Some(NodeKind::GenBlock) => genblk_has_design_content_cached(design, id, memo),
+        _ => is_bare_interface(design, id),
+    }
+}
+
 /// Whether a `GenBlock` is a navigable design scope (#184). A generate block is a
 /// place in the design only if its subtree holds a real design object — an `Instance`
 /// or a bare `Interface`. A block that contains only logic (`comb`/`ff`/`assign`/nets,
@@ -514,6 +529,27 @@ fn genblk_has_design_content(design: &Design, id: NodeId) -> bool {
                 _ => is_bare_interface(design, c),
             })
     })
+}
+
+fn genblk_has_design_content_cached(
+    design: &Design,
+    id: NodeId,
+    memo: &mut std::collections::HashMap<NodeId, bool>,
+) -> bool {
+    if let Some(&v) = memo.get(&id) {
+        return v;
+    }
+    let has = design.node(id).is_some_and(|n| {
+        n.children()
+            .iter()
+            .any(|c| match design.node(c).map(|k| k.kind()) {
+                Some(NodeKind::Instance) => true,
+                Some(NodeKind::GenBlock) => genblk_has_design_content_cached(design, c, memo),
+                _ => is_bare_interface(design, c),
+            })
+    });
+    memo.insert(id, has);
+    has
 }
 
 /// The box (from `boxes`) that `node` lives in — its nearest ancestor that is a

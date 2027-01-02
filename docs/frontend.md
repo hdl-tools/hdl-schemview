@@ -489,9 +489,15 @@ background, so the user can act in between and answers can arrive out of order:
 - `SourcePane.gen` and `sourceJump` drop a source render or jump when a newer one was asked
   for while its file was being read.
 
-**A file's lines are built once.** `SourcePane.drawn` says which `state.source` entry and name
-spans the pane shows. A jump within that file only moves the highlight (#359).
-`resetDesignState` clears it, because file numbers are reused.
+**Virtualized source rendering & bounded file cache (#359, #427).** `state.source` is a
+bounded 16-entry LRU cache (matching Rust's `SourceCache`), cleared by `resetDesignState`.
+Files with `<= 400` lines (`SOURCE_VIRTUAL_THRESHOLD`) build their lines once (`SourcePane.drawn`)
+so jumps within the file only move `.hl`. Files larger than 400 lines render via a
+fixed-line-height (`SOURCE_LINE_H = 18px`) virtual scroller (`visibleLineRange`,
+`SOURCE_OVERSCAN = 40`), mounting only the visible viewport + overscan between top/bottom
+`.vspacer` divs and re-windowing on scroll via `requestAnimationFrame`. Every `.line` keeps
+its exact `dataset.lineIndex`, `.ln` gutter, and token DOM nodes so `sourcePositionAt` /
+`lineColumn` resolve clicks identically.
 
 **Highlighting is by line number, not byte offset.** `SourceLoc` carries `line` and
 `end_line`, and `highlightLineRange` lights `line..=end_line`, so Show-in-source lands on
@@ -505,7 +511,7 @@ every platform and the working tree matches.
 list of C/C++ language tags and is **reused by `syntax.ts`'s `grammarFor`**, so the pane a
 file renders in and the grammar it lexes with cannot disagree.
 
-## Trees
+## Trees & pickers
 
 `tree.ts` is **the only DOM outside `main.ts` and `source.ts`**. It exports pure
 `scopeFrames` (breadcrumb frames from a scope path) plus
@@ -513,8 +519,15 @@ file renders in and the grammar it lexes with cannot disagree.
 the factory behind both the window's `#hierarchy` tree and every waveform pane's picker
 tree.
 
-- `treeItems` is closed over **per instance**, so two trees coexist in one document. A
-  module-level map let one tree's `init` orphan the other's rows and steal its highlight.
+- `treeItems` is closed over **per instance** and paired with `activeEl` for $O(1)$
+  `highlight()` (#427), so two trees coexist without fighting over selection or linearly
+  scanning all rendered rows.
+- Collapsing a node **detaches** its child DOM subtree and unregisters descendant rows while
+  caching the fetched `TreeNode[]` so re-expanding rebuilds DOM without re-fetching (#427).
+- Wide sibling lists (`> TREE_PAGE_SIZE = 200`) render an explicit `"Show more…"` row, as do
+  large signal lists in `#wave-picker-sigs`, `#schem-palette-list` (with 60 ms debounced
+  filtering above 500 signals and auto-expanding keyboard navigation), and `#picker`
+  (`PICKER_PAGE_SIZE = 200`, #427).
 - `fetchChildren` is **injected** rather than importing `api`, so the module stays
   transport-free and each tree names its own session.
 - Row CSS is `.tree`-scoped, not `#hierarchy`-scoped, so both trees are styled.

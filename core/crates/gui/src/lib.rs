@@ -19,13 +19,14 @@ pub mod startup;
 pub use harness::{harness_bin, harness_missing_message, HARNESS_ENV};
 use serde::{Deserialize, Serialize};
 pub use source::Source;
+use source::SourceCache;
 pub use startup::{StartupArgs, StartupError};
 use svxprobe_matcher::MatchOptions;
 pub use svxprobe_model::Dir;
 use svxprobe_model::{Design, EnumMember, NameRefView, NodeId, NodeKind, NodeView, Range};
 use svxprobe_schematic::{
-    is_navigable_scope, module_of, pin_width, scope_graph, scope_graph_lod, scope_graph_with,
-    trace_graph, TraceStep,
+    is_navigable_scope_cached, module_of, pin_width, scope_graph, scope_graph_lod,
+    scope_graph_with, trace_graph, TraceStep,
 };
 // Re-exported so the shell and tests name the projection + graph DTOs through the
 // session crate (the Tauri layer's single import surface), not the schematic crate.
@@ -373,17 +374,6 @@ fn is_signal_kind(k: NodeKind) -> bool {
     )
 }
 
-/// A structural scope the hierarchy tree shows — exactly the roots `scope_graph`
-/// accepts, so clicking any tree node yields a schematic. This is the schematic
-/// crate's `is_navigable_scope` verbatim (Instances, *navigable* generate blocks, and
-/// drillable bare interface bundles), reused rather than re-derived so the tree and
-/// the schematic can never disagree on what is navigable. In particular a generate
-/// block that holds only logic is not a scope (#184): its contents render dissolved
-/// into the enclosing module, so a row for it would be a redundant, dead click.
-fn is_tree_scope(design: &Design, id: NodeId) -> bool {
-    is_navigable_scope(design, id)
-}
-
 /// A generate-for's array container: a named `GenBlock` (`g_lane`) whose
 /// children are the unnamed per-iteration `GenBlock`s (`g_lane[0]`, …). The
 /// tree hoists these one level (#107) — iterations show, the container
@@ -404,21 +394,58 @@ fn is_gen_array_container(design: &Design, id: NodeId) -> bool {
 
 /// The tree children of a scope: its structural-scope children, with each
 /// generate-array container replaced by its iteration scopes.
-fn tree_children(design: &Design, node: NodeView<'_>) -> Vec<NodeId> {
+fn tree_children(
+    design: &Design,
+    node: NodeView<'_>,
+    memo: &mut HashMap<NodeId, bool>,
+) -> Vec<NodeId> {
     let mut out = Vec::new();
     for c in node.children().iter() {
-        if !is_tree_scope(design, c) {
+        if !is_navigable_scope_cached(design, c, memo) {
             continue;
         }
         if is_gen_array_container(design, c) {
             if let Some(cn) = design.node(c) {
-                out.extend(cn.children().iter().filter(|&g| is_tree_scope(design, g)));
+                out.extend(
+                    cn.children()
+                        .iter()
+                        .filter(|&g| is_navigable_scope_cached(design, g, memo)),
+                );
             }
         } else {
             out.push(c);
         }
     }
     out
+}
+
+/// Short-circuiting check for whether `node` has at least one tree child (#427):
+/// avoids allocating a `Vec` and checking all siblings when `depth == 0` only
+/// needs `expandable: bool`.
+fn has_tree_children(
+    design: &Design,
+    node: NodeView<'_>,
+    memo: &mut HashMap<NodeId, bool>,
+) -> bool {
+    for c in node.children().iter() {
+        if !is_navigable_scope_cached(design, c, memo) {
+            continue;
+        }
+        if is_gen_array_container(design, c) {
+            if let Some(cn) = design.node(c) {
+                if cn
+                    .children()
+                    .iter()
+                    .any(|g| is_navigable_scope_cached(design, g, memo))
+                {
+                    return true;
+                }
+            }
+        } else {
+            return true;
+        }
+    }
+    false
 }
 
 /// Choose the on-disk path for a model source file. An absolute path is used as-is;
@@ -555,8 +582,10 @@ pub struct Session {
     timescale: Option<TraceTimescale>,
     /// Immutable trace end time snapshot from `wave`, read lock-free (#423).
     max_time: u64,
-    /// The design's source files by id, each with its text once that has been shown.
-    sources: Arc<HashMap<u32, Arc<Source>>>,
+    /// Lazy, bounded-LRU cache of opened source files (#427).
+    sources: Arc<SourceCache>,
+    /// Memoized `GenBlock` navigability verdicts shared across tree queries (#427).
+    navigable_cache: Arc<Mutex<HashMap<NodeId, bool>>>,
     /// The model file the design was ingested from — `None` when it was elaborated
     /// in-memory (no on-disk path, so no wave_index cache key). Kept, with `opts`,
     /// so [`load_trace`](Self::load_trace) can re-match a new trace against this
@@ -658,15 +687,15 @@ impl Session {
             }
             (Some(wave), None) => CrossProbe::build(design, wave, &opts),
         };
-        let source = |path: &str| Arc::new(Source::new(src_root.as_ref(), path));
-        let files = cross.design().files();
-        let sources = Arc::new(files.map(|f| (f.id, source(f.path))).collect());
+        let sources = Arc::new(SourceCache::new(src_root.as_ref()));
+        let navigable_cache = Arc::new(Mutex::new(HashMap::new()));
         Ok(Self {
             cross,
             wave: wave.map(|w| Arc::new(Mutex::new(w))),
             timescale,
             max_time,
             sources,
+            navigable_cache,
             model: model.map(PathBuf::from),
             opts,
             origin,
@@ -725,6 +754,7 @@ impl Session {
             timescale: trace.timescale,
             max_time: trace.max_time,
             sources: Arc::clone(&self.sources),
+            navigable_cache: Arc::clone(&self.navigable_cache),
             model: self.model.clone(),
             opts: self.opts.clone(),
             origin: self.origin.clone(),
@@ -750,6 +780,7 @@ impl Session {
                 timescale: self.timescale.clone(),
                 max_time: self.max_time,
                 sources: Arc::clone(&self.sources),
+                navigable_cache: Arc::clone(&self.navigable_cache),
                 model: self.model.clone(),
                 opts: self.opts.clone(),
                 origin: self.origin.clone(),
@@ -763,6 +794,7 @@ impl Session {
                 timescale: None,
                 max_time: 0,
                 sources: Arc::clone(&self.sources),
+                navigable_cache: Arc::clone(&self.navigable_cache),
                 model: self.model.clone(),
                 opts: self.opts.clone(),
                 origin: self.origin.clone(),
@@ -817,12 +849,16 @@ impl Session {
     /// `scope` names no structural node.
     pub fn hierarchy_tree(&self, scope: &str, depth: usize) -> Option<TreeNode> {
         let design = self.cross.design();
+        let mut memo = self
+            .navigable_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let root = design
             .nodes_at_path(scope)
             .iter()
             .copied()
-            .find(|&id| is_tree_scope(design, id))?;
-        self.tree_node(root, depth)
+            .find(|&id| is_navigable_scope_cached(design, id, &mut memo))?;
+        self.tree_node(root, depth, &mut memo)
     }
 
     /// The signals declared directly inside `scope` (#171) — the rows of a waveform
@@ -842,12 +878,18 @@ impl Session {
     /// entirely — recursing would list a neighbour's signals here.
     pub fn scope_signals(&self, scope: &str) -> Option<Vec<SignalEntry>> {
         let design = self.cross.design();
-        let roots: Vec<NodeId> = design
-            .nodes_at_path(scope)
-            .iter()
-            .copied()
-            .filter(|&id| is_tree_scope(design, id))
-            .collect();
+        let roots: Vec<NodeId> = {
+            let mut memo = self
+                .navigable_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            design
+                .nodes_at_path(scope)
+                .iter()
+                .copied()
+                .filter(|&id| is_navigable_scope_cached(design, id, &mut memo))
+                .collect()
+        };
         if roots.is_empty() {
             return None;
         }
@@ -876,41 +918,48 @@ impl Session {
         Some(out)
     }
 
-    /// One picker row, answered by the cross-probe itself rather than read off the
-    /// child node: `from_node_path` picks the equivalence set's representative
-    /// (`best_kind` — the backing `Var` over its `Port`) and `to_wave` answers the
-    /// trace question across the *whole* set. Asking the child directly would report
-    /// `in_trace: false` for a dual-node `Port` whose `Var` is the matched node — a
-    /// row that contradicts its own click.
+    /// One picker row, answered directly from `CrossProbe::signal_summary` (#427):
+    /// picks the equivalence set's `best_kind` representative (backing `Var` over
+    /// `Port`) and checks `WaveIndex` across the full equivalence set — identical to
+    /// `probe_node` without allocating a `BTreeMap`/`Selection` per signal.
     fn signal_entry(&self, path: &str) -> Option<SignalEntry> {
-        let r = self.cross.from_node_path(path)?;
+        let (anchor, in_trace) = self.cross.signal_summary(path)?;
         let design = self.cross.design();
-        let n = design.node(r.selection.anchor)?;
+        let n = design.node(anchor)?;
         Some(SignalEntry {
             path: n.path().to_string(),
             name: n.name().to_string(),
             kind: n.kind(),
             width: pin_width(design, n),
-            in_trace: matches!(self.cross.to_wave(&r.selection), WaveTarget::Linked { .. }),
+            in_trace,
         })
     }
 
-    fn tree_node(&self, id: NodeId, depth: usize) -> Option<TreeNode> {
+    fn tree_node(
+        &self,
+        id: NodeId,
+        depth: usize,
+        memo: &mut HashMap<NodeId, bool>,
+    ) -> Option<TreeNode> {
         let design = self.cross.design();
         let n = design.node(id)?;
-        let kids = tree_children(design, n);
-        let children = if depth > 0 {
-            kids.iter()
-                .filter_map(|&c| self.tree_node(c, depth - 1))
-                .collect()
+        let (expandable, children) = if depth > 0 {
+            let kids = tree_children(design, n, memo);
+            let exp = !kids.is_empty();
+            let ch = kids
+                .iter()
+                .filter_map(|&c| self.tree_node(c, depth - 1, memo))
+                .collect();
+            (exp, ch)
         } else {
-            Vec::new()
+            // Short-circuit on the first navigable child when only `expandable` is needed (#427).
+            (has_tree_children(design, n, memo), Vec::new())
         };
         Some(TreeNode {
             label: n.path().rsplit('.').next().unwrap_or(n.path()).to_string(),
             path: n.path().to_string(),
             module: module_of(design, n),
-            expandable: !kids.is_empty(),
+            expandable,
             children,
         })
     }
@@ -960,12 +1009,10 @@ impl Session {
         self.source(file)?.read()
     }
 
-    /// The source file `file`, for reading it without the session.
+    /// The source file `file`, lazily retrieved from the bounded-LRU cache (#427)
+    /// so callers can read it outside any session lock.
     pub fn source(&self, file: u32) -> Result<Arc<Source>> {
-        self.sources
-            .get(&file)
-            .cloned()
-            .with_context(|| format!("unknown file id {file}"))
+        self.sources.get_or_create(self.cross.design(), file)
     }
 
     /// Every source file in the loaded design, with its language (#159). The frontend
@@ -1347,5 +1394,54 @@ mod tests {
         drop(wave_guard);
         let vals = session.signal_values(sig_ref).expect("signal_values");
         assert!(!vals.times.is_empty());
+    }
+
+    #[test]
+    fn scope_signals_matches_probe_node_and_source_cache_is_lazy_lru() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let fx = root.join("fixtures/picorv32_soc");
+        let session = super::Session::load(
+            fx.join("golden/hierarchy.json").to_str().unwrap(),
+            fx.join("traces/picorv32_soc.fst").to_str().unwrap(),
+            vec!["TOP".into(), "tb".into(), "soc_pkg".into()],
+            &root,
+        )
+        .expect("load fixture");
+
+        // SourceCache starts empty (zero eager Arc<Source> allocations at load time).
+        assert_eq!(session.sources.len(), 0);
+
+        // Verify direct signal_summary matches full probe_node on every signal of top + core.
+        for scope in ["picorv32_soc", "picorv32_soc.g_lane[0].core"] {
+            let sigs = session.scope_signals(scope).expect("scope_signals");
+            assert!(!sigs.is_empty(), "{scope} must have signals");
+            for s in sigs {
+                let p = session.probe_node(&s.path, None).expect("probe_node");
+                assert_eq!(s.path, p.anchor.path);
+                assert_eq!(format!("{:?}", s.kind), p.anchor.kind);
+                assert_eq!(s.in_trace, p.wave.in_trace);
+            }
+        }
+
+        // Verify bounded LRU eviction on SourceCache with cap = 2.
+        let files = session.source_files();
+        assert!(files.len() >= 3, "fixture has >= 3 source files");
+        let cache = super::SourceCache::with_capacity(&root, 2);
+        let design = session.cross.design();
+        let s0 = cache.get_or_create(design, files[0].id).unwrap();
+        let s1 = cache.get_or_create(design, files[1].id).unwrap();
+        assert_eq!(cache.len(), 2);
+        // Touch files[0] so files[1] becomes LRU.
+        let s0_again = cache.get_or_create(design, files[0].id).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&s0, &s0_again));
+        // Inserting files[2] evicts files[1], keeping files[0] resident.
+        let _s2 = cache.get_or_create(design, files[2].id).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(
+            &s0,
+            &cache.get_or_create(design, files[0].id).unwrap()
+        ));
+        let s1_reloaded = cache.get_or_create(design, files[1].id).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&s1, &s1_reloaded));
     }
 }

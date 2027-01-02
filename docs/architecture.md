@@ -274,8 +274,10 @@ via `nodes_at_path`, #422).
   side and gets it right.
 - `join_signal` (drivers × loads with `(min,max)` pin-pair dedup) backs both views, so
   they cannot drift on what counts as a connection.
-- `is_navigable_scope` is the single scope-root predicate, `pub` and reused verbatim by
-  `gui::is_tree_scope`, so the tree prunes exactly the blocks the schematic won't open.
+- `is_navigable_scope` / `is_navigable_scope_cached` are the single scope-root predicates,
+  `pub` and reused verbatim by `gui` (with a session-shared `GenBlock` memo and
+  short-circuiting `has_tree_children` at `depth == 0`, #427), so the tree prunes exactly
+  the blocks the schematic won't open without re-walking logic-only generate subtrees.
   `is_bare_interface`, `module_of` and `pin_width` are `pub` for the same reason — the tree
   names modules, and the signal picker annotates rows, by the rules the schematic uses.
 
@@ -284,23 +286,25 @@ via `nodes_at_path`, #422).
 `Session` logic plus the serializable DTOs. **No UI toolkit**, so it is CI-testable.
 
 - `scope_signals` / `SignalEntry` back the waveform panes' signal picker: the signals
-  declared directly inside a scope, deduped by canonical path and answered *through* the
-  cross-probe so a row's `kind`/`width`/`in_trace` cannot contradict the `probe_node` a
-  click makes. It unions **every** structural node at the path — one path can carry
-  several `GenBlock`s.
+  declared directly inside a scope, deduped by canonical path and answered via
+  `CrossProbe::signal_summary` (#427 — direct `best_kind` + `WaveIndex` lookup matching
+  `probe_node` without per-signal `BTreeMap`/`Selection` allocations). It unions **every**
+  structural node at the path — one path can carry several `GenBlock`s.
 - `trace_graph` / `TraceStepReq` resolve each step's canonical path to a `NodeId`,
   default `depth` to one hop, clamp it to `limits.depth`, and **error** on a path that
   names no node rather than returning a quietly smaller graph.
-- **Slow work without the session.** `Session::trace_loader` and `Session::source`
-  hand out what is needed to open a trace or read a source file, so the shell can do that
-  without holding the session. `source_text` refuses anything that is not a regular file,
-  and checks before opening it: opening a named pipe would wait forever.
+- **Slow work without the session & bounded source cache (#427).** `Session::trace_loader`
+  and `Session::source` hand out what is needed to open a trace or read a source file, so
+  the shell can do that without holding the session. `Session.sources` is a lazy,
+  16-entry LRU `SourceCache` (zero eager `Arc<Source>` allocations at load time on 10K+
+  file designs, bounding resident file bytes). `source_text` refuses anything that is not
+  a regular file, and checks before opening it: opening a named pipe would wait forever.
 - **Places in a source (`source.rs`).** The model counts bytes; a browser counts UTF-16
   units of the text it was given, in which U+FFFD stands for whatever is not UTF-8. Only
   the file's bytes tell how the two relate, so the backend converts: a clicked line and
   column to a byte offset (`probe_source`), and the model's byte columns to columns of the
-  text (`name_refs`). It converts against the bytes that `source_text` read and keeps them
-  until the next load, so a click means what the pane shows even if the file was edited
+  text (`name_refs`). It converts against the bytes that `source_text` read and retains
+  them in the LRU cache, so a click means what the pane shows even if the file was edited
   since. Lines end where slang ends them: at CRLF, LFCR, LF and CR, but not at a form feed
   or U+2028.
 - **Elaboration.** The harness spawn is one private `harness_command` behind two output

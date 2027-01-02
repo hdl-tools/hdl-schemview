@@ -3027,3 +3027,111 @@ describe("dense-scope LoD and layout cache (#425)", () => {
   });
 });
 
+describe("virtualized source pane, bounded file cache, and paginated pickers (#427)", () => {
+  it("virtualizes large source files while preserving exact highlight and click line/col", async () => {
+    const lines = Array.from({ length: 2000 }, (_, i) => `  wire sig_${i} = a_${i} & b_${i};`);
+    api.sourceText.mockResolvedValueOnce(lines.join("\n"));
+    api.nameRefs.mockResolvedValueOnce([]);
+    const p = {
+      ...probe(0),
+      source: { file: 0, path: "big.sv", line: 1500, end_line: 1500, col: 1, offset: 0, end_offset: 1 },
+    } as unknown as ProbeResponse;
+    await bus.publish(bus.crossProbeSelection(p, ["source"]));
+    await vi.waitFor(() => expect($("source").querySelector(".line.hl")).not.toBeNull());
+
+    // Bounded DOM: far fewer than 2,000 .line divs are mounted.
+    const rendered = $("source").querySelectorAll<HTMLElement>(".line");
+    expect(rendered.length).toBeGreaterThan(20);
+    expect(rendered.length).toBeLessThan(200);
+    const hl = $("source").querySelector<HTMLElement>(".line.hl")!;
+    expect(hl.dataset.lineIndex).toBe("1499");
+    expect(hl.textContent).toContain("sig_1499");
+
+    // Clicking inside a token of virtualized line 1500 sends exact 1-based line & col to probeSource.
+    const textNode = [...hl.childNodes].find((n) => n.nodeType === Node.TEXT_NODE && n.textContent?.includes("sig_1499"))!;
+    const offsetInNode = textNode.textContent!.indexOf("sig_1499");
+    const doc = document as unknown as {
+      caretRangeFromPoint?: (x: number, y: number) => { startContainer: Node; startOffset: number };
+    };
+    const origCaret = doc.caretRangeFromPoint;
+    doc.caretRangeFromPoint = () => ({ startContainer: textNode, startOffset: offsetInNode });
+    api.probeSource.mockResolvedValueOnce(null);
+    try {
+      hl.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 }));
+      await vi.waitFor(() => expect(api.probeSource).toHaveBeenCalled());
+      const [fileArg, lineArg, colArg] = api.probeSource.mock.lastCall!;
+      expect(fileArg).toBe(0);
+      expect(lineArg).toBe(1500);
+      // "  wire sig_1499..." -> "sig_1499" starts at 0-based index 7 -> 1-based column 8.
+      expect(colArg).toBe(8);
+    } finally {
+      doc.caretRangeFromPoint = origCaret;
+    }
+  });
+
+  it("evicts old files from the 16-entry JS LRU source cache", async () => {
+    api.sourceText.mockImplementation(async (f: number) => `module m_${f}; endmodule`);
+    api.nameRefs.mockResolvedValue([]);
+    for (let f = 0; f < 17; f++) {
+      const p = {
+        ...probe(f),
+        source: { file: f, path: `f${f}.sv`, line: 1, end_line: 1, col: 1, offset: 0, end_offset: 1 },
+      } as unknown as ProbeResponse;
+      await bus.publish(bus.crossProbeSelection(p, ["source"]));
+      await vi.waitFor(() => expect($("source").textContent).toContain(`m_${f}`));
+    }
+    expect(api.sourceText).toHaveBeenCalledTimes(17);
+
+    // File 16 is MRU -> cache hit (no new sourceText call).
+    const hit16 = {
+      ...probe(16),
+      source: { file: 16, path: "f16.sv", line: 1, end_line: 1, col: 1, offset: 0, end_offset: 1 },
+    } as unknown as ProbeResponse;
+    await bus.publish(bus.crossProbeSelection(hit16, ["source"]));
+    await flush();
+    expect(api.sourceText).toHaveBeenCalledTimes(17);
+
+    // File 0 was evicted -> cache miss (fetches again).
+    const miss0 = {
+      ...probe(0),
+      source: { file: 0, path: "f0.sv", line: 1, end_line: 1, col: 1, offset: 0, end_offset: 1 },
+    } as unknown as ProbeResponse;
+    await bus.publish(bus.crossProbeSelection(miss0, ["source"]));
+    await vi.waitFor(() => expect(api.sourceText).toHaveBeenCalledTimes(18));
+  });
+
+  it("paginates wide signal pickers and ambiguous-source pickers with explicit Show-more rows", async () => {
+    const manySigs = Array.from({ length: 260 }, (_, i) => ({
+      path: `top.sig_${i}`,
+      name: `sig_${i}`,
+      kind: "Var" as const,
+      in_trace: true,
+    }));
+    api.scopeSignals.mockResolvedValue(manySigs);
+    await load();
+
+    // Waveform signal picker renders 200 rows + Show-more button.
+    expect($("wave-picker-sigs").querySelectorAll(".snode")).toHaveLength(200);
+    const sigMore = $("wave-picker-sigs").querySelector<HTMLButtonElement>(".show-more")!;
+    expect(sigMore).not.toBeNull();
+    sigMore.click();
+    expect($("wave-picker-sigs").querySelectorAll(".snode")).toHaveLength(260);
+
+    // Schematic palette paginates too (activate schematic tab so bare `a` hotkey opens it).
+    document.querySelector<HTMLElement>('.tab[data-panel="schematic-pane"]')!.click();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    await vi.waitFor(() => expect($("schem-palette-list").querySelectorAll(".snode")).toHaveLength(200));
+    $("schem-palette-list").querySelector<HTMLButtonElement>(".show-more")!.click();
+    expect($("schem-palette-list").querySelectorAll(".snode")).toHaveLength(260);
+
+    // Ambiguous-source picker paginates alternatives too.
+    const alts = Array.from({ length: 250 }, (_, i) => ({ id: i + 1, path: `top.g[${i}].x`, kind: "Var" }));
+    const ambig = { ...probe(0), alternatives: alts } as unknown as ProbeResponse;
+    await bus.publish(bus.crossProbeSelection(ambig, ["source"]));
+    await vi.waitFor(() => expect($("picker").querySelectorAll(".alt")).toHaveLength(200));
+    $("picker").querySelector<HTMLButtonElement>(".show-more")!.click();
+    expect($("picker").querySelectorAll(".alt")).toHaveLength(250);
+  });
+});
+
+
