@@ -705,6 +705,60 @@ fn run_scope_dense(args: &ScenarioArgs) -> Result<String, String> {
         .unwrap_or_else(|| derive_handles(&design).hot_net);
 
     let t0 = Instant::now();
+    let g_struct_lod = svxprobe_schematic::scope_graph_lod(
+        &design,
+        &struct_scope,
+        svxprobe_schematic::Projection::ProcessLevel,
+        &svxprobe_schematic::ScopeLod::default(),
+    )
+    .ok_or_else(|| format!("dense structural scope '{struct_scope}' LoD returned None"))?;
+    let struct_lod_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let struct_lod_json_kb = serde_json::to_vec(&g_struct_lod)
+        .map(|v| v.len() as f64 / 1e3)
+        .unwrap_or(0.0);
+
+    // Also measure generate-array folding when a `u_tiles` / GenBlock-heavy scope exists.
+    let tiles_scope = design
+        .nodes()
+        .find(|n| n.kind() == NodeKind::Instance && n.name() == "u_tiles")
+        .map(|n| n.path().to_string());
+    let (tiles_raw_nodes, tiles_raw_edges, tiles_lod_nodes, tiles_lod_edges) =
+        if let Some(ref tp) = tiles_scope {
+            let raw = svxprobe_schematic::scope_graph_with(
+                &design,
+                tp,
+                svxprobe_schematic::Projection::ProcessLevel,
+            );
+            let lod = svxprobe_schematic::scope_graph_lod(
+                &design,
+                tp,
+                svxprobe_schematic::Projection::ProcessLevel,
+                &svxprobe_schematic::ScopeLod::default(),
+            );
+            (
+                raw.as_ref().map_or(0, |g| g.nodes.len()),
+                raw.as_ref().map_or(0, |g| g.edges.len()),
+                lod.as_ref().map_or(0, |g| g.nodes.len()),
+                lod.as_ref().map_or(0, |g| g.edges.len()),
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+
+    let t0 = Instant::now();
+    let g_gate_lod = svxprobe_schematic::scope_graph_lod(
+        &design,
+        &leaf_scope,
+        svxprobe_schematic::Projection::GateLevel,
+        &svxprobe_schematic::ScopeLod::default(),
+    )
+    .ok_or_else(|| format!("dense gate scope '{leaf_scope}' LoD returned None"))?;
+    let leaf_gate_lod_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let leaf_gate_lod_json_kb = serde_json::to_vec(&g_gate_lod)
+        .map(|v| v.len() as f64 / 1e3)
+        .unwrap_or(0.0);
+
+    let t0 = Instant::now();
     let gate_trace = svxprobe_schematic::cone_with(
         &design,
         seed,
@@ -721,6 +775,14 @@ fn run_scope_dense(args: &ScenarioArgs) -> Result<String, String> {
         .int("struct_nodes", g_struct.nodes.len() as u64)
         .int("struct_edges", g_struct.edges.len() as u64)
         .num("struct_json_kb", struct_json_kb)
+        .num("struct_lod_ms", struct_lod_ms)
+        .int("struct_lod_nodes", g_struct_lod.nodes.len() as u64)
+        .int("struct_lod_edges", g_struct_lod.edges.len() as u64)
+        .num("struct_lod_json_kb", struct_lod_json_kb)
+        .int("tiles_raw_nodes", tiles_raw_nodes as u64)
+        .int("tiles_raw_edges", tiles_raw_edges as u64)
+        .int("tiles_lod_nodes", tiles_lod_nodes as u64)
+        .int("tiles_lod_edges", tiles_lod_edges as u64)
         .str("leaf_scope", &leaf_scope)
         .num("leaf_proc_ms", leaf_proc_ms)
         .int("leaf_proc_nodes", g_proc.nodes.len() as u64)
@@ -728,6 +790,10 @@ fn run_scope_dense(args: &ScenarioArgs) -> Result<String, String> {
         .int("leaf_gate_nodes", g_gate.nodes.len() as u64)
         .int("leaf_gate_edges", g_gate.edges.len() as u64)
         .num("leaf_gate_json_kb", leaf_gate_json_kb)
+        .num("leaf_gate_lod_ms", leaf_gate_lod_ms)
+        .int("leaf_gate_lod_nodes", g_gate_lod.nodes.len() as u64)
+        .int("leaf_gate_lod_edges", g_gate_lod.edges.len() as u64)
+        .num("leaf_gate_lod_json_kb", leaf_gate_lod_json_kb)
         .num("gate_trace_ms", gate_trace_ms)
         .int("gate_trace_nodes", gate_trace.nodes.len() as u64)
         .int("gate_trace_truncated", u64::from(gate_trace.truncated));

@@ -192,7 +192,8 @@ The layout-agnostic graph extractor. Four entry points, all returning a
 
 | Entry point | Produces |
 | --- | --- |
-| `scope_graph(_with)` | One scope's boxes and wires — the hierarchy view |
+| `scope_graph(_with)` | One scope's boxes and wires — the hierarchy view (uncapped) |
+| `scope_graph_lod` | Hierarchy view with explicit, reversible level-of-detail compression (`ScopeLod`, #425) |
 | `expand(_with)` | A box drilled open |
 | `cone` | The legacy uncapped fan-in/out cone |
 | `cone_with` / `trace_graph` | The capped, incremental trace view |
@@ -204,6 +205,17 @@ and its output are unchanged. Under `GateLevel`, `child_boxes` dissolves each
 combinational block into flat gate/mux children; `Ff`/`Memory`/instances stay opaque at
 both levels. A model with no gate primitives renders identically either way, and the
 harness must be run with `--gate-level` to emit them at all.
+
+**Scope-level LoD (#425).** `scope_graph_lod(design, scope, projection, &ScopeLod)` keeps
+dense scopes navigable without silently hiding hierarchy: nets with `>= global_fanout`
+(default 16) in-scope wires become explicit local named port stubs (`SchPort.stub`) while
+retaining canonical `path` for cross-probing; generate-for arrays with `>= array_fold`
+(default 8) iterations fold into one expandable array box (`arrayCount`); and `GateLevel`
+scopes exceeding `gate_budget` (default 400) keep large `Comb`/`Assign`/`Latch` blocks at
+process level with `gateCount` and click-to-expand. Every compression is reported on
+`SchematicGraph` (`stubbedNets`, `foldedArrays`, `collapsedBlocks`) and reversible via
+`ScopeLod.expanded_*` or setting a threshold to `0`. `ScopeLod::off()` is byte-identical
+to bare `scope_graph_with`.
 
 **Trace mode** ([ADR 0010](decisions/0010-schematic-trace-mode.md)).
 `trace_graph(design, &[TraceStep], limits, projection)` walks an ordered list of expansion
@@ -381,7 +393,7 @@ to the `main` / `waveform` / `waveform-*` / `schematic` / `schematic-*` labels.
 | `fork_session` | `fromSessionId?, sessionId, trace?, origin?` | `Loaded \| null` — shares `Arc<Design>` (+ trace when matching); `null` if source missing/mismatched |
 | `load_trace` | `trace` | `()` — swaps the trace, reusing the ingested design |
 | `unload_design` | — | `()` — drops the session and cleans up its idle `AppState` slot; idempotent |
-| `scope_graph` | `scope, projection?` | `SchematicGraph` |
+| `scope_graph` | `scope, projection?, lod?` | `SchematicGraph` (default `ScopeLod` applied when `lod` omitted) |
 | `hierarchy_tree` | `scope, depth` | `TreeNode` (lazy; `expandable` beyond `depth`) |
 | `scope_signals` | `scope` | `SignalEntry[]` |
 | `trace_graph` | `steps: [{path, dir, depth?, fanout?}], limits?, projection?` | `SchematicGraph` |

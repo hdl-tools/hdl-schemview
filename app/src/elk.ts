@@ -607,6 +607,41 @@ function withAffordanceMargins(child: ElkChild, n: SchNode, on: boolean): ElkChi
   };
 }
 
+/// Merge outboard margins for global-net pin stubs (`SchPort.stub`, #425) into a
+/// child's `elk.margins`. A no-op when no port carries a stub, leaving existing
+/// graphs byte-identical.
+function withStubMargins(child: ElkChild, n: SchNode): ElkChild {
+  let westMax = 0;
+  let eastMax = 0;
+  let southStub = false;
+  const sideById = new Map(child.ports.map((p) => [p.id, p.layoutOptions["elk.port.side"]]));
+  for (const p of n.ports) {
+    if (!p.stub) continue;
+    const elkSide = sideById.get(portId(p.id));
+    if (elkSide === "SOUTH") {
+      southStub = true;
+    } else if (elkSide === "EAST" || (!elkSide && p.side === "east")) {
+      eastMax = Math.max(eastMax, p.stub.length);
+    } else {
+      westMax = Math.max(westMax, p.stub.length);
+    }
+  }
+  if (!westMax && !eastMax && !southStub) return child;
+  const prev = child.layoutOptions["elk.margins"];
+  const read = (k: string) => (prev ? Number(new RegExp(`${k}=([\\d.]+)`).exec(prev)?.[1] ?? 0) : 0);
+  const left = Math.max(read("left"), westMax ? westMax * 5.6 + 12 : 0);
+  const right = Math.max(read("right"), eastMax ? eastMax * 5.6 + 12 : 0);
+  const top = read("top");
+  const bottom = Math.max(read("bottom"), southStub ? 18 : 0);
+  return {
+    ...child,
+    layoutOptions: {
+      ...child.layoutOptions,
+      "elk.margins": `[left=${left.toFixed(1)},top=${top.toFixed(1)},right=${right.toFixed(1)},bottom=${bottom.toFixed(1)}]`,
+    },
+  };
+}
+
 export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
   const portOwner = new Set<number>();
   for (const n of graph.nodes) for (const p of n.ports) portOwner.add(p.id);
@@ -620,7 +655,7 @@ export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
   }
 
   const flat: ElkChild[] = graph.nodes.map((n): ElkChild =>
-    withAffordanceMargins(sizeChild(n), n, opts.affordances === true),
+    withStubMargins(withAffordanceMargins(sizeChild(n), n, opts.affordances === true), n),
   );
   const through = wiresThrough(graph);
   const crossed = new Set(through.values());
@@ -631,8 +666,9 @@ export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
     // Inferred storage (register / level latch): an FF-style symbol with
     // labelled west input rows, clock wedge, south reset bubble, east Qs.
     if (n.kind === "FF" || n.kind === "Latch") return storageChild(n);
-    // Continuous assign: a stadium capsule (inputs west, output east).
-    if (n.kind === "Assign") return assignChild(n, opts);
+    // Continuous assign: a stadium capsule (inputs west, output east), unless
+    // collapsed under gate-level LoD (#425) where it needs room for its `+N gates` badge.
+    if (n.kind === "Assign" && n.gateCount == null) return assignChild(n, opts);
     // Memory array (#112): an array box, addr/din west, dout east.
     if (n.kind === "Memory") return memoryChild(n);
     // Gate-level primitives (#157): a mux trapezoid (select on the south wall) or
@@ -705,7 +741,17 @@ export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
     }
     const west = n.ports.filter((p) => p.side !== "east");
     const east = n.ports.filter((p) => p.side === "east");
-    const titleLen = Math.max(n.label.length, n.module ? n.module.length + 2 : 0);
+    const lodSubLen =
+      n.gateCount != null
+        ? `+${n.gateCount} gates`.length
+        : n.arrayCount != null
+          ? (n.module ? `(${n.module}) ×${n.arrayCount}` : `×${n.arrayCount}`).length
+          : 0;
+    const titleLen = Math.max(
+      n.label.length + (n.expandable ? 2 : 0),
+      n.module ? n.module.length + 2 : 0,
+      lodSubLen,
+    );
     // Comb/assign nodes draw bare pin stubs (no per-pin labels), so size them
     // compactly from the title alone. The generic box instead reserves room for the
     // west+east pin labels side by side — sizing a label-less logic node that way
@@ -853,6 +899,11 @@ export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
       const g = trunks.get(e.id);
       if (g) {
         const text = edgeLabelText(e, g);
+        const labelScope = g.path
+          ? g.path
+          : g.sourceBox !== undefined
+            ? `trunk:${g.sourceBox}:${g.sourceSide}->${g.box}:${g.side}`
+            : undefined;
         return {
           id: `e${e.id}`,
           // The representative is itself a member-pin <-> bundle-port edge, so
@@ -862,7 +913,7 @@ export function toElk(graph: SchematicGraph, opts: LayoutOpts = {}): ElkGraph {
           sources: [endpoint(e.source)],
           targets: [endpoint(e.target)],
           // The trunk is the whole bundle, so it carries the bundle's name.
-          labels: takeLabel(g.path || undefined, text),
+          labels: takeLabel(labelScope, text),
         };
       }
       // A tied net says so on its own wire (#298), and ELK must reserve space for
@@ -937,36 +988,64 @@ function wiresThrough(graph: SchematicGraph): Map<number, string> {
   return through;
 }
 
-// --- #117: bundle trunk wires ------------------------------------------------
-/// A bundle (raw access) port's member-tap edges into one consumer box. The
-/// per-member edges stay the model truth for cross-probing; layout and
-/// rendering collapse them into a single trunk that fans out at the consumer.
+// --- #117 & #425: bundle & parallel-wire trunk wires -------------------------
+/// Minimum parallel point-to-point wires between two walls to bundle into a
+/// dual-sided trunk (#425).
+export const PARALLEL_TRUNK_MIN = 4;
+
+/// A collapsed trunk: either a bundle (raw access) port's member-tap edges into
+/// one consumer box (#117), or >= 4 parallel point-to-point wires between two
+/// box walls (#425, when `sourceBox` is set). The per-member edges stay the
+/// model truth for cross-probing; layout and rendering collapse them into a
+/// single trunk that fans out via gather bars at the box wall(s).
 export interface TrunkGroup {
-  port: number; // the bundle port id
-  box: number; // the consumer box node id
+  port: number; // the bundle port id (or representative source pin for a parallel trunk)
+  box: number; // the consumer (target) box node id
   side: SchPort["side"]; // the consumer wall the member pins sit on
-  /// Trunk label: the bundle *instance's* label (e.g. `bus`), not its interface
-  /// type — type names repeat across instances, so two different bundles'
-  /// trunks would read the same.
+  /** Present for dual-sided parallel-wire trunks (#425): the driving box & wall. */
+  sourceBox?: number;
+  sourceSide?: SchPort["side"];
+  /// Trunk label: the bundle *instance's* label (e.g. `bus`), or `<prefix>* (N)`
+  /// / `<N> wires` for a parallel point-to-point trunk.
   name: string;
-  path: string; // bundle port model path (the interface instance)
-  edges: SchEdge[]; // >= 2 member taps, in graph order
+  path: string; // bundle port model path (empty for multi-net parallel trunks)
+  edges: SchEdge[]; // >= 2 member taps (or >= 4 parallel wires), in graph order
 }
 
-/// Group a graph's edges into bundle trunks (#117): edges with a bundle pin on
-/// one end and a plain pin of one *other* box on the other, keyed per (bundle
-/// port, consumer box, wall) — a member pin can sit on either wall of the
-/// consumer (picorv32 drives east, reads west), and a single-sided gather bar
-/// cannot serve the far wall, so each wall gets its own trunk. Groups of one
-/// stay ordinary wires. Edges anchored on a bare box (no pin) are left
-/// ungrouped too — a fan-out needs member pins.
+/// Derive a concise label for a group of parallel point-to-point wires (#425):
+/// if every net shares a non-empty prefix ending at `_` or `.`, show `<prefix>* (N)`,
+/// otherwise `<N> wires`.
+function parallelTrunkLabel(edges: SchEdge[]): string {
+  const names = edges.map((e) => e.net ?? "").filter(Boolean);
+  if (names.length === edges.length) {
+    let prefix = names[0];
+    for (let i = 1; i < names.length && prefix.length > 0; i++) {
+      let j = 0;
+      const limit = Math.min(prefix.length, names[i].length);
+      while (j < limit && prefix[j] === names[i][j]) j++;
+      prefix = prefix.slice(0, j);
+    }
+    const cut = Math.max(prefix.lastIndexOf("_"), prefix.lastIndexOf("."));
+    if (cut > 0) return `${prefix.slice(0, cut + 1)}* (${edges.length})`;
+  }
+  return `${edges.length} wires`;
+}
+
+/// Group a graph's edges into trunks:
+/// 1. Interface bundle trunks (#117): >= 2 member taps between a bundle pin and
+///    one wall of another box.
+/// 2. Parallel point-to-point wire trunks (#425): >= 4 plain pin-to-pin wires
+///    running between the same two walls of two distinct non-boundary boxes
+///    (excluding constant ties and already-bundled edges).
 export function trunkGroups(graph: SchematicGraph): TrunkGroup[] {
   const bundle = new Map<number, SchPort>();
   const owner = new Map<number, number>(); // port id -> owning box id
   const side = new Map<number, SchPort["side"]>(); // port id -> its wall
   const label = new Map<number, string>(); // box id -> its label
+  const framePin = new Set<number>(); // boundary Port or modport-qualified Interface frame pin
   for (const n of graph.nodes) {
     label.set(n.id, n.label);
+    if (n.kind === "Port" || (n.kind === "Interface" && !!n.modport)) framePin.add(n.id);
     for (const p of n.ports) {
       owner.set(p.id, n.id);
       side.set(p.id, p.side);
@@ -974,6 +1053,7 @@ export function trunkGroups(graph: SchematicGraph): TrunkGroup[] {
     }
   }
   const groups = new Map<string, TrunkGroup>();
+  const claimed = new Set<number>();
   for (const e of graph.edges) {
     const bp = bundle.has(e.source) ? e.source : bundle.has(e.target) ? e.target : undefined;
     if (bp === undefined) continue;
@@ -994,7 +1074,51 @@ export function trunkGroups(graph: SchematicGraph): TrunkGroup[] {
     }
     g.edges.push(e);
   }
-  return [...groups.values()].filter((g) => g.edges.length > 1);
+  const result: TrunkGroup[] = [];
+  for (const g of groups.values()) {
+    if (g.edges.length > 1) {
+      result.push(g);
+      for (const e of g.edges) claimed.add(e.id);
+    }
+  }
+
+  // Pass 2 (#425): collapse >= PARALLEL_TRUNK_MIN parallel point-to-point wires
+  // between the same pair of box walls into a dual-sided trunk.
+  const parallel = new Map<
+    string,
+    { srcBox: number; srcSide: SchPort["side"]; dstBox: number; dstSide: SchPort["side"]; edges: SchEdge[] }
+  >();
+  for (const e of graph.edges) {
+    if (claimed.has(e.id) || e.constant !== undefined) continue;
+    if (bundle.has(e.source) || bundle.has(e.target)) continue;
+    const srcBox = owner.get(e.source);
+    const dstBox = owner.get(e.target);
+    if (srcBox === undefined || dstBox === undefined || srcBox === dstBox) continue;
+    if (framePin.has(srcBox) || framePin.has(dstBox)) continue;
+    const srcSide = side.get(e.source)!;
+    const dstSide = side.get(e.target)!;
+    const key = `${srcBox}:${srcSide}->${dstBox}:${dstSide}`;
+    let p = parallel.get(key);
+    if (!p) {
+      p = { srcBox, srcSide, dstBox, dstSide, edges: [] };
+      parallel.set(key, p);
+    }
+    p.edges.push(e);
+  }
+  for (const p of parallel.values()) {
+    if (p.edges.length < PARALLEL_TRUNK_MIN) continue;
+    result.push({
+      port: p.edges[0].source,
+      box: p.dstBox,
+      side: p.dstSide,
+      sourceBox: p.srcBox,
+      sourceSide: p.srcSide,
+      name: parallelTrunkLabel(p.edges),
+      path: "",
+      edges: p.edges,
+    });
+  }
+  return result;
 }
 
 /// One trunk stub's length: how far the gather bar sits off the consumer wall.

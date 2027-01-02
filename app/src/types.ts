@@ -103,6 +103,11 @@ export interface SchPort {
    * rather than dropping it silently.
    */
   more?: number;
+  /**
+   * Scope-relative name of a high-fanout global net stubbed off this pin (#425).
+   * `path` still holds the canonical net path for cross-probing.
+   */
+  stub?: string;
 }
 export interface SchNode {
   id: number;
@@ -133,6 +138,10 @@ export interface SchNode {
   memWidth?: number;
   /** Memory only (#112): `$readmemh` source-file arg text; presence shows the INIT tab. */
   initSource?: string;
+  /** Iteration count of a folded generate-array box (`g_tile[0..63]` → 64, #425). */
+  arrayCount?: number;
+  /** Gate count of a combinational block kept at process level under GateLevel budget (#425). */
+  gateCount?: number;
   /** Literal of a constant-source node (e.g. "32'd0"); drives one tied input. */
   constant?: string;
   /**
@@ -180,6 +189,30 @@ export interface SchEdge {
    */
   constant?: string;
 }
+/** Level-of-detail compression controls for `scope_graph` (#425). */
+export interface ScopeLod {
+  globalFanout?: number;
+  arrayFold?: number;
+  gateBudget?: number;
+  expandedNets?: string[];
+  expandedArrays?: string[];
+  expandedBlocks?: string[];
+}
+export interface StubbedNet {
+  name: string;
+  path: string;
+  fanout: number;
+}
+export interface FoldedArray {
+  label: string;
+  path: string;
+  count: number;
+}
+export interface CollapsedBlock {
+  label: string;
+  path: string;
+  gates: number;
+}
 export interface SchematicGraph {
   root: string;
   nodes: SchNode[];
@@ -189,6 +222,12 @@ export interface SchematicGraph {
    * when the truncated pin is scrolled off canvas. Absent for scope graphs.
    */
   truncated?: boolean;
+  /** High-fanout global nets replaced with local named port stubs in this scope (#425). */
+  stubbedNets?: StubbedNet[];
+  /** Generate-for instance arrays folded into expandable array boxes (#425). */
+  foldedArrays?: FoldedArray[];
+  /** Combinational blocks kept at process level under `GateLevel` budget (#425). */
+  collapsedBlocks?: CollapsedBlock[];
 }
 
 export interface NodeRef {

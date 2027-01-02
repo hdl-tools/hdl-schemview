@@ -4334,3 +4334,174 @@ fn an_older_model_states_the_word_width_in_the_type_or_not_at_all() {
         assert_eq!(mem_width(type_), expected, "{type_}");
     }
 }
+
+#[test]
+fn scope_graph_lod_stubs_high_fanout_nets_and_honours_expansion() {
+    use svxprobe_schematic::{scope_graph_lod, ScopeLod};
+
+    let d = design();
+    let core = "picorv32_soc.g_lane[0].core";
+    let raw = scope_graph(&d, core).expect("raw core scope");
+
+    // ScopeLod::off() must match bare scope_graph byte-for-byte.
+    let off = scope_graph_lod(&d, core, Projection::ProcessLevel, &ScopeLod::off()).unwrap();
+    assert_eq!(off, raw);
+
+    // ProcessLevel picorv32 has fewer than 16 boxes, so exercise global-net stubbing at
+    // threshold 4 without dropping cross-probe paths or falsely marking outputs dangling.
+    let lod = ScopeLod {
+        global_fanout: 4,
+        ..ScopeLod::default()
+    };
+    let lod_g = scope_graph_lod(&d, core, Projection::ProcessLevel, &lod).unwrap();
+    assert!(
+        !lod_g.stubbed_nets.is_empty(),
+        "core must stub at least one high-fanout global net"
+    );
+    assert!(lod_g.edges.len() < raw.edges.len());
+    let top_stub = &lod_g.stubbed_nets[0];
+    assert!(
+        !lod_g
+            .edges
+            .iter()
+            .any(|e| e.net_path.as_deref() == Some(top_stub.path.as_str())),
+        "stubbed net wires must be removed from routed edges"
+    );
+    assert!(
+        lod_g.nodes.iter().any(|n| {
+            n.ports
+                .iter()
+                .any(|p| p.stub.as_deref() == Some(top_stub.name.as_str()) && !p.path.is_empty())
+        }),
+        "stubbed pins must carry local stub label and canonical path"
+    );
+
+    // Explicitly expanding that net restores its routed edges.
+    let expanded = scope_graph_lod(
+        &d,
+        core,
+        Projection::ProcessLevel,
+        &ScopeLod {
+            expanded_nets: vec![top_stub.path.clone()],
+            ..lod
+        },
+    )
+    .unwrap();
+    assert!(
+        !expanded
+            .stubbed_nets
+            .iter()
+            .any(|s| s.path == top_stub.path),
+        "expanded net must no longer be stubbed"
+    );
+    assert!(expanded
+        .edges
+        .iter()
+        .any(|e| e.net_path.as_deref() == Some(top_stub.path.as_str())));
+
+    // Default threshold (16) also engages naturally on GateLevel core.
+    let gl_default =
+        scope_graph_lod(&d, core, Projection::GateLevel, &ScopeLod::default()).unwrap();
+    assert!(
+        !gl_default.stubbed_nets.is_empty() || !gl_default.collapsed_blocks.is_empty(),
+        "default LoD must compress GateLevel core"
+    );
+}
+
+#[test]
+fn scope_graph_lod_folds_generate_arrays_and_caps_gate_level_progressively() {
+    use svxprobe_schematic::{scope_graph_lod, ScopeLod};
+
+    let d = design();
+    // 1. Container-style generate array (`g_lane` with 2 iterations in picorv32_soc):
+    let folded = scope_graph_lod(
+        &d,
+        "picorv32_soc",
+        Projection::ProcessLevel,
+        &ScopeLod {
+            array_fold: 2,
+            global_fanout: 0,
+            gate_budget: 0,
+            ..ScopeLod::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(folded.folded_arrays.len(), 1);
+    assert_eq!(folded.folded_arrays[0].path, "picorv32_soc.g_lane");
+    assert_eq!(folded.folded_arrays[0].count, 2);
+    let arr_node = folded
+        .nodes
+        .iter()
+        .find(|n| n.path == "picorv32_soc.g_lane")
+        .expect("folded array box");
+    assert!(arr_node.expandable);
+    assert_eq!(arr_node.array_count, Some(2));
+    // Unfolding restores the individual lane instances.
+    let unfolded = scope_graph_lod(
+        &d,
+        "picorv32_soc",
+        Projection::ProcessLevel,
+        &ScopeLod {
+            array_fold: 2,
+            global_fanout: 0,
+            gate_budget: 0,
+            expanded_arrays: vec!["picorv32_soc.g_lane".into()],
+            ..ScopeLod::default()
+        },
+    )
+    .unwrap();
+    assert!(unfolded.folded_arrays.is_empty());
+    assert!(unfolded.nodes.len() > folded.nodes.len());
+
+    // 2. Progressive gate-level budget on picorv32 core:
+    let core = "picorv32_soc.g_lane[0].core";
+    let full_gates = scope_graph_with(&d, core, Projection::GateLevel).unwrap();
+    let capped = scope_graph_lod(
+        &d,
+        core,
+        Projection::GateLevel,
+        &ScopeLod {
+            global_fanout: 0,
+            array_fold: 0,
+            gate_budget: 20,
+            ..ScopeLod::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !capped.collapsed_blocks.is_empty(),
+        "tight gate budget must keep large combinational blocks at process level"
+    );
+    assert!(capped.nodes.len() < full_gates.nodes.len());
+    let collapsed_path = capped.collapsed_blocks[0].path.clone();
+    let blk_node = capped
+        .nodes
+        .iter()
+        .find(|n| n.path == collapsed_path)
+        .expect("collapsed block must remain visible");
+    assert!(blk_node.expandable);
+    assert_eq!(blk_node.gate_count, Some(capped.collapsed_blocks[0].gates));
+
+    // Expanding that single block dissolves it into gates.
+    let expanded = scope_graph_lod(
+        &d,
+        core,
+        Projection::GateLevel,
+        &ScopeLod {
+            global_fanout: 0,
+            array_fold: 0,
+            gate_budget: 20,
+            expanded_blocks: vec![collapsed_path.clone()],
+            ..ScopeLod::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !expanded
+            .collapsed_blocks
+            .iter()
+            .any(|b| b.path == collapsed_path),
+        "explicitly expanded block must dissolve"
+    );
+    assert!(expanded.nodes.len() > capped.nodes.len());
+}

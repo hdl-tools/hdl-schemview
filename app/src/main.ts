@@ -39,6 +39,7 @@ import type {
   SchematicGraph,
   SchNode,
   SchPort,
+  ScopeLod,
   SignalEntry,
   SignalQuery,
   SignalValues,
@@ -431,6 +432,8 @@ function resetDesignState(top: string) {
   state.graph = null;
   state.stack = [];
   viewCache.clear();
+  layoutCache.clear();
+  scopeLodOverrides.clear();
   navGen++; // supersede a scope or trace still in flight
   leaveTrace();
   renderBreadcrumb();
@@ -529,6 +532,27 @@ function currentProjection(): "process-level" | "gate-level" {
   return loadGateLevel() ? "gate-level" : "process-level";
 }
 
+// Bounded LRU cache of laid-out hierarchy scopes (#425): revisiting a scope via
+// breadcrumbs, the hierarchy tree, or mode-switch skips the ELK worker pass.
+// Cleared on design reload (`resetDesignState`) and keyed by `(designGen, projection, lod, root, counts)`.
+const LAYOUT_CACHE_MAX = 16;
+const layoutCache = new Map<string, { laid: any; trunks: TrunkGroup[] }>();
+
+// Per-scope explicit LoD overrides (#425) — populated when the user expands a
+// stubbed global net, folded generate array, or collapsed gate-level block.
+const scopeLodOverrides = new Map<string, ScopeLod>();
+
+function layoutCacheKey(graph: SchematicGraph): string {
+  const lod = scopeLodOverrides.get(graph.root);
+  return `${designGen}:${currentProjection()}:${lod ? JSON.stringify(lod) : ""}:${graph.root}:${graph.nodes.length}:${graph.edges.length}`;
+}
+
+function updateScopeLod(path: string, mutate: (cur: ScopeLod) => ScopeLod | undefined) {
+  const next = mutate({ ...(scopeLodOverrides.get(path) ?? {}) });
+  if (next) scopeLodOverrides.set(path, next);
+  else scopeLodOverrides.delete(path);
+}
+
 // Numbers what the schematic is asked to show next, be it a scope or a trace. Only the
 // answer to the last request is used, so a slower one can't replace what was asked for
 // after it (#354). A load takes a number too, so nothing of the old design is drawn.
@@ -543,7 +567,10 @@ async function setScope(stack: ScopeFrame[]) {
   const nav = (scopeNav = ++navGen);
   let graph: SchematicGraph;
   try {
-    graph = await api.scopeGraph(path, undefined, currentProjection());
+    const lod = scopeLodOverrides.get(path);
+    graph = lod
+      ? await api.scopeGraph(path, undefined, currentProjection(), lod)
+      : await api.scopeGraph(path, undefined, currentProjection());
   } catch (e) {
     if (nav === navGen) log("error", `could not show ${label}: ${e}`);
     return;
@@ -571,6 +598,7 @@ async function drawScope(
   state.graph = graph;
   renderBreadcrumb();
   highlightTree(path);
+  showScopeLod(graph);
   refreshSchemPalette(); // #219: keep an open palette in step with the new scope
   try {
     return !!(await renderSchematic(graph, view ?? viewCache.get(path)));
@@ -1153,6 +1181,80 @@ function showTruncation(truncated: boolean) {
   }
 }
 
+/**
+ * Report active scope-level LoD compression in hierarchy mode (#425) with
+ * explicit one-click expand actions — never silently hiding wires or logic.
+ */
+function showScopeLod(graph: SchematicGraph) {
+  if (schemMode !== "hierarchy") return;
+  const el = document.getElementById("trace-banner");
+  if (!el) return;
+  window.clearTimeout(traceNoteTimer);
+  const stubs = graph.stubbedNets ?? [];
+  const arrays = graph.foldedArrays ?? [];
+  const blocks = graph.collapsedBlocks ?? [];
+  const hasOverride = scopeLodOverrides.has(graph.root);
+  if (!stubs.length && !arrays.length && !blocks.length && !hasOverride) {
+    el.hidden = true;
+    el.textContent = "";
+    return;
+  }
+  const parts: string[] = [];
+  if (stubs.length) {
+    const names = stubs
+      .slice(0, 3)
+      .map((s) => s.name)
+      .join(", ");
+    const more = stubs.length > 3 ? ` +${stubs.length - 3}` : "";
+    parts.push(`${stubs.length} global net${stubs.length > 1 ? "s" : ""} stubbed (${names}${more})`);
+  }
+  if (arrays.length) {
+    const total = arrays.reduce((s, a) => s + a.count, 0);
+    parts.push(`${arrays.length} array${arrays.length > 1 ? "s" : ""} folded (${total} instances)`);
+  }
+  if (blocks.length) {
+    const total = blocks.reduce((s, b) => s + b.gates, 0);
+    parts.push(`${blocks.length} logic block${blocks.length > 1 ? "s" : ""} collapsed (${total} gates)`);
+  }
+  el.hidden = false;
+  el.innerHTML = "";
+  const msg = document.createElement("span");
+  msg.textContent = parts.length ? `LoD active: ${parts.join(" · ")}` : "LoD expanded for this scope";
+  el.appendChild(msg);
+  const addBtn = (label: string, onClick: () => void) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "lod-btn";
+    b.textContent = label;
+    b.onclick = onClick;
+    el.appendChild(b);
+  };
+  if (stubs.length) {
+    addBtn("Show all wires", () => {
+      updateScopeLod(graph.root, (cur) => ({ ...cur, globalFanout: 0 }));
+      if (state.stack.length) void setScope(state.stack);
+    });
+  }
+  if (arrays.length) {
+    addBtn("Expand arrays", () => {
+      updateScopeLod(graph.root, (cur) => ({ ...cur, arrayFold: 0 }));
+      if (state.stack.length) void setScope(state.stack);
+    });
+  }
+  if (blocks.length) {
+    addBtn("Expand gates", () => {
+      updateScopeLod(graph.root, (cur) => ({ ...cur, gateBudget: 0 }));
+      if (state.stack.length) void setScope(state.stack);
+    });
+  }
+  if (hasOverride) {
+    addBtn("Reset LoD", () => {
+      updateScopeLod(graph.root, () => undefined);
+      if (state.stack.length) void setScope(state.stack);
+    });
+  }
+}
+
 /** Cleared when the banner changes, so a stale note never outlives its step. */
 let traceNoteTimer: number | undefined;
 
@@ -1445,6 +1547,37 @@ function pinHit(cx: number, cy: number, sp: SchPort, fallbackId: number, r = 6):
  */
 type PinWall = "west" | "east" | "south";
 
+/**
+ * Draw an inline global-net stub label (`SchPort.stub`, #425) beside a pin in
+ * hierarchy mode. Carries `dataset.netPath` and registers in `indexWireEl` so
+ * clicking/right-clicking cross-probes and highlights every stub of that net.
+ */
+function drawPinStub(
+  g: SVGElement,
+  sp: SchPort | undefined,
+  edgeX: number,
+  py: number,
+  wall: PinWall,
+) {
+  if (schemMode !== "hierarchy" || !sp?.stub) return;
+  const west = wall === "west";
+  const south = wall === "south";
+  const t = document.createElementNS(SVGNS, "text");
+  t.setAttribute("class", sp.path ? "pin-stub clickable" : "pin-stub");
+  t.setAttribute("x", String(south ? edgeX : edgeX + (west ? -4 : 4)));
+  t.setAttribute("y", String(south ? py + 12 : py + 3));
+  t.setAttribute("text-anchor", south ? "middle" : west ? "end" : "start");
+  t.textContent = south ? `↑ ${sp.stub}` : west ? `${sp.stub} →` : `→ ${sp.stub}`;
+  if (sp.path) {
+    t.dataset.netPath = sp.path;
+    indexWireEl(t, sp.path);
+  }
+  const tip = document.createElementNS(SVGNS, "title");
+  tip.textContent = `Global net stub: ${sp.path || sp.stub}`;
+  t.appendChild(tip);
+  g.appendChild(t);
+}
+
 function drawPinAffordances(
   g: SVGElement,
   sp: SchPort | undefined,
@@ -1452,6 +1585,7 @@ function drawPinAffordances(
   py: number,
   wall: PinWall,
 ) {
+  drawPinStub(g, sp, edgeX, py, wall);
   if (schemMode !== "trace" || !sp?.path) return;
   const path = sp.path;
   const west = wall === "west";
@@ -1574,13 +1708,33 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
     host.textContent = "(empty scope)";
     return {};
   }
-  // Compute bundle trunk groups once and hand them to `toElk` (#428), so the
-  // layout and renderer share the same grouping without scanning twice.
-  const trunks = trunkGroups(graph);
-  // Reserve the outboard gutter only where the controls are actually drawn, so the
-  // hierarchy view's spacing is untouched (#244 PR4).
-  const laid: any = await layout(graph, { affordances: schemMode === "trace", trunks });
-  if (gen !== schemGen || !laid) return null; // superseded by a newer scope
+  // Check the bounded LRU layout cache in hierarchy mode (#425) so revisiting a
+  // scope skips ELK completely; compute & cache on miss.
+  let trunks: TrunkGroup[];
+  let laid: any;
+  const cacheKey = schemMode === "hierarchy" ? layoutCacheKey(graph) : null;
+  const cached = cacheKey ? layoutCache.get(cacheKey) : undefined;
+  if (cached && cacheKey) {
+    layoutCache.delete(cacheKey);
+    layoutCache.set(cacheKey, cached);
+    trunks = cached.trunks;
+    laid = cached.laid;
+  } else {
+    // Compute bundle/parallel trunk groups once and hand them to `toElk` (#428),
+    // so the layout and renderer share the same grouping without scanning twice.
+    trunks = trunkGroups(graph);
+    // Reserve the outboard gutter only where the controls are actually drawn, so the
+    // hierarchy view's spacing is untouched (#244 PR4).
+    laid = await layout(graph, { affordances: schemMode === "trace", trunks });
+    if (gen !== schemGen || !laid) return null; // superseded by a newer scope
+    if (cacheKey) {
+      if (layoutCache.size >= LAYOUT_CACHE_MAX) {
+        const oldest = layoutCache.keys().next().value;
+        if (oldest !== undefined) layoutCache.delete(oldest);
+      }
+      layoutCache.set(cacheKey, { laid, trunks });
+    }
+  }
   resetSelectionIndex();
   const baseW = Math.max(laid.width ?? 400, 200);
   const baseH = Math.max(laid.height ?? 300, 150);
@@ -1627,9 +1781,8 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
   // At gate level a scope is ~1,100 boxes, so the per-box `.find` it replaces
   // was ~660K comparisons on every scope change.
   const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
-  // Bundle trunks (#117): the member taps of a raw access port were collapsed
-  // to one ELK edge (keyed by the first member's id); the trunk cross-probes
-  // the bundle itself, and the members re-fan at the consumer wall below.
+  // Bundle & parallel-wire trunks (#117, #425): member taps were collapsed to
+  // one ELK edge (keyed by the first member's id) and re-fan at the wall(s) below.
   const trunkByRep = new Map<number, TrunkGroup>();
   for (const tg of trunks) trunkByRep.set(tg.edges[0].id, tg);
   // Left-click a wire: highlight the net only — a plain click selects/cross-probes
@@ -1683,7 +1836,11 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
     // label still follows any visible branch into view.
     const text = sch ? edgeLabelText(sch, trunk) : e.labels?.[0]?.text;
     if (text && segs.length) {
-      const key = edgeLabelKey(netPath, text);
+      const labelScope =
+        trunk && !trunk.path && trunk.sourceBox !== undefined
+          ? `trunk:${trunk.sourceBox}:${trunk.sourceSide}->${trunk.box}:${trunk.side}`
+          : netPath;
+      const key = edgeLabelKey(labelScope, text);
       let item = labelOf.get(key);
       if (!item) {
         const t = document.createElementNS(SVGNS, "text");
@@ -1717,8 +1874,8 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
     }
   }
 
-  // 1b. Bundle trunk fan-outs (#117): each collapsed member tap gets a short
-  // stub from its pin to a gather bar one stub-length off the consumer wall —
+  // 1b. Bundle & parallel-wire trunk fan-outs (#117, #425): each collapsed member
+  // gets a short stub from its pin to a gather bar one stub-length off the wall —
   // one wire reaches the wall (the trunk, routed by ELK to the representative
   // pin, crossing the bar on its final approach), the split happens there.
   // Stubs keep per-member cross-probing; the bar belongs to the bundle.
@@ -1742,8 +1899,13 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
       root.appendChild(hit);
     }
   };
-  for (const tg of trunkByRep.values()) {
-    const key = nodeId(tg.box);
+  const drawGatherWall = (
+    boxId: number,
+    wall: SchPort["side"],
+    tg: TrunkGroup,
+    pickPort: (m: (typeof tg.edges)[number]) => number,
+  ) => {
+    const key = nodeId(boxId);
     // Both maps cover the *whole* container tree, not just the top level, and
     // that matters twice over (#293): this pass computes its geometry by hand
     // into the root group, so it needs the root-space origin ELK does not give
@@ -1752,23 +1914,30 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
     // recursive re-descent per group this replaces is #266.
     const box = laidById.get(key);
     const org = originOf.get(key);
-    if (!box || !org) continue;
-    const dir: 1 | -1 = tg.side === "east" ? 1 : -1;
+    if (!box || !org) return;
+    const dir: 1 | -1 = wall === "east" ? 1 : -1;
     // One port index per group, not one scan per member.
     const portsById = new Map<string, any>((box.ports ?? []).map((q: any) => [q.id, q]));
     const members: { pt: Pt; e: (typeof tg.edges)[number] }[] = [];
     for (const m of tg.edges) {
-      const pid = m.source === tg.port ? m.target : m.source;
-      const p = portsById.get(portId(pid));
+      const p = portsById.get(portId(pickPort(m)));
       if (p) members.push({ pt: { x: org.x + (p.x ?? 0), y: org.y + (p.y ?? 0) }, e: m });
     }
-    if (!members.length) continue;
+    if (!members.length) return;
     const geo = gatherBar(
       members.map((m) => m.pt),
       dir,
     );
     drawWire(geo.bar, tg.path || undefined);
     members.forEach((m, i) => drawWire(geo.stubs[i], m.e.net_path, tg.path || undefined));
+  };
+  for (const tg of trunkByRep.values()) {
+    if (tg.sourceBox !== undefined && tg.sourceSide !== undefined) {
+      drawGatherWall(tg.sourceBox, tg.sourceSide, tg, (m) => m.source);
+      drawGatherWall(tg.box, tg.side, tg, (m) => m.target);
+    } else {
+      drawGatherWall(tg.box, tg.side, tg, (m) => (m.source === tg.port ? m.target : m.source));
+    }
   }
 
   // 2. Boxes.
@@ -1814,8 +1983,9 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
       renderStorage(host, c, node, id);
       continue;
     }
-    // Continuous assign: a small anonymous square function node (#135).
-    if (node?.kind === "Assign") {
+    // Continuous assign: a small anonymous square function node (#135), unless
+    // collapsed under gate-level LoD (#425) where it draws as a labelled box.
+    if (node?.kind === "Assign" && node.gateCount == null) {
       renderAssign(host, c, node, id);
       continue;
     }
@@ -1848,10 +2018,22 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
     const g = document.createElementNS(SVGNS, "g");
     g.setAttribute("transform", `translate(${c.x},${c.y})`);
 
+    // Folded generate-array stack motif (#425): draw an offset back-card behind
+    // the box so `g_tile[0..63]` visibly reads as a folded array of instances.
+    if (node?.arrayCount != null) {
+      const back = document.createElementNS(SVGNS, "rect");
+      back.setAttribute("class", "array-stack");
+      back.setAttribute("x", "4");
+      back.setAttribute("y", "-4");
+      back.setAttribute("width", String(c.width));
+      back.setAttribute("height", String(c.height));
+      back.setAttribute("rx", "4");
+      g.appendChild(back);
+    }
+
     const rect = document.createElementNS(SVGNS, "rect");
     // Logic kinds get a per-kind class so combinational processes read apart
-    // from module-instance boxes by colour. (Only Comb still reaches this
-    // generic path — FF/Latch draw the storage symbol and Assign its capsule.)
+    // from module-instance boxes by colour.
     const kindClass = node && isLogicKind(node.kind) ? " " + node.kind.toLowerCase() : "";
     rect.setAttribute("class", "box" + kindClass + (state.selected === id ? " sel" : ""));
     rect.setAttribute("width", String(c.width));
@@ -1860,26 +2042,35 @@ async function renderSchematic(graph: SchematicGraph, restore?: ViewState): Prom
     indexNodeEl(rect, id);
     g.appendChild(rect);
 
-    // Title: instance name, with the module type on a second line (like a
-    // schematic block caption), centred in the box.
+    // Title: instance name, with the module type / LoD badge on a second line.
+    const sublabelText =
+      node?.gateCount != null
+        ? `+${node.gateCount} gates`
+        : node?.arrayCount != null
+          ? node.module
+            ? `(${node.module}) ×${node.arrayCount}`
+            : `×${node.arrayCount}`
+          : node?.module
+            ? `(${node.module})`
+            : null;
     const cx = c.width / 2;
     const cy = c.height / 2;
     const name = document.createElementNS(SVGNS, "text");
     name.setAttribute("class", "box-label" + (state.selected === id ? " sel" : ""));
     name.setAttribute("x", String(cx));
-    name.setAttribute("y", String(node?.module ? cy - 4 : cy + 4));
+    name.setAttribute("y", String(sublabelText ? cy - 4 : cy + 4));
     name.setAttribute("text-anchor", "middle");
     name.textContent = (c.labels?.[0]?.text ?? "") + (node?.expandable ? " ▸" : "");
     indexNodeEl(name, id);
     name.style.pointerEvents = "none";
     g.appendChild(name);
-    if (node?.module) {
+    if (sublabelText) {
       const mod = document.createElementNS(SVGNS, "text");
       mod.setAttribute("class", "box-sublabel" + (state.selected === id ? " sel" : ""));
       mod.setAttribute("x", String(cx));
       mod.setAttribute("y", String(cy + 12));
       mod.setAttribute("text-anchor", "middle");
-      mod.textContent = `(${node.module})`;
+      mod.textContent = sublabelText;
       indexNodeEl(mod, id);
       mod.style.pointerEvents = "none";
       g.appendChild(mod);
@@ -2313,6 +2504,9 @@ function renderStorage(parent: SVGElement, c: any, node: SchNode, id: number) {
       lab.textContent = sp.width ? `${sp.name}${sp.width}` : sp.name;
       wirePin(lab);
     }
+    const stubWall: PinWall = role === "reset" ? "south" : role === "q" ? "east" : "west";
+    const stubX = stubWall === "south" ? px : stubWall === "east" ? W : 0;
+    drawPinStub(g, sp, stubX, stubWall === "south" ? H : py, stubWall);
   }
   parent.appendChild(g);
 }
@@ -2929,6 +3123,7 @@ function renderMemory(parent: SVGElement, c: any, node: SchNode, id: number) {
     lab.setAttribute("text-anchor", east ? "end" : "start");
     lab.textContent = sp.role ?? sp.name;
     wirePin(lab);
+    drawPinStub(g, sp, east ? W : 0, py, east ? "east" : "west");
   }
   parent.appendChild(g);
 }
@@ -3150,6 +3345,23 @@ function setupSchemEvents(host: HTMLElement) {
     if (hit?.kind !== "node") return;
     const node = nodeOf(hit.id);
     if (!node?.expandable) return;
+    const curScope = state.stack[state.stack.length - 1]?.path;
+    if (node.arrayCount != null && curScope && node.path) {
+      updateScopeLod(curScope, (cur) => ({
+        ...cur,
+        expandedArrays: [...new Set([...(cur.expandedArrays ?? []), node.path])],
+      }));
+      void setScope(state.stack);
+      return;
+    }
+    if (node.gateCount != null && curScope && node.path) {
+      updateScopeLod(curScope, (cur) => ({
+        ...cur,
+        expandedBlocks: [...new Set([...(cur.expandedBlocks ?? []), node.path])],
+      }));
+      void setScope(state.stack);
+      return;
+    }
     void setScope([...state.stack, { path: node.path ?? "", label: node.label }]);
   });
 

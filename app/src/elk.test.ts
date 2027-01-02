@@ -2047,3 +2047,114 @@ describe("cancelable ELK worker (#428)", () => {
   });
 });
 
+describe("dense-scope LoD layout (#425)", () => {
+  const makeParallel = (count: number): SchematicGraph => ({
+    root: "top",
+    nodes: [
+      {
+        id: 1,
+        kind: "Instance",
+        label: "u_src",
+        path: "top.u_src",
+        expandable: true,
+        ports: Array.from({ length: count }, (_, i) => ({
+          id: 100 + i,
+          name: `axi_w_${i}`,
+          side: "east" as const,
+          path: `top.axi_w_${i}`,
+        })),
+      },
+      {
+        id: 2,
+        kind: "Instance",
+        label: "u_dst",
+        path: "top.u_dst",
+        expandable: true,
+        ports: Array.from({ length: count }, (_, i) => ({
+          id: 200 + i,
+          name: `axi_w_${i}`,
+          side: "west" as const,
+          path: `top.axi_w_${i}`,
+        })),
+      },
+    ],
+    edges: Array.from({ length: count }, (_, i) => ({
+      id: i,
+      source: 100 + i,
+      target: 200 + i,
+      net: `axi_w_${i}`,
+      net_path: `top.axi_w_${i}`,
+    })),
+  });
+
+  it("bundles >= 4 parallel point-to-point wires into one dual-sided trunk", () => {
+    const g = makeParallel(4);
+    const trunks = trunkGroups(g);
+    expect(trunks).toHaveLength(1);
+    expect(trunks[0].sourceBox).toBe(1);
+    expect(trunks[0].sourceSide).toBe("east");
+    expect(trunks[0].box).toBe(2);
+    expect(trunks[0].side).toBe("west");
+    expect(trunks[0].name).toBe("axi_w_* (4)");
+    expect(trunks[0].edges).toHaveLength(4);
+    const elk = toElk(g, { trunks });
+    expect(elk.edges).toHaveLength(1);
+    expect(elk.edges[0].labels?.[0]?.text).toBe("axi_w_* (4)");
+  });
+
+  it("leaves fewer than 4 parallel wires unbundled", () => {
+    const g = makeParallel(3);
+    expect(trunkGroups(g)).toHaveLength(0);
+    expect(toElk(g).edges).toHaveLength(3);
+  });
+
+  it("reserves outboard margins for stubbed pins and sizes collapsed gate/array boxes", () => {
+    const g: SchematicGraph = {
+      root: "top",
+      nodes: [
+        {
+          id: 1,
+          kind: "FF",
+          label: "FF",
+          path: "top.$ff",
+          expandable: false,
+          ports: [
+            { id: 10, name: "clk", side: "west", role: "clk", path: "top.clk", stub: "clk" },
+            { id: 11, name: "rst_n", side: "west", role: "reset", path: "top.rst_n", stub: "rst_n" },
+            { id: 12, name: "q", side: "east", path: "top.q" },
+          ],
+        },
+        {
+          id: 2,
+          kind: "Assign",
+          label: "assign",
+          path: "top.$assign",
+          expandable: true,
+          gateCount: 512,
+          ports: [{ id: 20, name: "y", side: "east", path: "top.y" }],
+        },
+        {
+          id: 3,
+          kind: "GenBlock",
+          label: "g_tile[0..63]",
+          path: "top.g_tile",
+          expandable: true,
+          module: "tile_unit",
+          arrayCount: 64,
+          ports: [],
+        },
+      ],
+      edges: [],
+    };
+    const elk = toElk(g);
+    const ff = elk.children.find((c) => c.id === nodeId(1))!;
+    expect(ff.layoutOptions["elk.margins"]).toMatch(/left=[1-9]/);
+    expect(ff.layoutOptions["elk.margins"]).toMatch(/bottom=18\.0/);
+    const assign = elk.children.find((c) => c.id === nodeId(2))!;
+    expect(assign.width).toBeGreaterThan(64); // labelled box, not 16px capsule
+    const arr = elk.children.find((c) => c.id === nodeId(3))!;
+    expect(arr.width).toBeGreaterThanOrEqual(150);
+  });
+});
+
+
