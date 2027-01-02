@@ -720,6 +720,20 @@ full-history `signal_values` + JSON against pixel-decimated `signal_window` + bi
 | 200K-toggle 32-bit bus (`data_bus`) IPC payload | 8.38 MB | **63.62 KB** (1,200 segs) | **132× smaller** |
 | Lazy 8-bit sub-bus slice (`data_bus[7:0]`) | full-bus clone in JS | **3.86 ms** (zero JS array clone) | — |
 
+### Wave 4b dense-scope schematic LoD (2027-01-02, #425)
+
+Same 4-core Linux cloud VM, release `scenario --basis realistic --mode scope_dense`,
+comparing uncapped `scope_graph_with` against default `scope_graph_lod` (`global_fanout=16`,
+`array_fold=8`, `gate_budget=400`):
+
+| scope / metric | uncapped `scope_graph_with` | `scope_graph_lod` (default) | reduction |
+| --- | --: | --: | --: |
+| `soc_top.u_alu` (`GateLevel`) latency | 29.48 ms | **3.17 ms** | **9.3× faster** |
+| `soc_top.u_alu` (`GateLevel`) nodes / edges | 5,137 / 9,790 | **476 / 455** | **10.8× / 21.5×** |
+| `soc_top.u_alu` (`GateLevel`) JSON payload | 3,295.0 KB | **275.9 KB** | **11.9× smaller** |
+| `soc_top.u_tiles` (`ProcessLevel`) boxes | 256 tile instances | **1 folded array box** (`g_tile[0..255]`) | **256× fewer** |
+| `soc_top.u_xbar` (`ProcessLevel`) latency / edges | 4.18 ms / 943 edges | **2.93 ms / 743 edges** (200 global wires stubbed) | **1.4× / −21% edges** |
+
 ## Handing the results over
 
 Paste the whole generated markdown file. It is self-contained: environment (CPU, RAM,

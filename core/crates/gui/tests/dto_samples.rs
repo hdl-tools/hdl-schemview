@@ -59,6 +59,7 @@ fn port(side: Side, role: Option<PinRole>) -> SchPort {
         dangling: false,
         constant: None,
         more: None,
+        stub: None,
     }
 }
 
@@ -76,6 +77,7 @@ fn graph() -> SchematicGraph {
         dangling: true,
         constant: text("1'b0"),
         more: Some(3),
+        stub: text("clk"),
         ..port(Side::East, None)
     });
     let plain = SchNode {
@@ -92,6 +94,8 @@ fn graph() -> SchematicGraph {
         mem_depth: None,
         mem_width: None,
         init_source: None,
+        array_count: None,
+        gate_count: None,
     };
     let full = SchNode {
         ports,
@@ -102,6 +106,8 @@ fn graph() -> SchematicGraph {
         mem_depth: Some(512),
         mem_width: Some(32),
         init_source: text("a.hex"),
+        array_count: Some(64),
+        gate_count: Some(512),
         ..plain.clone()
     };
     let edge = SchEdge {
@@ -123,6 +129,21 @@ fn graph() -> SchematicGraph {
         nodes: vec![plain, full],
         edges: vec![edge, full_edge],
         truncated: true,
+        stubbed_nets: vec![svxprobe_gui::StubbedNet {
+            name: "clk".into(),
+            path: "top.clk".into(),
+            fanout: 64,
+        }],
+        folded_arrays: vec![svxprobe_gui::FoldedArray {
+            label: "g_tile[0..63]".into(),
+            path: "top.g_tile".into(),
+            count: 64,
+        }],
+        collapsed_blocks: vec![svxprobe_gui::CollapsedBlock {
+            label: "comb".into(),
+            path: "top.c".into(),
+            gates: 512,
+        }],
     }
 }
 
@@ -308,6 +329,20 @@ fn samples() -> String {
         queries[1].slice,
         Some(svxprobe_gui::BitSlice { hi: 7, lo: 0 })
     );
+    let lods = [
+        json!({
+            "globalFanout": 24,
+            "arrayFold": 12,
+            "gateBudget": 500,
+            "expandedNets": ["top.clk"],
+            "expandedArrays": ["top.g_tile"],
+            "expandedBlocks": ["top.comb0"],
+        }),
+        json!({}),
+    ];
+    let lods: Vec<svxprobe_gui::ScopeLod> = s.request("ScopeLod", &lods);
+    assert_eq!(lods[0].global_fanout, 24);
+    assert_eq!(lods[1], svxprobe_gui::ScopeLod::default());
     s.0
 }
 

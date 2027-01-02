@@ -111,9 +111,11 @@ body { margin:0; font:13px/1.4 system-ui, sans-serif; background:var(--bg); colo
 #breadcrumb .crumb-hint { font-style:italic; }
 #breadcrumb .crumb-lead:hover,
 #breadcrumb .crumb-hint:hover { text-decoration:none; }
-/* A cap engaged and connections were dropped — never silent (ADR 0003). */
-#trace-banner { padding:3px 8px; font-size:12px; background:var(--trunc-bg); color:var(--trunc-fg); }
+/* A cap or scope LoD engaged — never silent (ADR 0003, #425). */
+#trace-banner { padding:3px 8px; font-size:12px; background:var(--trunc-bg); color:var(--trunc-fg); display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 #trace-banner[hidden] { display:none; }
+#trace-banner .lod-btn { padding:1px 6px; font-size:11px; border:1px solid currentColor; border-radius:3px; background:transparent; color:inherit; cursor:pointer; }
+#trace-banner .lod-btn:hover { background:rgba(255,255,255,.12); }
 /* Default layout grid (#98, epic #94): top row is tree | content (schematic over
    source); a draggable splitter; then a full-width bottom drawer (waveform). The
    minmax(0,…) tracks let a zoomed SVG / long content scroll inside its pane instead
@@ -413,6 +415,10 @@ body.detached #notices { flex:0 0 auto; display:flex; align-items:flex-start; ba
 .box-label.sel { fill:var(--sel); }
 .box-sublabel.sel { fill:var(--sel); }
 .const-label { fill:var(--sublabel); font-size:9px; font-family:ui-monospace, monospace; cursor:pointer; }
+/* Global-net stub label beside a pin whose high-fanout wires were stubbed (#425). */
+.pin-stub { fill:var(--sublabel); font-size:9px; font-family:ui-monospace, monospace; cursor:pointer; }
+.pin-stub:hover, .pin-stub.sel { fill:var(--sel); font-weight:600; }
+.array-stack { fill:var(--box); stroke:var(--box-stroke); opacity:0.5; pointer-events:none; }
 /* Trace-mode pin controls (#244 PR4), drawn in the outboard gutter elk.ts reserves.
    Muted until hovered: on a busy trace there is one per pin, and a canvas of live
    accent-coloured glyphs would compete with the wires that carry the meaning. */

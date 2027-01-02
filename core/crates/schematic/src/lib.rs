@@ -117,6 +117,11 @@ pub struct SchPort {
     /// here and sets [`SchematicGraph::truncated`], never silently vanishing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub more: Option<u32>,
+    /// Scope-relative name of a high-fanout global net stubbed off this pin (#425)
+    /// so hundreds of crossing wires are replaced by explicit local named stubs.
+    /// `path` still holds the canonical net path for cross-probing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stub: Option<String>,
 }
 
 /// A box in the schematic (an instance), carrying its model identity.
@@ -147,8 +152,8 @@ pub struct SchNode {
     ///
     /// Trace mode is the only view that puts objects from several scopes on one
     /// canvas — every other view *is* a single scope, so the frame carries the
-    /// answer. Once the walk crosses a wall, "which module is this in?" becomes
-    /// a question the drawing has to answer, and flattening it away discards a
+    /// answer. Once the walk crosses a wall, "which module is this in?" becomes a
+    /// question the drawing has to answer, and flattening it away discards a
     /// fact the elaborated hierarchy already states.
     ///
     /// The container is the nearest ancestor `Instance`; generate blocks
@@ -171,6 +176,15 @@ pub struct SchNode {
     /// node kind.
     #[serde(rename = "initSource", skip_serializing_if = "Option::is_none")]
     pub init_source: Option<String>,
+    /// Iteration count of a folded generate-array box (`g_tile[0..63]` → 64, #425).
+    /// Clicking/expanding adds the array's `path` to `ScopeLod::expanded_arrays`.
+    #[serde(rename = "arrayCount", skip_serializing_if = "Option::is_none")]
+    pub array_count: Option<u32>,
+    /// Gate-primitive count of a combinational block kept at process level under
+    /// `Projection::GateLevel` due to `ScopeLod::gate_budget` (#425). Clicking/expanding
+    /// adds the block's `path` to `ScopeLod::expanded_blocks`.
+    #[serde(rename = "gateCount", skip_serializing_if = "Option::is_none")]
+    pub gate_count: Option<u32>,
 }
 
 /// Synthetic id base for constant-source nodes (keyed by the driven port id), so
@@ -251,6 +265,100 @@ pub struct SchEdge {
     pub constant: Option<String>,
 }
 
+/// Level-of-detail compression controls for [`scope_graph_lod`] (#425).
+///
+/// Every threshold can be disabled individually by setting it to `0`, and any compressed
+/// global net, generate array, or gate-level block can be explicitly expanded via the
+/// corresponding `expanded_*` list. Consistent with the governing principle: nothing is
+/// silently hidden — every compression is reported on [`SchematicGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeLod {
+    /// Nets with at least this many in-scope wires render as local named port stubs
+    /// rather than routing crossing wires across the canvas. `0` disables stubbing.
+    #[serde(default = "default_global_fanout")]
+    pub global_fanout: usize,
+    /// Generate-for arrays with at least this many iterations fold into one expandable
+    /// array box. `0` disables array folding.
+    #[serde(default = "default_array_fold")]
+    pub array_fold: usize,
+    /// Maximum dissolved gate primitives in one `GateLevel` scope before large
+    /// `Comb`/`Assign`/`Latch` blocks stay at process level with click-to-expand.
+    /// `0` disables progressive gate capping.
+    #[serde(default = "default_gate_budget")]
+    pub gate_budget: usize,
+    /// Canonical net paths explicitly un-stubbed by the user.
+    #[serde(default)]
+    pub expanded_nets: Vec<String>,
+    /// Canonical generate-array paths explicitly unfolded by the user.
+    #[serde(default)]
+    pub expanded_arrays: Vec<String>,
+    /// Canonical `Comb`/`Assign`/`Latch` block paths explicitly dissolved to gates.
+    #[serde(default)]
+    pub expanded_blocks: Vec<String>,
+}
+
+const fn default_global_fanout() -> usize {
+    16
+}
+const fn default_array_fold() -> usize {
+    8
+}
+const fn default_gate_budget() -> usize {
+    400
+}
+
+impl Default for ScopeLod {
+    fn default() -> Self {
+        Self {
+            global_fanout: default_global_fanout(),
+            array_fold: default_array_fold(),
+            gate_budget: default_gate_budget(),
+            expanded_nets: Vec::new(),
+            expanded_arrays: Vec::new(),
+            expanded_blocks: Vec::new(),
+        }
+    }
+}
+
+impl ScopeLod {
+    /// All LoD compression disabled — produces output byte-identical to bare `scope_graph_with`.
+    pub const fn off() -> Self {
+        Self {
+            global_fanout: 0,
+            array_fold: 0,
+            gate_budget: 0,
+            expanded_nets: Vec::new(),
+            expanded_arrays: Vec::new(),
+            expanded_blocks: Vec::new(),
+        }
+    }
+}
+
+/// Summary of one high-fanout global net stubbed in a scope graph (#425).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StubbedNet {
+    pub name: String,
+    pub path: String,
+    pub fanout: u32,
+}
+
+/// Summary of one generate-array folded into an expandable array box (#425).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FoldedArray {
+    pub label: String,
+    pub path: String,
+    pub count: u32,
+}
+
+/// Summary of one combinational block kept at process level under `GateLevel` budget (#425).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CollapsedBlock {
+    pub label: String,
+    pub path: String,
+    pub gates: u32,
+}
+
 /// A renderable, layout-agnostic schematic graph for one scope or cone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SchematicGraph {
@@ -262,6 +370,15 @@ pub struct SchematicGraph {
     /// `false` for `scope_graph`/`expand` and for the legacy uncapped `cone`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// High-fanout global nets replaced with local named port stubs in this scope (#425).
+    #[serde(rename = "stubbedNets", skip_serializing_if = "Vec::is_empty")]
+    pub stubbed_nets: Vec<StubbedNet>,
+    /// Generate-for instance arrays folded into expandable array boxes (#425).
+    #[serde(rename = "foldedArrays", skip_serializing_if = "Vec::is_empty")]
+    pub folded_arrays: Vec<FoldedArray>,
+    /// Combinational blocks kept at process level under `Projection::GateLevel` budget (#425).
+    #[serde(rename = "collapsedBlocks", skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_blocks: Vec<CollapsedBlock>,
 }
 
 fn side_of(dir: Dir) -> Side {
@@ -779,6 +896,7 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
                     bundle: false,
                     dangling,
                     constant: None,
+                    stub: None,
                 });
             }
             NodeKind::Interface if node.modport().is_some() => {
@@ -808,6 +926,7 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
                 bundle: true,
                 dangling: false,
                 constant: None,
+                stub: None,
             });
         }
         if let Some(side) = raw {
@@ -822,6 +941,7 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
                 bundle: true,
                 dangling: false,
                 constant: None,
+                stub: None,
             });
         }
     }
@@ -864,6 +984,7 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
             bundle: true,
             dangling: false,
             constant: None,
+            stub: None,
         });
     }
     let label = relative_to(n.path(), scope);
@@ -889,6 +1010,8 @@ fn make_box(design: &Design, bx: NodeId, scope: &str) -> Option<SchNode> {
         mem_depth: None,
         mem_width: None,
         init_source: None,
+        array_count: None,
+        gate_count: None,
     })
 }
 
@@ -916,6 +1039,7 @@ fn make_const_node(lit: &str, port: NodeId) -> SchNode {
             bundle: false,
             dangling: false,
             constant: None,
+            stub: None,
         }],
         module: None,
         constant: Some(lit.to_string()),
@@ -923,6 +1047,8 @@ fn make_const_node(lit: &str, port: NodeId) -> SchNode {
         mem_depth: None,
         mem_width: None,
         init_source: None,
+        array_count: None,
+        gate_count: None,
     }
 }
 
@@ -957,6 +1083,7 @@ fn make_ff_box(design: &Design, ff: NodeId, scope: &str, pins: &mut PinAlloc) ->
                 bundle: false,
                 dangling: false,
                 constant: None,
+                stub: None,
             }
         })
         .collect();
@@ -978,6 +1105,8 @@ fn make_ff_box(design: &Design, ff: NodeId, scope: &str, pins: &mut PinAlloc) ->
         mem_depth: None,
         mem_width: None,
         init_source: None,
+        array_count: None,
+        gate_count: None,
     })
 }
 
@@ -1010,6 +1139,7 @@ fn make_logic_box(design: &Design, bx: NodeId, pins: &mut PinAlloc) -> Option<Sc
                 bundle: false,
                 dangling: false,
                 constant: None,
+                stub: None,
             }
         })
         .collect();
@@ -1032,6 +1162,8 @@ fn make_logic_box(design: &Design, bx: NodeId, pins: &mut PinAlloc) -> Option<Sc
         mem_depth: None,
         mem_width: None,
         init_source: None,
+        array_count: None,
+        gate_count: None,
     })
 }
 
@@ -1073,6 +1205,7 @@ fn make_memory_box(
                 bundle: false,
                 dangling: false,
                 constant: None,
+                stub: None,
             }
         })
         .collect();
@@ -1090,6 +1223,8 @@ fn make_memory_box(
         mem_depth: n.mem_depth(),
         mem_width: word_bits(n),
         init_source: n.init_source().map(str::to_string),
+        array_count: None,
+        gate_count: None,
     })
 }
 
@@ -1139,6 +1274,7 @@ fn make_gate_box(design: &Design, gate: NodeId, pins: &mut PinAlloc) -> Option<S
                 constant: sig
                     .filter(|s| matches!(s.kind(), NodeKind::Const | NodeKind::Param))
                     .and_then(|s| s.const_value().map(str::to_string)),
+                stub: None,
             }
         })
         .collect();
@@ -1156,6 +1292,7 @@ fn make_gate_box(design: &Design, gate: NodeId, pins: &mut PinAlloc) -> Option<S
         bundle: false,
         dangling: false,
         constant: None,
+        stub: None,
     });
     Some(SchNode {
         parent: None,
@@ -1171,6 +1308,8 @@ fn make_gate_box(design: &Design, gate: NodeId, pins: &mut PinAlloc) -> Option<S
         mem_depth: None,
         mem_width: None,
         init_source: None,
+        array_count: None,
+        gate_count: None,
     })
 }
 
@@ -1207,6 +1346,7 @@ fn make_boundary_pin(design: &Design, port: NodeId) -> Option<SchNode> {
             bundle: false,
             dangling: false,
             constant: None,
+            stub: None,
         }],
         module: None,
         constant: None,
@@ -1214,6 +1354,8 @@ fn make_boundary_pin(design: &Design, port: NodeId) -> Option<SchNode> {
         mem_depth: None,
         mem_width: None,
         init_source: None,
+        array_count: None,
+        gate_count: None,
     })
 }
 
@@ -1233,6 +1375,9 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
             root: scope_path.to_string(),
             nodes: Vec::new(),
             edges: Vec::new(),
+            stubbed_nets: Vec::new(),
+            folded_arrays: Vec::new(),
+            collapsed_blocks: Vec::new(),
         };
     };
     let views: Vec<NodeId> = ifnode
@@ -1292,6 +1437,7 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
                 bundle: false,
                 dangling: false,
                 constant: None,
+                stub: None,
             });
             view_pins.entry(mp).or_default().push((pin, sig));
             let key = key_of(sig);
@@ -1318,6 +1464,8 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
             mem_depth: None,
             mem_width: None,
             init_source: None,
+            array_count: None,
+            gate_count: None,
         });
     }
 
@@ -1409,6 +1557,7 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
                 bundle: true,
                 dangling: false,
                 constant: None,
+                stub: None,
             }],
             module: None,
             constant: None,
@@ -1416,6 +1565,8 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
             mem_depth: None,
             mem_width: None,
             init_source: None,
+            array_count: None,
+            gate_count: None,
         });
         for &(pin, sig) in view_pins.get(&mp).map(Vec::as_slice).unwrap_or_default() {
             if own_keys.contains(&key_of(sig)) {
@@ -1439,6 +1590,358 @@ fn interface_interior(design: &Design, iface: NodeId, scope_path: &str) -> Schem
         root: scope_path.to_string(),
         nodes,
         edges,
+        stubbed_nets: Vec::new(),
+        folded_arrays: Vec::new(),
+        collapsed_blocks: Vec::new(),
+    }
+}
+
+/// Metadata for one folded generate-array box (#425).
+struct FoldedBoxMeta {
+    label: String,
+    path: String,
+    count: u32,
+    module: Option<String>,
+    members: Vec<NodeId>,
+}
+
+/// Parse `<prefix>[<digits>]` from a path's last segment (e.g. `g_tile[42]` → `("g_tile", 42)`).
+fn parse_gen_array_segment(seg: &str) -> Option<(&str, usize)> {
+    let inner = seg.strip_suffix(']')?;
+    let (prefix, idx) = inner.rsplit_once('[')?;
+    if prefix.is_empty() || idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((prefix, idx.parse().ok()?))
+}
+
+/// Recover a representative module/interface definition name inside a generate block.
+fn first_child_module(design: &Design, id: NodeId) -> Option<String> {
+    let n = design.node(id)?;
+    for c in n.children().iter() {
+        let Some(cn) = design.node(c) else { continue };
+        match cn.kind() {
+            NodeKind::Instance | NodeKind::Interface => {
+                if let Some(m) = module_of(design, cn) {
+                    return Some(m);
+                }
+            }
+            NodeKind::GenBlock => {
+                if let Some(m) = first_child_module(design, c) {
+                    return Some(m);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `id` is a named generate-array container (`g_lane` holding unnamed iteration `GenBlock`s).
+fn gen_array_iterations(design: &Design, id: NodeId) -> Option<Vec<NodeId>> {
+    let n = design.node(id)?;
+    if n.kind() != NodeKind::GenBlock || n.name().is_empty() {
+        return None;
+    }
+    let iters: Vec<NodeId> = n
+        .children()
+        .iter()
+        .filter(|&c| {
+            design
+                .node(c)
+                .is_some_and(|k| k.kind() == NodeKind::GenBlock && k.name().is_empty())
+        })
+        .collect();
+    (!iters.is_empty()).then_some(iters)
+}
+
+struct LodBoxPlan {
+    boxes: Vec<NodeId>,
+    fold_map: std::collections::HashMap<NodeId, NodeId>,
+    folded_boxes: std::collections::HashMap<NodeId, FoldedBoxMeta>,
+    collapsed_gate_blocks: std::collections::HashMap<NodeId, u32>,
+    folded_arrays: Vec<FoldedArray>,
+    collapsed_blocks: Vec<CollapsedBlock>,
+}
+
+/// Collect the boxes for a scope under [`ScopeLod`] (#425): folds large generate-for
+/// arrays (both container-style `g_lane -> g_lane[i]` and flat sibling `g_tile[i]`) and
+/// caps `GateLevel` dissolution to `lod.gate_budget` while keeping explicitly expanded
+/// arrays and blocks dissolved.
+fn plan_lod_boxes(
+    design: &Design,
+    scope: NodeId,
+    scope_path: &str,
+    projection: Projection,
+    lod: &ScopeLod,
+) -> LodBoxPlan {
+    let expanded_arrays: std::collections::HashSet<&str> =
+        lod.expanded_arrays.iter().map(String::as_str).collect();
+    let expanded_blocks: std::collections::HashSet<&str> =
+        lod.expanded_blocks.iter().map(String::as_str).collect();
+
+    struct LodWalk<'a> {
+        design: &'a Design,
+        scope_path: &'a str,
+        lod: &'a ScopeLod,
+        expanded_arrays: std::collections::HashSet<&'a str>,
+        raw_boxes: Vec<NodeId>,
+        fold_map: std::collections::HashMap<NodeId, NodeId>,
+        folded_boxes: std::collections::HashMap<NodeId, FoldedBoxMeta>,
+        folded_arrays: Vec<FoldedArray>,
+    }
+
+    impl<'a> LodWalk<'a> {
+        // First pass: collect structural + process-level boxes while folding qualifying generate arrays.
+        fn visit(&mut self, parent: NodeId) {
+            let Some(pn) = self.design.node(parent) else {
+                return;
+            };
+            let children: Vec<NodeId> = pn.children().iter().collect();
+
+            // Detect flat sibling GenBlock arrays (e.g. `g_tile[0]..g_tile[255]`).
+            // Key by the canonical array path (stripping `[idx]` from `cn.path()`) so
+            // expanding a container-style array (`g_lane` -> `g_lane[0..N-1]`) never
+            // re-folds its iterations under a bogus `g_lane.g_lane` path.
+            let mut flat_groups: std::collections::HashMap<String, Vec<(usize, NodeId)>> =
+                std::collections::HashMap::new();
+            if self.lod.array_fold > 0 {
+                for &c in &children {
+                    let Some(cn) = self.design.node(c) else {
+                        continue;
+                    };
+                    if cn.kind() != NodeKind::GenBlock {
+                        continue;
+                    }
+                    let full_path = cn.path();
+                    if let Some((arr_path, idx)) = parse_gen_array_segment(full_path) {
+                        flat_groups
+                            .entry(arr_path.to_string())
+                            .or_default()
+                            .push((idx, c));
+                    }
+                }
+            }
+            let mut flat_folded_members: std::collections::HashSet<NodeId> =
+                std::collections::HashSet::new();
+            let mut flat_rep_meta: std::collections::HashMap<NodeId, FoldedBoxMeta> =
+                std::collections::HashMap::new();
+            if self.lod.array_fold > 0 {
+                for (arr_path, mut entries) in flat_groups {
+                    if entries.len() < self.lod.array_fold {
+                        continue;
+                    }
+                    if self.expanded_arrays.contains(arr_path.as_str()) {
+                        continue;
+                    }
+                    entries.sort_by_key(|&(idx, _)| idx);
+                    let min_i = entries.first().map(|&(i, _)| i).unwrap_or(0);
+                    let max_i = entries.last().map(|&(i, _)| i).unwrap_or(0);
+                    let members: Vec<NodeId> = entries.iter().map(|&(_, id)| id).collect();
+                    let rep = members[0];
+                    let rel_prefix = relative_to(&arr_path, self.scope_path);
+                    let label = format!("{rel_prefix}[{min_i}..{max_i}]");
+                    let count = members.len() as u32;
+                    let module = first_child_module(self.design, rep);
+                    for &m in &members {
+                        flat_folded_members.insert(m);
+                        self.fold_map.insert(m, rep);
+                    }
+                    flat_rep_meta.insert(
+                        rep,
+                        FoldedBoxMeta {
+                            label,
+                            path: arr_path,
+                            count,
+                            module,
+                            members,
+                        },
+                    );
+                }
+            }
+
+            for c in children {
+                if let Some(meta) = flat_rep_meta.remove(&c) {
+                    self.folded_arrays.push(FoldedArray {
+                        label: meta.label.clone(),
+                        path: meta.path.clone(),
+                        count: meta.count,
+                    });
+                    self.folded_boxes.insert(c, meta);
+                    self.raw_boxes.push(c);
+                    continue;
+                }
+                if flat_folded_members.contains(&c) {
+                    continue;
+                }
+                match self.design.node(c).map(|x| x.kind()) {
+                    Some(NodeKind::Instance)
+                    | Some(NodeKind::Interface)
+                    | Some(NodeKind::Ff)
+                    | Some(NodeKind::Memory)
+                    | Some(NodeKind::Comb)
+                    | Some(NodeKind::Latch)
+                    | Some(NodeKind::Assign) => self.raw_boxes.push(c),
+                    Some(NodeKind::GenBlock) => {
+                        if self.lod.array_fold > 0 {
+                            if let Some(iters) = gen_array_iterations(self.design, c) {
+                                let path = self
+                                    .design
+                                    .node(c)
+                                    .map(|n| n.path().to_string())
+                                    .unwrap_or_default();
+                                if iters.len() >= self.lod.array_fold
+                                    && !self.expanded_arrays.contains(path.as_str())
+                                {
+                                    let count = iters.len() as u32;
+                                    let label = format!(
+                                        "{}[0..{}]",
+                                        relative_to(&path, self.scope_path),
+                                        count.saturating_sub(1)
+                                    );
+                                    let module = first_child_module(self.design, c);
+                                    self.fold_map.insert(c, c);
+                                    for &it in &iters {
+                                        self.fold_map.insert(it, c);
+                                    }
+                                    self.folded_arrays.push(FoldedArray {
+                                        label: label.clone(),
+                                        path: path.clone(),
+                                        count,
+                                    });
+                                    self.folded_boxes.insert(
+                                        c,
+                                        FoldedBoxMeta {
+                                            label,
+                                            path,
+                                            count,
+                                            module,
+                                            members: vec![c],
+                                        },
+                                    );
+                                    self.raw_boxes.push(c);
+                                    continue;
+                                }
+                            }
+                        }
+                        self.visit(c);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut walker = LodWalk {
+        design,
+        scope_path,
+        lod,
+        expanded_arrays,
+        raw_boxes: Vec::new(),
+        fold_map: std::collections::HashMap::new(),
+        folded_boxes: std::collections::HashMap::new(),
+        folded_arrays: Vec::new(),
+    };
+    walker.visit(scope);
+    let LodWalk {
+        raw_boxes,
+        fold_map,
+        folded_boxes,
+        folded_arrays,
+        ..
+    } = walker;
+
+    // Second pass: under `Projection::GateLevel`, apply progressive gate-budget dissolution.
+    let mut collapsed_gate_blocks: std::collections::HashMap<NodeId, u32> =
+        std::collections::HashMap::new();
+    let mut collapsed_blocks: Vec<CollapsedBlock> = Vec::new();
+    if projection != Projection::GateLevel {
+        return LodBoxPlan {
+            boxes: raw_boxes,
+            fold_map,
+            folded_boxes,
+            collapsed_gate_blocks,
+            folded_arrays,
+            collapsed_blocks,
+        };
+    }
+
+    // Count gates per combinational block.
+    let mut block_gates: Vec<(NodeId, usize)> = Vec::new();
+    let mut total_gates = 0usize;
+    for &b in &raw_boxes {
+        if matches!(
+            design.node(b).map(|n| n.kind()),
+            Some(NodeKind::Comb | NodeKind::Latch | NodeKind::Assign)
+        ) {
+            let cnt = gate_children(design, b).count();
+            if cnt > 0 {
+                block_gates.push((b, cnt));
+                total_gates += cnt;
+            }
+        }
+    }
+
+    let dissolve_set: std::collections::HashSet<NodeId> =
+        if lod.gate_budget == 0 || total_gates <= lod.gate_budget {
+            block_gates.iter().map(|&(b, _)| b).collect()
+        } else {
+            let mut chosen: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+            let mut used = 0usize;
+            // Explicitly expanded blocks always dissolve first.
+            let mut remaining: Vec<(NodeId, usize)> = Vec::new();
+            for (b, cnt) in &block_gates {
+                let path = design.node(*b).map(|n| n.path()).unwrap_or_default();
+                if expanded_blocks.contains(path) {
+                    chosen.insert(*b);
+                    used += *cnt;
+                } else {
+                    remaining.push((*b, *cnt));
+                }
+            }
+            // Greedily dissolve smallest blocks until gate_budget is reached.
+            remaining.sort_by_key(|&(b, cnt)| (cnt, b));
+            for (b, cnt) in remaining {
+                if used + cnt <= lod.gate_budget {
+                    chosen.insert(b);
+                    used += cnt;
+                } else {
+                    collapsed_gate_blocks.insert(b, cnt as u32);
+                }
+            }
+            chosen
+        };
+
+    let mut boxes = Vec::with_capacity(raw_boxes.len());
+    for b in raw_boxes {
+        if dissolve_set.contains(&b) {
+            boxes.extend(gate_children(design, b));
+        } else {
+            if let Some(&gates) = collapsed_gate_blocks.get(&b) {
+                if let Some(n) = design.node(b) {
+                    let label = match n.kind() {
+                        NodeKind::Assign => "assign",
+                        NodeKind::Latch => "latch",
+                        _ => "comb",
+                    };
+                    collapsed_blocks.push(CollapsedBlock {
+                        label: label.to_string(),
+                        path: n.path().to_string(),
+                        gates,
+                    });
+                }
+            }
+            boxes.push(b);
+        }
+    }
+
+    LodBoxPlan {
+        boxes,
+        fold_map,
+        folded_boxes,
+        collapsed_gate_blocks,
+        folded_arrays,
+        collapsed_blocks,
     }
 }
 
@@ -1460,6 +1963,14 @@ struct ScopeAnchors {
     /// [`child_boxes`] in model order — pin allocation follows it.
     boxes: Vec<NodeId>,
     box_set: std::collections::HashSet<NodeId>,
+    /// Folded generate-array members -> representative folded box id (#425).
+    fold_map: std::collections::HashMap<NodeId, NodeId>,
+    /// Metadata for each folded generate-array box id (#425).
+    folded_boxes: std::collections::HashMap<NodeId, FoldedBoxMeta>,
+    /// Combinational blocks kept at process level under `GateLevel` budget (#425).
+    collapsed_gate_blocks: std::collections::HashMap<NodeId, u32>,
+    folded_arrays: Vec<FoldedArray>,
+    collapsed_blocks: Vec<CollapsedBlock>,
     /// The scope's own ports, drawn as boundary frame pins.
     own_ports: Vec<NodeId>,
     /// Each own port — and its same-path backing net/var — to the frame pin it
@@ -1479,7 +1990,18 @@ struct ScopeAnchors {
 
 impl ScopeAnchors {
     fn for_scope(design: &Design, scope: NodeId, projection: Projection) -> Self {
-        let boxes = child_boxes(design, scope, projection);
+        Self::for_scope_lod(design, scope, "", projection, &ScopeLod::off())
+    }
+
+    fn for_scope_lod(
+        design: &Design,
+        scope: NodeId,
+        scope_path: &str,
+        projection: Projection,
+        lod: &ScopeLod,
+    ) -> Self {
+        let plan = plan_lod_boxes(design, scope, scope_path, projection, lod);
+        let boxes = plan.boxes;
         let box_set: std::collections::HashSet<NodeId> = boxes.iter().copied().collect();
 
         // Boundary I/O: the scope's *own* ports, drawn as frame pins (inputs left,
@@ -1562,11 +2084,34 @@ impl ScopeAnchors {
         Self {
             boxes,
             box_set,
+            fold_map: plan.fold_map,
+            folded_boxes: plan.folded_boxes,
+            collapsed_gate_blocks: plan.collapsed_gate_blocks,
+            folded_arrays: plan.folded_arrays,
+            collapsed_blocks: plan.collapsed_blocks,
             own_ports,
             boundary_of,
             iface_pin,
             iface_owner,
             raw_port,
+        }
+    }
+
+    /// Nearest ancestor box in `box_set` or `fold_map` (#425).
+    #[inline]
+    fn owning_box(&self, design: &Design, node: NodeId) -> Option<NodeId> {
+        if self.fold_map.is_empty() {
+            return box_of(design, node, &self.box_set);
+        }
+        let mut cur = node;
+        loop {
+            if let Some(&rep) = self.fold_map.get(&cur) {
+                return Some(rep);
+            }
+            if self.box_set.contains(&cur) {
+                return Some(cur);
+            }
+            cur = design.node(cur)?.parent()?;
         }
     }
 
@@ -1625,7 +2170,7 @@ impl ScopeAnchors {
         if let Some([(b, pin)]) = self.iface_pin.get(&node).map(Vec::as_slice) {
             return Some((*b, *pin));
         }
-        let b = box_of(design, node, &self.box_set)?;
+        let b = self.owning_box(design, node)?;
         Some((b, self.pin_in_box(design, node, b)))
     }
 
@@ -1665,10 +2210,56 @@ pub fn scope_graph(design: &Design, scope_path: &str) -> Option<SchematicGraph> 
 /// default [`Projection::ProcessLevel`] keeps one box per `always`/`assign`;
 /// [`Projection::GateLevel`] dissolves each combinational block into its gate/mux
 /// primitive network. A model with no gate primitives renders identically at both.
+///
+/// Runs with [`ScopeLod::off`] so existing callers and tests stay byte-identical.
+/// Use [`scope_graph_lod`] for dense-scope level-of-detail compression (#425).
 pub fn scope_graph_with(
     design: &Design,
     scope_path: &str,
     projection: Projection,
+) -> Option<SchematicGraph> {
+    scope_graph_lod(design, scope_path, projection, &ScopeLod::off())
+}
+
+/// Seed boundary-relevant port edges for a folded generate-array's subtree (#425).
+fn seed_folded_subtree(design: &Design, id: NodeId, seed: &mut std::collections::HashSet<NodeId>) {
+    let Some(n) = design.node(id) else { return };
+    for c in n.children().iter() {
+        let Some(cn) = design.node(c) else { continue };
+        match cn.kind() {
+            NodeKind::GenBlock => seed_folded_subtree(design, c, seed),
+            NodeKind::Instance => {
+                for p in cn.children().iter() {
+                    if matches!(
+                        design.node(p).map(|x| x.kind()),
+                        Some(NodeKind::Port | NodeKind::Interface)
+                    ) {
+                        seed.insert(p);
+                    }
+                }
+            }
+            NodeKind::Interface => {
+                seed.extend(cn.children().iter());
+            }
+            NodeKind::Ff
+            | NodeKind::Comb
+            | NodeKind::Latch
+            | NodeKind::Assign
+            | NodeKind::Memory => {
+                seed.insert(c);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The schematic of one scope with explicit, reversible level-of-detail compression (#425):
+/// global-net stubbing, generate-array folding, and progressive gate-level disclosure.
+pub fn scope_graph_lod(
+    design: &Design,
+    scope_path: &str,
+    projection: Projection,
+    lod: &ScopeLod,
 ) -> Option<SchematicGraph> {
     // A logic-only generate block is not a scope (#184) — `is_navigable_scope` rejects
     // it so a cross-probe onto its path walks up to the enclosing module.
@@ -1682,7 +2273,7 @@ pub fn scope_graph_with(
         return Some(interface_interior(design, scope, scope_path));
     }
 
-    let anchors = ScopeAnchors::for_scope(design, scope, projection);
+    let anchors = ScopeAnchors::for_scope_lod(design, scope, scope_path, projection, lod);
     // Synthesized pins (FF clk/data/Q) are handed out per (box, signal) so boxes
     // sharing a net keep distinct pins. The same allocator is reused by the FF
     // wiring branch below so wires resolve to the pins built here.
@@ -1691,11 +2282,37 @@ pub fn scope_graph_with(
     let mut mem_node_idx: std::collections::HashMap<NodeId, usize> =
         std::collections::HashMap::new();
     for &b in &anchors.boxes {
+        if let Some(meta) = anchors.folded_boxes.get(&b) {
+            nodes.push(SchNode {
+                parent: None,
+                id: b,
+                kind: NodeKind::GenBlock,
+                label: meta.label.clone(),
+                path: meta.path.clone(),
+                expandable: true,
+                ports: Vec::new(),
+                module: meta.module.clone(),
+                constant: None,
+                modport: None,
+                mem_depth: None,
+                mem_width: None,
+                init_source: None,
+                array_count: Some(meta.count),
+                gate_count: None,
+            });
+            continue;
+        }
         let kind = design.node(b).map(|n| n.kind());
         let node = match kind {
             Some(NodeKind::Ff) => make_ff_box(design, b, scope_path, &mut pins),
             Some(NodeKind::Comb) | Some(NodeKind::Latch) | Some(NodeKind::Assign) => {
-                make_logic_box(design, b, &mut pins)
+                make_logic_box(design, b, &mut pins).map(|mut n| {
+                    if let Some(&gates) = anchors.collapsed_gate_blocks.get(&b) {
+                        n.expandable = true;
+                        n.gate_count = Some(gates);
+                    }
+                    n
+                })
             }
             Some(NodeKind::Memory) => make_memory_box(design, b, scope_path, &mut pins),
             // Gate-level primitives (#157) only reach `boxes` under `GateLevel`,
@@ -1734,6 +2351,12 @@ pub fn scope_graph_with(
     {
         let mut seed: std::collections::HashSet<NodeId> = anchors.box_set.clone();
         for &b in &anchors.boxes {
+            if let Some(meta) = anchors.folded_boxes.get(&b) {
+                for &m in &meta.members {
+                    seed_folded_subtree(design, m, &mut seed);
+                }
+                continue;
+            }
             let Some(bn) = design.node(b) else { continue };
             match bn.kind() {
                 NodeKind::Instance => {
@@ -1900,10 +2523,19 @@ pub fn scope_graph_with(
                 continue;
             }
             let Some(parent) = pn.parent() else { continue };
-            if !anchors.box_set.contains(&parent) || !is_kind(design, parent, NodeKind::Instance) {
+            if !is_kind(design, parent, NodeKind::Instance) {
                 continue;
             }
-            let anchor = (e.port, e.select.map(str::to_string));
+            let anchor = if anchors.box_set.contains(&parent) {
+                (e.port, e.select.map(str::to_string))
+            } else if let Some(rep) = anchors.owning_box(design, parent) {
+                if !anchors.folded_boxes.contains_key(&rep) {
+                    continue;
+                }
+                (rep, None)
+            } else {
+                continue;
+            };
             match e.dir {
                 Dir::Out => drivers.entry(key).or_default().push(anchor),
                 Dir::In => loads.entry(key).or_default().push(anchor),
@@ -1985,6 +2617,7 @@ pub fn scope_graph_with(
                             bundle: false,
                             dangling: false,
                             constant: None,
+                            stub: None,
                         });
                     }
                 }
@@ -2055,12 +2688,76 @@ pub fn scope_graph_with(
     // value is carried on `SchPort.constant` by `make_gate_box`), so — unlike the
     // instance-port tie-off above — no separate source node is synthesized.
 
+    // Global-net stubbing (#425): nets exceeding `lod.global_fanout` in-scope wires
+    // render as explicit local named port stubs (`SchPort.stub`) rather than routing
+    // hundreds of crossing wires through ELK. Every stubbed pin retains its canonical
+    // `path` so clicking/right-clicking still cross-probes to source and waveform.
+    let mut stubbed_nets: Vec<StubbedNet> = Vec::new();
+    let mut stubbed_pins: std::collections::HashMap<NodeId, (String, String)> =
+        std::collections::HashMap::new();
+    if lod.global_fanout > 0 {
+        let expanded_nets: std::collections::HashSet<&str> =
+            lod.expanded_nets.iter().map(String::as_str).collect();
+        let mut net_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for e in &edges {
+            if let Some(np) = e.net_path.as_deref() {
+                if !expanded_nets.contains(np) {
+                    *net_counts.entry(np.to_string()).or_default() += 1;
+                }
+            }
+        }
+        let mut stubbed_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (path, count) in net_counts {
+            if count >= lod.global_fanout {
+                let name = relative_to(&path, scope_path);
+                stubbed_nets.push(StubbedNet {
+                    name,
+                    path: path.clone(),
+                    fanout: count as u32,
+                });
+                stubbed_set.insert(path);
+            }
+        }
+        if !stubbed_set.is_empty() {
+            stubbed_nets.sort_by(|a, b| b.fanout.cmp(&a.fanout).then_with(|| a.path.cmp(&b.path)));
+            edges.retain(|e| {
+                let Some(np) = e.net_path.as_deref() else {
+                    return true;
+                };
+                if !stubbed_set.contains(np) {
+                    return true;
+                }
+                let short = relative_to(np, scope_path);
+                stubbed_pins
+                    .entry(e.source)
+                    .or_insert_with(|| (short.clone(), np.to_string()));
+                stubbed_pins
+                    .entry(e.target)
+                    .or_insert_with(|| (short, np.to_string()));
+                false
+            });
+            for node in &mut nodes {
+                for p in &mut node.ports {
+                    if let Some((short, np)) = stubbed_pins.get(&p.id) {
+                        p.stub = Some(short.clone());
+                        if p.path.is_empty() {
+                            p.path = np.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Mark dangling output pins on synthesized logic boxes (#118) — an FF/comb/
     // assign output that nothing in this scope reads stays visible (dimmed by
     // the frontend) instead of being pruned, so a write-only register still
-    // shows its Q with the signal's name.
-    let wired: std::collections::HashSet<NodeId> =
+    // shows its Q with the signal's name. Stubbed pins are connected via global
+    // stubs and are not dangling.
+    let mut wired: std::collections::HashSet<NodeId> =
         edges.iter().flat_map(|e| [e.source, e.target]).collect();
+    wired.extend(stubbed_pins.keys().copied());
     for node in &mut nodes {
         let gate = is_gate(design, node.id);
         if !(is_logic_box(design, node.id) || gate) {
@@ -2096,6 +2793,9 @@ pub fn scope_graph_with(
         root: scope_path.to_string(),
         nodes,
         edges,
+        stubbed_nets,
+        folded_arrays: anchors.folded_arrays,
+        collapsed_blocks: anchors.collapsed_blocks,
     })
 }
 
@@ -2847,6 +3547,7 @@ fn make_signal_stub(design: &Design, sig: NodeId, side: Side) -> Option<SchNode>
             bundle: false,
             dangling: false,
             constant: None,
+            stub: None,
             more: None,
         }],
         module: None,
@@ -2855,6 +3556,8 @@ fn make_signal_stub(design: &Design, sig: NodeId, side: Side) -> Option<SchNode>
         mem_depth: None,
         mem_width: None,
         init_source: None,
+        array_count: None,
+        gate_count: None,
     })
 }
 
@@ -4080,6 +4783,9 @@ pub fn trace_graph(
         nodes,
         edges,
         truncated,
+        stubbed_nets: Vec::new(),
+        folded_arrays: Vec::new(),
+        collapsed_blocks: Vec::new(),
     }
 }
 
@@ -4150,6 +4856,9 @@ pub fn cone(design: &Design, start: NodeId, dir: Dir, depth: usize) -> Schematic
         nodes,
         edges,
         truncated: false,
+        stubbed_nets: Vec::new(),
+        folded_arrays: Vec::new(),
+        collapsed_blocks: Vec::new(),
     }
 }
 

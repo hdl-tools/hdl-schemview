@@ -171,12 +171,26 @@ only one of them. The path alone would join the bits of one net (`core_trap[0]`,
 `renderSchematic` still derives `edgeLabelText` for every edge so all fan-out segments feed
 the single `<text>` label's viewport placement.
 
-**Interface trunk wires.** The backend emits one `SchEdge` per member tap — that is the
-cross-probe truth — and the frontend collapses each (raw port, consumer box, wall) group
-into a single ELK edge anchored at a representative member pin (`trunkGroups`/`gatherBar`),
-re-fanning the members via a gather bar just off the wall. Stubs cross-probe per member,
-the trunk and bar cross-probe the bundle, and selection links both ways: a bundle lights
-its stubs, a stub lights itself and the trunk, never its siblings.
+**Interface & parallel-wire trunk wires (#117, #425).** The backend emits one `SchEdge`
+per member tap — that is the cross-probe truth — and the frontend collapses each (raw
+port, consumer box, wall) group into a single ELK edge anchored at a representative member
+pin (`trunkGroups`/`gatherBar`), re-fanning the members via a gather bar just off the wall.
+Stubs cross-probe per member, the trunk and bar cross-probe the bundle, and selection links
+both ways: a bundle lights its stubs, a stub lights itself and the trunk, never its
+siblings. Point-to-point parallel wires between two non-boundary box walls with `>= 4`
+members (`PARALLEL_TRUNK_MIN`) similarly collapse into a dual-sided trunk with gather bars
+on both the driving and receiving walls, keeping per-member cross-probing on every stub.
+
+**Dense-scope LoD & LRU layout cache (#425).** In hierarchy mode `scope_graph` applies
+default `ScopeLod` thresholds: stubbed high-fanout nets render as clickable `.pin-stub`
+tags beside each pin (carrying `dataset.netPath` and highlighting with the net), folded
+generate arrays draw a stacked back-card (`.array-stack`) and `×N` badge, and collapsed
+gate-level logic blocks draw a `+N gates` badge. Double-clicking a folded array or
+collapsed block expands it in place via per-scope `ScopeLod` overrides, and `#trace-banner`
+surfaces an explicit summary with one-click expand/reset buttons (`Show all wires`,
+`Expand arrays`, `Expand gates`, `Reset LoD`). Laid-out hierarchy graphs are held in a
+bounded 16-entry LRU `layoutCache` keyed by `(designGen, projection, lod, root, counts)`
+(cleared on design reload) so revisiting a scope via breadcrumbs or the tree skips ELK.
 
 ### Pan & zoom
 

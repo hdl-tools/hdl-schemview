@@ -15,6 +15,7 @@ import type {
   ProbeResponse,
   Projection,
   SchematicGraph,
+  ScopeLod,
   SignalEntry,
   SignalQuery,
   SignalValues,
@@ -78,8 +79,8 @@ export const api = {
   // omit) keeps today's one-box-per-process view; "gate-level" dissolves each
   // combinational block into its gate/mux primitives. `undefined` is dropped from
   // the payload, so the Rust `Option<Projection>` resolves to ProcessLevel.
-  scopeGraph: (scope: string, sessionId?: string, projection?: Projection) =>
-    invoke<SchematicGraph>("scope_graph", { sessionId, scope, projection }),
+  scopeGraph: (scope: string, sessionId?: string, projection?: Projection, lod?: ScopeLod) =>
+    invoke<SchematicGraph>("scope_graph", { sessionId, scope, projection, lod }),
   hierarchyTree: (scope: string, depth: number, sessionId?: string) =>
     invoke<TreeNode>("hierarchy_tree", { sessionId, scope, depth }),
   // The signals inside a scope, for a waveform pane's signal picker (#171).

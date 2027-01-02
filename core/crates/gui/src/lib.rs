@@ -24,11 +24,14 @@ use svxprobe_matcher::MatchOptions;
 pub use svxprobe_model::Dir;
 use svxprobe_model::{Design, EnumMember, NameRefView, NodeId, NodeKind, NodeView, Range};
 use svxprobe_schematic::{
-    is_navigable_scope, module_of, pin_width, scope_graph, scope_graph_with, trace_graph, TraceStep,
+    is_navigable_scope, module_of, pin_width, scope_graph, scope_graph_lod, scope_graph_with,
+    trace_graph, TraceStep,
 };
 // Re-exported so the shell and tests name the projection + graph DTOs through the
 // session crate (the Tauri layer's single import surface), not the schematic crate.
-pub use svxprobe_schematic::{ConeLimits, Projection, SchematicGraph};
+pub use svxprobe_schematic::{
+    CollapsedBlock, ConeLimits, FoldedArray, Projection, SchematicGraph, ScopeLod, StubbedNet,
+};
 pub use svxprobe_wave::{BitSlice, MarkerValue, SignalQuery, SignalWindow, WindowSegment};
 use svxprobe_wave::{LoadedWave, SignalValues, TraceTimescale};
 use svxprobe_xprobe::{CrossProbe, Resolution, Selection, TraceMatch, WaveTarget};
@@ -795,6 +798,16 @@ impl Session {
     /// gate-level toggle here.
     pub fn scope_graph_with(&self, scope: &str, projection: Projection) -> Option<SchematicGraph> {
         scope_graph_with(self.cross.design(), scope, projection)
+    }
+
+    /// [`scope_graph_with`] with explicit level-of-detail compression controls (#425).
+    pub fn scope_graph_lod(
+        &self,
+        scope: &str,
+        projection: Projection,
+        lod: &ScopeLod,
+    ) -> Option<SchematicGraph> {
+        scope_graph_lod(self.cross.design(), scope, projection, lod)
     }
 
     /// The instance-hierarchy tree under `scope`, `depth` levels deep (#92).

@@ -24,7 +24,7 @@ use serde::Serialize;
 use svxprobe_gui::appimage::user_path;
 use svxprobe_gui::{
     BitSlice, ConeLimits, DesignOrigin, HarnessReport, MarkerValue, NameRefDto, ProbeResponse,
-    Projection, Session, SignalEntry, SignalQuery, SourceFile, StartupArgs, StartupError,
+    Projection, ScopeLod, Session, SignalEntry, SignalQuery, SourceFile, StartupArgs, StartupError,
     TraceStepReq, TreeNode,
 };
 
@@ -339,17 +339,19 @@ async fn unload_design(state: State<'_, AppState>, session_id: Option<String>) -
 }
 
 /// `async` + `spawn_blocking` because dense or gate-level scopes can build thousands
-/// of boxes and edges (#266, #420).
+/// of boxes and edges (#266, #420). Applies [`ScopeLod::default`] when `lod` is omitted (#425).
 #[tauri::command]
 async fn scope_graph(
     state: State<'_, AppState>,
     session_id: Option<String>,
     scope: String,
     projection: Option<Projection>,
+    lod: Option<ScopeLod>,
 ) -> CmdResult<SchematicGraph> {
     let projection = projection.unwrap_or_default();
+    let lod = lod.unwrap_or_default();
     blocking_session(&state, session_id, move |s| {
-        s.scope_graph_with(&scope, projection)
+        s.scope_graph_lod(&scope, projection, &lod)
             .ok_or_else(|| format!("scope not found: {scope}"))
     })
     .await
@@ -854,7 +856,7 @@ mod tests {
         std::thread::spawn(move || probe.send(clk(&handle)));
         let handle = app.handle().clone();
         spawn(async move {
-            let graph = scope_graph(handle.state(), None, "picorv32_soc".into(), None).await;
+            let graph = scope_graph(handle.state(), None, "picorv32_soc".into(), None, None).await;
             tx.send(graph.unwrap().root)
         });
         let answer = || answer.recv_timeout(Duration::from_secs(10));
@@ -1092,7 +1094,7 @@ mod tests {
         let h1 = app.handle().clone();
         let t1 = tx.clone();
         spawn(async move {
-            let g = scope_graph(h1.state(), None, "picorv32_soc".into(), None)
+            let g = scope_graph(h1.state(), None, "picorv32_soc".into(), None, None)
                 .await
                 .unwrap();
             t1.send(g.root).unwrap();

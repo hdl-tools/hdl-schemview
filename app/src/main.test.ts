@@ -649,19 +649,18 @@ describe("moving between scopes (#354)", () => {
     });
 
     it("does not give it the zoom of the scope before it", async () => {
-      const fitted = zoomed();
       tree("top.v");
       await settled("top.v");
       const zoom = zoomIn();
-      // Leave the top again before it is drawn: the canvas is empty and the zoom still v's.
-      crumb(0);
+      // Leave an uncached scope before it is drawn: the canvas is empty and the zoom still v's.
+      tree("top.u");
       await vi.waitFor(() => expect($("schematic").childElementCount).toBe(0), { interval: 0 });
       tree("top.v");
       await settled("top.v");
       expect(zoomed()).toBe(zoom);
-      crumb(0);
-      await settled("top");
-      expect(zoomed()).toBe(fitted);
+      tree("top.u");
+      await settled("top.u");
+      expect(zoomed()).not.toBe(zoom);
     });
 
     it("restores its zoom if the tab is hidden before the next scope is there", async () => {
@@ -2874,3 +2873,157 @@ describe("redrawing the waveform (#333)", () => {
     }
   });
 });
+
+describe("dense-scope LoD and layout cache (#425)", () => {
+  it("surfaces LoD compression in the banner, renders stubs/badges, and expands on click or dblclick", async () => {
+    const lodGraph = {
+      root: "top",
+      nodes: [
+        {
+          id: 1,
+          kind: "GenBlock",
+          label: "g_tile[0..15]",
+          path: "top.g_tile",
+          expandable: true,
+          module: "tile",
+          arrayCount: 16,
+          ports: [{ id: 10, name: "clk", side: "west" as const, path: "top.clk", stub: "clk" }],
+        },
+        {
+          id: 2,
+          kind: "Comb",
+          label: "comb",
+          path: "top.$comb",
+          expandable: true,
+          gateCount: 120,
+          ports: [],
+        },
+      ],
+      edges: [],
+      stubbedNets: [{ name: "clk", path: "top.clk", fanout: 32 }],
+      foldedArrays: [{ label: "g_tile[0..15]", path: "top.g_tile", count: 16 }],
+      collapsedBlocks: [{ path: "top.$comb", gates: 120 }],
+    };
+    api.scopeGraph.mockResolvedValue(lodGraph);
+    await load();
+    await vi.waitFor(() => expect($("schematic").querySelector("svg")).not.toBeNull());
+
+    // LoD banner explicitly lists stubbed nets, folded arrays, and collapsed gate blocks.
+    const banner = $("trace-banner");
+    expect(banner.hidden).toBe(false);
+    expect(banner.textContent).toContain("1 global net stubbed (clk)");
+    expect(banner.textContent).toContain("1 array folded (16 instances)");
+    expect(banner.textContent).toContain("1 logic block collapsed (120 gates)");
+
+    // Pin stub carries canonical net path; folded array gets stacked card & ×16 badge;
+    // collapsed block gets +120 gates badge.
+    const stubEl = $("schematic").querySelector<SVGTextElement>(".pin-stub")!;
+    expect(stubEl).not.toBeNull();
+    expect(stubEl.dataset.netPath).toBe("top.clk");
+    expect($("schematic").querySelector(".array-stack")).not.toBeNull();
+    const sublabels = [...$("schematic").querySelectorAll(".box-sublabel")].map((e) => e.textContent);
+    expect(sublabels).toContain("(tile) ×16");
+    expect(sublabels).toContain("+120 gates");
+
+    // Double-clicking the folded array expands it via expandedArrays (does not drill).
+    const arrRect = $("schematic").querySelector<SVGRectElement>('rect.box[data-node-id="1"]')!;
+    arrRect.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await vi.waitFor(() =>
+      expect(api.scopeGraph).toHaveBeenLastCalledWith(
+        "top",
+        undefined,
+        "process-level",
+        expect.objectContaining({ expandedArrays: ["top.g_tile"] }),
+      ),
+    );
+
+    // Double-clicking the collapsed logic block adds it to expandedBlocks.
+    await vi.waitFor(() =>
+      expect($("schematic").querySelector('rect.box[data-node-id="2"]')).not.toBeNull(),
+    );
+    const blkRect = $("schematic").querySelector<SVGRectElement>('rect.box[data-node-id="2"]')!;
+    blkRect.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await vi.waitFor(() =>
+      expect(api.scopeGraph).toHaveBeenLastCalledWith(
+        "top",
+        undefined,
+        "process-level",
+        expect.objectContaining({
+          expandedArrays: ["top.g_tile"],
+          expandedBlocks: ["top.$comb"],
+        }),
+      ),
+    );
+
+    // Clicking "Show all wires" disables globalFanout stubbing for this scope.
+    const showAll = [...banner.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Show all wires"),
+    )!;
+    showAll.click();
+    await vi.waitFor(() =>
+      expect(api.scopeGraph).toHaveBeenLastCalledWith(
+        "top",
+        undefined,
+        "process-level",
+        expect.objectContaining({ globalFanout: 0 }),
+      ),
+    );
+
+    // Clicking "Reset LoD" clears the per-scope override (reverts to default 3-arg call).
+    const resetBtn = [...banner.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Reset LoD"),
+    )!;
+    resetBtn.click();
+    await vi.waitFor(() =>
+      expect(api.scopeGraph).toHaveBeenLastCalledWith("top", undefined, "process-level"),
+    );
+  });
+
+  it("reuses the LRU layout cache on revisit and clears it on design reload", async () => {
+    const elkMod = await import("./elk");
+    const layoutSpy = vi.fn(async (g: any) => ({
+      ...g,
+      width: 200,
+      height: 120,
+      children: (g.children ?? []).map((c: any, i: number) => ({ ...c, x: i * 100, y: 10 })),
+      edges: [],
+    }));
+    elkMod._setElkFactoryForTest(async () => ({ layout: layoutSpy }));
+    try {
+      const topG = {
+        root: "top",
+        nodes: [{ id: 1, kind: "Instance", label: "u", path: "top.u", expandable: true, ports: [] }],
+        edges: [],
+      };
+      const subG = {
+        root: "top.u",
+        nodes: [{ id: 2, kind: "Instance", label: "leaf", path: "top.u.leaf", expandable: false, ports: [] }],
+        edges: [],
+      };
+      api.scopeGraph.mockImplementation(async (scope: string) => (scope === "top.u" ? subG : topG));
+
+      await load();
+      await vi.waitFor(() => expect($("schematic").querySelector("svg")).not.toBeNull());
+      expect(layoutSpy).toHaveBeenCalledTimes(1);
+
+      // Drill into top.u (cache miss -> layout #2).
+      const box = $("schematic").querySelector<SVGRectElement>('rect.box[data-node-id="1"]')!;
+      box.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      await vi.waitFor(() => expect($("breadcrumb").textContent).toBe("top / u"));
+      await vi.waitFor(() => expect(layoutSpy).toHaveBeenCalledTimes(2));
+
+      // Return to top via breadcrumb (cache hit -> ELK NOT called again!).
+      $("breadcrumb").querySelectorAll<HTMLElement>("span")[0].click();
+      await vi.waitFor(() => expect($("breadcrumb").textContent).toBe("top"));
+      await flush();
+      expect(layoutSpy).toHaveBeenCalledTimes(2);
+
+      // Reloading a design clears layoutCache -> layout #3.
+      await load();
+      await vi.waitFor(() => expect(layoutSpy).toHaveBeenCalledTimes(3));
+    } finally {
+      elkMod._setElkFactoryForTest(null);
+    }
+  });
+});
+
