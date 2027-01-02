@@ -922,6 +922,44 @@ fn run_wave_load(args: &ScenarioArgs) -> Result<String, String> {
     drop(bus_json);
     drop(bus_vals);
 
+    let max_t = wave.max_time();
+    let t_cw = Instant::now();
+    let clk_win = wave
+        .signal_window(clk_ref, 0, max_t, 1200, None)
+        .map_err(|e| format!("signal_window(clk): {e:#}"))?;
+    let clk_win_bytes = clk_win.to_bytes();
+    let clk_window_ms = t_cw.elapsed().as_secs_f64() * 1e3;
+    let clk_window_kb = clk_win_bytes.len() as f64 / 1e3;
+    let clk_window_segs = clk_win.segments.len();
+    drop(clk_win_bytes);
+    drop(clk_win);
+
+    let t_bw = Instant::now();
+    let bus_win = wave
+        .signal_window(bus_ref, 0, max_t, 1200, None)
+        .map_err(|e| format!("signal_window(bus): {e:#}"))?;
+    let bus_win_bytes = bus_win.to_bytes();
+    let bus_window_ms = t_bw.elapsed().as_secs_f64() * 1e3;
+    let bus_window_kb = bus_win_bytes.len() as f64 / 1e3;
+    let bus_window_segs = bus_win.segments.len();
+    drop(bus_win_bytes);
+    drop(bus_win);
+
+    let t_sw = Instant::now();
+    let slice_win = wave
+        .signal_window(
+            bus_ref,
+            0,
+            max_t,
+            1200,
+            Some(svxprobe_wave::BitSlice { hi: 7, lo: 0 }),
+        )
+        .map_err(|e| format!("signal_window(bus[7:0]): {e:#}"))?;
+    let slice_win_bytes = slice_win.to_bytes();
+    let slice_window_ms = t_sw.elapsed().as_secs_f64() * 1e3;
+    drop(slice_win_bytes);
+    drop(slice_win);
+
     let wall = t_total.elapsed().as_secs_f64();
 
     let mut rec = Record::default();
@@ -931,10 +969,17 @@ fn run_wave_load(args: &ScenarioArgs) -> Result<String, String> {
         .num("clk_values_ms", clk_values_ms)
         .num("clk_json_ms", clk_json_ms)
         .num("clk_json_mb", clk_json_mb)
+        .num("clk_window_ms", clk_window_ms)
+        .num("clk_window_kb", clk_window_kb)
+        .int("clk_window_segs", clk_window_segs as u64)
         .int("bus_changes", bus_changes as u64)
         .num("bus_values_ms", bus_values_ms)
         .num("bus_json_ms", bus_json_ms)
-        .num("bus_json_mb", bus_json_mb);
+        .num("bus_json_mb", bus_json_mb)
+        .num("bus_window_ms", bus_window_ms)
+        .num("bus_window_kb", bus_window_kb)
+        .int("bus_window_segs", bus_window_segs as u64)
+        .num("slice_window_ms", slice_window_ms);
     let line = finish(rec, args, wall);
     drop(wave);
     Ok(line)

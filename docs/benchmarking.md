@@ -706,6 +706,20 @@ and cones):
 | `golden` `nav` `scope_graph` p50 / mean | 1,240 / 1,326 µs | **184 / 348 µs** | **6.7× / 3.8×** |
 | `golden` `nav` `cone_with` (102 boxes, truncated) | 14.50 ms | **6.44 ms** | **2.25×** |
 
+### Wave 4b windowed binary waveform queries (2027-01-02, #423)
+
+Same 4-core Linux cloud VM, release `scenario --basis wave --mode wave_load --toggles 1000000`
+(18.09 MB VCD, 1M clock toggles + 200K 32-bit bus toggles, 1200 px viewport), comparing
+full-history `signal_values` + JSON against pixel-decimated `signal_window` + binary IPC:
+
+| metric | full `signal_values` + JSON | `signal_window(1200px)` + binary | improvement |
+| --- | --: | --: | --: |
+| 1M-toggle clock (`clk`) query + encode | 306.17 ms (`269.29 + 36.89`) | **5.01 ms** | **61× faster** |
+| 1M-toggle clock (`clk`) IPC payload | 10.89 MB | **26.44 KB** (1,201 segs) | **412× smaller** |
+| 200K-toggle 32-bit bus (`data_bus`) query + encode | 119.49 ms (`104.74 + 14.75`) | **6.67 ms** | **18× faster** |
+| 200K-toggle 32-bit bus (`data_bus`) IPC payload | 8.38 MB | **63.62 KB** (1,200 segs) | **132× smaller** |
+| Lazy 8-bit sub-bus slice (`data_bus[7:0]`) | full-bus clone in JS | **3.86 ms** (zero JS array clone) | — |
+
 ## Handing the results over
 
 Paste the whole generated markdown file. It is self-contained: environment (CPU, RAM,

@@ -7,13 +7,16 @@
 // payload, so the Rust `Option<String>` resolves to the default.
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  BitSlice,
   ConeLimits,
   Loaded,
+  MarkerValue,
   NameRefDto,
   ProbeResponse,
   Projection,
   SchematicGraph,
   SignalEntry,
+  SignalQuery,
   SignalValues,
   SourceFile,
   StartupArgs,
@@ -118,6 +121,22 @@ export const api = {
 
   signalValues: (signalRef: number, sessionId?: string) =>
     invoke<SignalValues>("signal_values", { sessionId, signalRef }),
+  // Pixel-decimated waveform window over [t0, t1] at widthPx as a raw binary ArrayBuffer (#423).
+  // Timestamps are decimal strings so 64-bit ticks > 2^53 survive JSON without truncation.
+  signalWindow: (
+    signalRef: number,
+    t0: string,
+    t1: string,
+    widthPx: number,
+    slice?: BitSlice,
+    sessionId?: string,
+  ) => invoke<ArrayBuffer>("signal_window", { sessionId, signalRef, t0, t1, widthPx, slice }),
+  // Batch marker readout at exact 64-bit tick `t` (omit for latest sample, #423).
+  valuesAt: (queries: SignalQuery[], t?: string, sessionId?: string) =>
+    invoke<MarkerValue[]>("values_at", { sessionId, queries, t }),
+  // Closest value-change tick to `t` across `signalRefs`, as a decimal string (#423).
+  nearestEdge: (signalRefs: number[], t: string, sessionId?: string) =>
+    invoke<string | null>("nearest_edge", { sessionId, signalRefs, t }),
   unloadSignals: (signalRefs: number[], sessionId?: string) =>
     invoke<void>("unload_signals", { sessionId, signalRefs }),
   // A file's text, with U+FFFD for whatever is not UTF-8. Stays the same until the next
@@ -134,5 +153,8 @@ export const api = {
     invoke<NameRefDto[]>("name_refs", { sessionId, file }),
   traceTimescale: (sessionId?: string) =>
     invoke<TraceTimescale | null>("trace_timescale", { sessionId }),
+  // Largest raw tick in the trace as a decimal string (#423).
+  traceMaxTime: (sessionId?: string) =>
+    invoke<string>("trace_max_time", { sessionId }),
   startupArgs: () => invoke<StartupArgs | null>("startup_args", {}),
 };

@@ -279,6 +279,35 @@ fn samples() -> String {
     let views = [json!("process-level"), json!("gate-level")];
     let views: Vec<Projection> = s.request("Projection", &views);
     assert_eq!(views, [Projection::ProcessLevel, Projection::GateLevel]);
+
+    s.answer(
+        "MarkerValue",
+        &[
+            svxprobe_gui::MarkerValue {
+                kind: ValueKind::Bits,
+                value: "1010".into(),
+                prev: Some("0000".into()),
+            },
+            svxprobe_gui::MarkerValue {
+                kind: ValueKind::Real,
+                value: "1.5".into(),
+                prev: None,
+            },
+        ],
+    );
+    let slices = [json!({"hi": 7, "lo": 0})];
+    let slices: Vec<svxprobe_gui::BitSlice> = s.request("BitSlice", &slices);
+    assert_eq!(slices, [svxprobe_gui::BitSlice { hi: 7, lo: 0 }]);
+    let queries = [
+        json!({"signalRef": 1}),
+        json!({"signalRef": 2, "slice": {"hi": 7, "lo": 0}}),
+    ];
+    let queries: Vec<svxprobe_gui::SignalQuery> = s.request("SignalQuery", &queries);
+    assert_eq!(queries[0].slice, None);
+    assert_eq!(
+        queries[1].slice,
+        Some(svxprobe_gui::BitSlice { hi: 7, lo: 0 })
+    );
     s.0
 }
 

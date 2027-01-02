@@ -30,6 +30,7 @@ import {
 } from "./elk";
 import type { FfRole, LabelGeom, LabelPlacement, PinPoint, Pt, TrunkGroup } from "./elk";
 import type {
+  BitSlice,
   Dir,
   Loaded,
   NameRefDto,
@@ -39,6 +40,7 @@ import type {
   SchNode,
   SchPort,
   SignalEntry,
+  SignalQuery,
   SignalValues,
   SourceFile,
   SourceLoc,
@@ -92,31 +94,34 @@ import {
 } from "./prefs";
 import { decodeWave, encodeWave, type LoadSpec } from "./snapshot";
 import {
+  decodeSignalWindow,
   defaultDisplayUnit,
   displayScale,
+  drawRulerExact,
   drawTrack,
-  drawRuler,
+  drawTrackWindow,
+  exactMaxTime,
+  exactXToTime,
   flattenLanes,
+  formatMarkerValue,
   isShown,
   laneCounterSeeds,
-  maxTime,
   moveLaneTo,
   nearestEdge,
   normalizeGroups,
-  panWindow,
-  reresolveLane,
+  panWindowExact,
   shownPaths,
   sliceValues,
   TRACK_H,
   valueAtMarker,
   visibleLanes,
   workingGroupIndex,
-  xToTime,
-  zoomWindow,
+  zoomWindowExact,
+  type DecodedWindow,
   type DisplayUnit,
-  type Markers,
+  type ExactMarkers,
+  type ExactTimeWindow,
   type Radix,
-  type TimeWindow,
   type WaveGroup,
   type WaveTrace,
 } from "./wave";
@@ -196,10 +201,12 @@ const state = {
   // one always-empty trailing group. Lanes append to the working group; reordered/removed
   // via the per-lane controls, regrouped via the name-cell menu. Reset on model reload.
   groups: [] as WaveGroup[],
-  // Visible waveform time window (null = full window, derived from maxTime) and the
-  // A (left-click) / B (right-click) markers. Reset on model reload (#16).
-  waveView: null as TimeWindow | null,
-  markers: { a: null, b: null } as Markers,
+  // Visible waveform time window (null = full window, derived from traceMaxTime) and the
+  // A (left-click) / B (right-click) markers in exact 64-bit ticks (#16, #423).
+  waveView: null as ExactTimeWindow | null,
+  markers: { a: null, b: null } as ExactMarkers,
+  // Largest raw timestamp reported by the loaded trace, for full-window scaling (#423).
+  traceMaxTime: 0n as bigint,
   // Trace timescale (tick → physical time) and the chosen display unit for the
   // ruler/readout. Fetched on load; null timescale → raw-tick display (#16).
   timescale: null as TraceTimescale | null,
@@ -293,7 +300,16 @@ function saveWaveSnapshot(label: string) {
   const { loaded: load, groups, waveView, markers, waveUnit } = state;
   localStorage.setItem(
     detachWaveKey(label),
-    encodeWave({ load, groups, waveView, markers, waveUnit }),
+    encodeWave({
+      load,
+      groups,
+      waveView: waveView ? { t0: Number(waveView.t0), t1: Number(waveView.t1) } : null,
+      markers: {
+        a: markers.a != null ? Number(markers.a) : null,
+        b: markers.b != null ? Number(markers.b) : null,
+      },
+      waveUnit,
+    }),
   );
 }
 
@@ -487,6 +503,7 @@ async function load() {
     state.waveView = null;
     state.markers = { a: null, b: null };
     state.timescale = await api.traceTimescale();
+    state.traceMaxTime = await fetchTraceMaxTime();
     state.waveUnit = defaultDisplayUnit(state.timescale);
     syncUnitSelect();
     renderWaves();
@@ -3720,10 +3737,60 @@ function drawLines(
 }
 
 const RULER_H = 16;
+const DEFAULT_WAVE_WIDTH_PX = 800;
 
-// The visible time window, defaulting to the full data window when unset.
-function currentView(): TimeWindow {
-  return state.waveView ?? { t0: 0, t1: maxTime(laneList()) };
+function emptySignalValues(kind: ValueKind = "bits"): SignalValues {
+  return { kind, times: [], values: [] };
+}
+
+function laneSignalRef(tr: WaveTrace): number {
+  return tr.sourceRef ?? tr.ref;
+}
+
+function laneKind(tr: WaveTrace): ValueKind {
+  return tr.window?.kind ?? tr.markerVal?.kind ?? tr.values.kind;
+}
+
+function windowKey(view: ExactTimeWindow, widthPx: number): string {
+  return `${view.t0}:${view.t1}:${Math.max(1, Math.round(widthPx))}`;
+}
+
+function currentWaveWidthPx(): number {
+  const list = document.getElementById("wave-list");
+  const el = list?.querySelector<HTMLElement>(".wave-track, .wave-ruler");
+  return el && el.clientWidth > 0 ? el.clientWidth : DEFAULT_WAVE_WIDTH_PX;
+}
+
+async function fetchTraceMaxTime(): Promise<bigint> {
+  try {
+    const raw = await api.traceMaxTime(sid);
+    return raw ? BigInt(raw) : 0n;
+  } catch {
+    return 0n;
+  }
+}
+
+async function fetchLaneWindow(
+  signalRef: number,
+  view: ExactTimeWindow,
+  widthPx: number,
+  slice?: BitSlice,
+): Promise<DecodedWindow> {
+  const w = Math.max(1, Math.round(widthPx));
+  const buf = await api.signalWindow(
+    signalRef,
+    view.t0.toString(),
+    view.t1.toString(),
+    w,
+    slice,
+    sid,
+  );
+  return decodeSignalWindow(buf);
+}
+
+// The visible time window in exact 64-bit ticks, defaulting to the full trace window (#423).
+function currentView(): ExactTimeWindow {
+  return state.waveView ?? { t0: 0n, t1: exactMaxTime(laneList(), state.traceMaxTime) };
 }
 
 // Rebuild the waveform pane: a top ruler row, then, per group (#182), a collapsible
@@ -4061,6 +4128,64 @@ function redrawTracks() {
   });
 }
 
+// Generation counters so stale async window or marker replies are dropped (#423).
+let waveWinGen = 0;
+let markerValGen = 0;
+
+// Refresh pixel-decimated windows from Rust for any visible backend-backed lane whose
+// cached window doesn't match `(view, widthPx)`. Coalesced per animation frame; during
+// pan/zoom `paintTracks` paints cached segments immediately and this fills crisp detail.
+async function refreshWaveWindows(
+  stale: { lane: WaveTrace; widthPx: number; key: string }[],
+  view: ExactTimeWindow,
+) {
+  const myGen = ++waveWinGen;
+  const myDesign = designGen;
+  let updated = false;
+  await Promise.all(
+    stale.map(async ({ lane, widthPx, key }) => {
+      const ref = laneSignalRef(lane);
+      if (ref < 0) return;
+      try {
+        const win = await fetchLaneWindow(ref, view, widthPx, lane.slice);
+        if (myGen !== waveWinGen || myDesign !== designGen) return;
+        lane.window = win;
+        lane.width = win.width;
+        lane.fetchedKey = key;
+        if (win.maxTime > state.traceMaxTime) state.traceMaxTime = win.maxTime;
+        updated = true;
+      } catch {
+        /* keep previous cached window on transient error */
+      }
+    }),
+  );
+  if (updated && myGen === waveWinGen && myDesign === designGen) redrawTracks();
+}
+
+// Fetch marker A values in one batched IPC call for all backend-backed lanes (#423).
+async function refreshMarkerValues() {
+  const lanes = laneList().filter(
+    (l) => laneSignalRef(l) >= 0 && l.values.times.length === 0,
+  );
+  if (!lanes.length) return;
+  const myGen = ++markerValGen;
+  const myDesign = designGen;
+  const queries: SignalQuery[] = lanes.map((l) => ({
+    signalRef: laneSignalRef(l),
+    slice: l.slice,
+  }));
+  try {
+    const res = await api.valuesAt(queries, state.markers.a?.toString(), sid);
+    if (myGen !== markerValGen || myDesign !== designGen) return;
+    for (let i = 0; i < lanes.length && i < res.length; i++) {
+      lanes[i].markerVal = res[i];
+    }
+    redrawTracks();
+  } catch {
+    /* keep existing readout on error */
+  }
+}
+
 // Size each canvas to its laid-out cell and draw on the current window. All DOM geometry
 // reads are batched up front before any canvas/textContent writes so a multi-lane redraw
 // triggers at most one layout pass, canvases resize only when their width changes, and
@@ -4102,9 +4227,16 @@ function paintTracks() {
   if (ruler) {
     if (ruler.width !== rulerW) ruler.width = rulerW;
     if (ruler.height !== RULER_H) ruler.height = RULER_H;
-    drawRuler(ruler, view, state.markers, scale);
+    drawRulerExact(ruler, view, state.markers, scale);
   }
-  const markerT = state.markers.a ?? Number.POSITIVE_INFINITY;
+  const numView = { t0: Number(view.t0), t1: Number(view.t1) };
+  const numMarkers = {
+    a: state.markers.a != null ? Number(state.markers.a) : null,
+    b: state.markers.b != null ? Number(state.markers.b) : null,
+  };
+  const markerT = numMarkers.a ?? Number.POSITIVE_INFINITY;
+  const stale: { lane: WaveTrace; widthPx: number; key: string }[] = [];
+
   for (let i = 0; i < lanes.length; i++) {
     const tr = lanes[i];
     const radix = tr.radix ?? "hex";
@@ -4113,17 +4245,29 @@ function paintTracks() {
       const w = trackWidths[i];
       if (canvas.width !== w) canvas.width = w;
       if (canvas.height !== TRACK_H) canvas.height = TRACK_H;
-      drawTrack(canvas, tr.values, view, state.markers, radix, tr.enumMap, tr.showName);
+      if (tr.window) {
+        drawTrackWindow(canvas, tr.window, view, state.markers, radix, tr.enumMap, tr.showName);
+        if (laneSignalRef(tr) >= 0 && tr.values.times.length === 0) {
+          const reqW = w > 1 ? w : DEFAULT_WAVE_WIDTH_PX;
+          const key = windowKey(view, reqW);
+          if (tr.fetchedKey !== key) stale.push({ lane: tr, widthPx: reqW, key });
+        }
+      } else {
+        drawTrack(canvas, tr.values, numView, numMarkers, radix, tr.enumMap, tr.showName);
+      }
     }
     const vc = valueLbls[i];
     // Value at the primary marker A (prev -> next when A sits on a transition); the
     // latest value when A is unset. Formatted as the state name or the trace's radix.
     if (vc) {
-      const nextText = valueAtMarker(tr.values, markerT, radix, tr.enumMap, tr.showName);
+      const nextText = tr.markerVal
+        ? formatMarkerValue(tr.markerVal, radix, tr.enumMap, tr.showName)
+        : valueAtMarker(tr.values, markerT, radix, tr.enumMap, tr.showName);
       if (vc.textContent !== nextText) vc.textContent = nextText;
     }
   }
   updateMarkerReadout();
+  if (stale.length) void refreshWaveWindows(stale, view);
 }
 
 // Header readout: A/B timestamps and their delta, in the selected display unit.
@@ -4131,11 +4275,16 @@ function updateMarkerReadout() {
   const { a, b } = state.markers;
   const scale = displayScale(state.timescale, state.waveUnit);
   const u = state.timescale ? ` ${state.waveUnit}` : "";
-  const fmt = (t: number) => `${Math.round(t * scale * 100) / 100}${u}`;
+  const fmt = (t: bigint) => {
+    if (t <= BigInt(Number.MAX_SAFE_INTEGER)) {
+      return `${Math.round(Number(t) * scale * 100) / 100}${u}`;
+    }
+    return scale === 1 ? `${t.toString()}${u}` : `${(Number(t) * scale).toPrecision(8)}${u}`;
+  };
   const parts: string[] = [];
   if (a != null) parts.push(`A ${fmt(a)}`);
   if (b != null) parts.push(`B ${fmt(b)}`);
-  if (a != null && b != null) parts.push(`Δ ${fmt(Math.abs(b - a))}`);
+  if (a != null && b != null) parts.push(`Δ ${fmt(b > a ? b - a : a - b)}`);
   $("wave-readout").textContent = parts.join("   ");
 }
 
@@ -4170,10 +4319,10 @@ function removeLane(key: number) {
   const found = findLane(key);
   if (!found) return;
   const [removed] = found.group.waves.splice(found.index, 1);
-  // Release wellen's decoded buffer once no remaining lane in this window references it (#426).
-  // Negative refs are derived sub-bus lanes and have no backend signal.
-  if (removed.ref >= 0 && !laneList().some((l) => l.ref === removed.ref)) {
-    void api.unloadSignals([removed.ref], sid)?.catch(() => {});
+  // Release wellen's decoded buffer once no remaining lane (or sub-bus) references it (#426, #423).
+  const backendRef = laneSignalRef(removed);
+  if (backendRef >= 0 && !laneList().some((l) => laneSignalRef(l) === backendRef)) {
+    void api.unloadSignals([backendRef], sid)?.catch(() => {});
   }
   renderWaves(); // a group emptied by removal is preserved, not pruned (#188)
 }
@@ -4238,9 +4387,12 @@ function workingGroup(): WaveGroup {
   return state.groups[workingGroupIndex(state.groups)];
 }
 
-// Bit width of a trace, 0 when it has no bits or no values. All values of a signal are
-// equally long.
-function busWidth({ values: { kind, values } }: WaveTrace): number {
+// Bit width of a trace, 0 when it has no bits or no values. Reads from DecodedWindow
+// metadata when windowed (#423), falling back to legacy full values.
+function busWidth(tr: WaveTrace): number {
+  if (tr.window) return tr.window.kind === "bits" ? tr.window.width : 0;
+  if (tr.width !== undefined) return laneKind(tr) === "bits" ? tr.width : 0;
+  const { kind, values } = tr.values;
   return kind === "bits" && values.length ? values[0].length : 0;
 }
 
@@ -4494,7 +4646,7 @@ function openSignalMenu(ev: MouseEvent, key: number) {
       onClick: () => moveLaneToGroup(key, g),
     }));
   const width = busWidth(tr);
-  const notBits = NOT_BITS[tr.values.kind];
+  const notBits = NOT_BITS[laneKind(tr)];
   const noSubBus = notBits || (width > 1 ? "" : "not a bus");
   openContextMenu(ev.clientX, ev.clientY, [
     ...laneProbeItems(),
@@ -4531,22 +4683,57 @@ function openSignalMenu(ev: MouseEvent, key: number) {
 }
 
 // Insert a derived track of parent[hi:lo] right after the parent, in the parent's group.
-// The sub-bus records the signal's path and the bits it takes of it, so a trace swap or a
-// pop-out re-derives it (see reresolveLane). A sub-bus of a sub-bus counts from the bits
-// its parent starts at.
+// Windowed lanes slice lazily in Rust via `sourceRef` + `slice` without cloning full-history
+// arrays (#423); legacy inline-value lanes fall back to `sliceValues`.
 function makeSubBus(key: number, hi: number, lo: number) {
   const found = findLane(key);
   if (!found) return;
   const tr = found.group.waves[found.index];
-  const values = sliceValues(tr.values, hi, lo);
-  if (!values) return; // a trace swap has made it a real since the popover opened
+  if (laneKind(tr) !== "bits") return; // a trace swap has made it a real since the popover opened
   const base = tr.slice?.lo ?? 0;
+  const slice: BitSlice = { hi: base + hi, lo: base + lo };
+  const backendRef = laneSignalRef(tr);
+  if (backendRef >= 0 && tr.values.times.length === 0) {
+    const lane: WaveTrace = {
+      key: nextLaneKey(),
+      ref: derivedSeq--,
+      sourceRef: backendRef,
+      name: `${tr.name}[${hi}:${lo}]`,
+      path: tr.path,
+      slice,
+      width: hi - lo + 1,
+      values: emptySignalValues("bits"),
+      radix: tr.radix ?? "hex",
+    };
+    found.group.waves.splice(found.index + 1, 0, lane);
+    renderWaves();
+    const myDesign = designGen;
+    const view = currentView();
+    const w = currentWaveWidthPx();
+    const wk = windowKey(view, w);
+    void Promise.all([
+      fetchLaneWindow(backendRef, view, w, slice),
+      api.valuesAt([{ signalRef: backendRef, slice }], state.markers.a?.toString(), sid),
+    ])
+      .then(([win, mvs]) => {
+        if (myDesign !== designGen) return;
+        lane.window = win;
+        lane.width = win.width;
+        lane.fetchedKey = wk;
+        lane.markerVal = mvs[0];
+        redrawTracks();
+      })
+      .catch(() => {});
+    return;
+  }
+  const values = sliceValues(tr.values, hi, lo);
+  if (!values) return;
   found.group.waves.splice(found.index + 1, 0, {
     key: nextLaneKey(),
     ref: derivedSeq--,
     name: `${tr.name}[${hi}:${lo}]`,
     path: tr.path,
-    slice: { hi: base + hi, lo: base + lo },
+    slice,
     values,
     radix: tr.radix ?? "hex",
   });
@@ -4944,8 +5131,18 @@ async function addToWaveform(path: string): Promise<boolean> {
 async function addLane(wave: WaveLink, path: string, gen: number) {
   if (!wave.in_trace) return;
   if (isShown(laneList(), path, wave.signal_ref)) return;
-  const values = await api.signalValues(wave.signal_ref, sid);
+  if (state.traceMaxTime === 0n && !state.waveView) {
+    state.traceMaxTime = await fetchTraceMaxTime();
+  }
+  const view = currentView();
+  const widthPx = currentWaveWidthPx();
+  const wk = windowKey(view, widthPx);
+  const [win, mvs] = await Promise.all([
+    fetchLaneWindow(wave.signal_ref, view, widthPx),
+    api.valuesAt([{ signalRef: wave.signal_ref }], state.markers.a?.toString(), sid),
+  ]);
   if (gen !== designGen) return; // asked for in the design a load replaced
+  if (win.maxTime > state.traceMaxTime) state.traceMaxTime = win.maxTime;
   // Enum-typed signals carry a value→name map; show the state name by default.
   const enumMap = wave.enum_map
     ? new Map(wave.enum_map.map((m) => [m.value, m.name]))
@@ -4957,7 +5154,11 @@ async function addLane(wave: WaveLink, path: string, gen: number) {
     ref: wave.signal_ref,
     name: wave.full_name,
     path,
-    values,
+    width: win.width,
+    values: emptySignalValues(win.kind),
+    window: win,
+    markerVal: mvs[0],
+    fetchedKey: wk,
     radix: "hex",
     enumMap,
     showName: enumMap !== undefined,
@@ -5039,19 +5240,19 @@ function initSettings() {
 function setupWaveInteraction() {
   const list = $("wave-list");
   list.addEventListener("scroll", redrawTracks, { passive: true });
-  const tMax = () => maxTime(laneList());
+  const tMax = () => exactMaxTime(laneList(), state.traceMaxTime);
 
-  const zoomBy = (factor: number, pivotT: number) => {
-    state.waveView = zoomWindow(currentView(), factor, pivotT, tMax());
+  const zoomBy = (factor: number, pivotT: bigint) => {
+    state.waveView = zoomWindowExact(currentView(), factor, pivotT, tMax());
     redrawTracks();
   };
   $("wave-zoom-in").addEventListener("click", () => {
     const v = currentView();
-    zoomBy(0.8, (v.t0 + v.t1) / 2);
+    zoomBy(0.8, (v.t0 + v.t1) / 2n);
   });
   $("wave-zoom-out").addEventListener("click", () => {
     const v = currentView();
-    zoomBy(1.25, (v.t0 + v.t1) / 2);
+    zoomBy(1.25, (v.t0 + v.t1) / 2n);
   });
   $("wave-zoom-reset").addEventListener("click", () => {
     state.waveView = null;
@@ -5062,42 +5263,63 @@ function setupWaveInteraction() {
     redrawTracks();
   });
 
-  // Map a pointer event over a track/ruler canvas to a time, else null.
-  const timeAt = (ev: MouseEvent): number | null => {
+  // Map a pointer event over a track/ruler canvas to an exact 64-bit tick, else null.
+  const timeAt = (ev: MouseEvent): bigint | null => {
     const canvas = (ev.target as HTMLElement)?.closest<HTMLCanvasElement>(
       ".wave-track, .wave-ruler",
     );
     if (!canvas) return null;
     const r = canvas.getBoundingClientRect();
     const v = currentView();
-    return xToTime(ev.clientX - r.left, v.t0, v.t1, r.width);
+    return exactXToTime(ev.clientX - r.left, v.t0, v.t1, r.width);
   };
 
-  // Marker time: like `timeAt`, but snapped to the nearest signal edge — the clicked
-  // track's edges, or (on the ruler) the nearest edge across all signals.
-  const markerTimeAt = (ev: MouseEvent): number | null => {
+  // Snap raw click tick to nearest edge across candidate lanes via Rust `nearest_edge` (#423).
+  const snapCandidates = (ev: MouseEvent) => {
     const canvas = (ev.target as HTMLElement)?.closest<HTMLCanvasElement>(
       ".wave-track, .wave-ruler",
     );
     if (!canvas) return null;
     const r = canvas.getBoundingClientRect();
     const v = currentView();
-    const raw = xToTime(ev.clientX - r.left, v.t0, v.t1, r.width);
-    // DOM tracks exist only for visible lanes (collapsed groups draw none), so map the
-    // clicked canvas against the visible lane list (#182).
+    const raw = exactXToTime(ev.clientX - r.left, v.t0, v.t1, r.width);
     const visible = visibleLaneList();
     let candidates = visible;
     if (canvas.classList.contains("wave-track")) {
       const idx = Array.from(list.querySelectorAll(".wave-track")).indexOf(canvas);
       if (idx >= 0 && visible[idx]) candidates = [visible[idx]];
     }
-    let snapped = raw;
-    let bestD = Infinity;
+    return { raw, candidates };
+  };
+
+  let snapAGen = 0;
+  let snapBGen = 0;
+  const resolveSnap = async (raw: bigint, candidates: WaveTrace[]): Promise<bigint> => {
+    let snapped: bigint = raw;
+    let bestD: bigint | null = null;
+    const consider = (edge: bigint) => {
+      const d = edge > raw ? edge - raw : raw - edge;
+      if (bestD === null || d < bestD || (d === bestD && edge < snapped)) {
+        bestD = d;
+        snapped = edge;
+      }
+    };
+    const backendRefs = new Set<number>();
     for (const tr of candidates) {
-      const e = nearestEdge(tr.values, raw);
-      if (e != null && Math.abs(e - raw) < bestD) {
-        bestD = Math.abs(e - raw);
-        snapped = e;
+      if (tr.values.times.length > 0) {
+        const e = nearestEdge(tr.values, Number(raw));
+        if (e != null) consider(BigInt(Math.max(0, Math.trunc(e))));
+      } else {
+        const ref = laneSignalRef(tr);
+        if (ref >= 0) backendRefs.add(ref);
+      }
+    }
+    if (backendRefs.size > 0) {
+      try {
+        const edgeStr = await api.nearestEdge([...backendRefs], raw.toString(), sid);
+        if (edgeStr != null) consider(BigInt(edgeStr));
+      } catch {
+        /* keep raw cursor tick */
       }
     }
     return snapped;
@@ -5117,22 +5339,28 @@ function setupWaveInteraction() {
   );
 
   // Drag to pan; a click without drag drops the primary marker A.
-  let drag: { startX: number; moved: boolean; view: TimeWindow; w: number } | null = null;
+  let drag: { startX: number; moved: boolean; view: ExactTimeWindow; w: number } | null = null;
   list.addEventListener("mousedown", (ev) => {
     if (ev.button !== 0) return;
     const canvas = (ev.target as HTMLElement)?.closest<HTMLCanvasElement>(
       ".wave-track, .wave-ruler",
     );
     if (!canvas) return;
-    drag = { startX: ev.clientX, moved: false, view: currentView(), w: canvas.getBoundingClientRect().width };
+    drag = {
+      startX: ev.clientX,
+      moved: false,
+      view: currentView(),
+      w: canvas.getBoundingClientRect().width,
+    };
   });
   window.addEventListener("mousemove", (ev) => {
     if (!drag) return;
     const dx = ev.clientX - drag.startX;
     if (!drag.moved && Math.abs(dx) < 4) return; // threshold: distinguish click vs pan
     drag.moved = true;
-    const span = drag.view.t1 - drag.view.t0;
-    state.waveView = panWindow(drag.view, -(dx / drag.w) * span, tMax());
+    const span = Number(drag.view.t1 - drag.view.t0);
+    const dt = drag.w > 0 ? BigInt(Math.round(-(dx / drag.w) * span)) : 0n;
+    state.waveView = panWindowExact(drag.view, dt, tMax());
     redrawTracks();
   });
   window.addEventListener("mouseup", (ev) => {
@@ -5140,19 +5368,34 @@ function setupWaveInteraction() {
     const wasDrag = drag.moved;
     drag = null;
     if (wasDrag) return;
-    const t = markerTimeAt(ev);
-    if (t == null) return;
-    state.markers.a = t; // left-click → primary marker A (snapped to nearest edge)
+    const hit = snapCandidates(ev);
+    if (!hit) return;
+    const myGen = ++snapAGen;
+    const myDesign = designGen;
+    state.markers.a = hit.raw;
     redrawTracks();
+    void resolveSnap(hit.raw, hit.candidates).then((t) => {
+      if (myGen !== snapAGen || myDesign !== designGen) return;
+      state.markers.a = t; // left-click → primary marker A (snapped to nearest edge)
+      redrawTracks();
+      void refreshMarkerValues();
+    });
   });
 
   // Right-click over a track/ruler drops the secondary marker B (no browser menu).
   list.addEventListener("contextmenu", (ev) => {
-    const t = markerTimeAt(ev);
-    if (t == null) return;
+    const hit = snapCandidates(ev);
+    if (!hit) return;
     ev.preventDefault();
-    state.markers.b = t;
+    const myGen = ++snapBGen;
+    const myDesign = designGen;
+    state.markers.b = hit.raw;
     redrawTracks();
+    void resolveSnap(hit.raw, hit.candidates).then((t) => {
+      if (myGen !== snapBGen || myDesign !== designGen) return;
+      state.markers.b = t;
+      redrawTracks();
+    });
   });
 }
 
@@ -5221,6 +5464,7 @@ async function restoreWavePane() {
   } catch {
     state.timescale = null;
   }
+  state.traceMaxTime = await fetchTraceMaxTime();
   state.waveUnit = defaultDisplayUnit(state.timescale);
   if (snap) {
     state.groups = snap.groups;
@@ -5236,55 +5480,115 @@ async function restoreWavePane() {
   setupPicker();
   await initPicker();
   if (!snap) return;
+  const restoredView = snap.waveView
+    ? {
+        t0: BigInt(Math.max(0, Math.trunc(snap.waveView.t0))),
+        t1: BigInt(Math.max(0, Math.trunc(snap.waveView.t1))),
+      }
+    : null;
+  const restoredMarkers: ExactMarkers = {
+    a: snap.markers.a != null ? BigInt(Math.max(0, Math.trunc(snap.markers.a))) : null,
+    b: snap.markers.b != null ? BigInt(Math.max(0, Math.trunc(snap.markers.b))) : null,
+  };
   // Without a session there is nothing to fetch from, and the names are worth keeping.
   if (state.top) {
+    state.waveView = restoredView;
+    state.markers = restoredMarkers;
     // A lane that brought its values, from the version before #343, is valid as it is: the
     // session above is on the trace they were read from.
-    const lost = await refetchLanes((t) => !t.values.times.length);
+    const lost = await refetchLanes((t) => !t.values.times.length && !t.window);
     if (lost.length) {
       log("warn", `could not fetch ${lost.join(", ")}`);
       renderSignalList(pickerSigs); // refresh the "added" marks
     }
   }
-  // Only now: a zoom or marker set on lanes without values means nothing.
-  state.waveView = snap.waveView;
-  state.markers = snap.markers;
+  // Re-apply after refetch: a zoom click into empty lanes while fetching must not outlast restore.
+  state.waveView = restoredView;
+  state.markers = restoredMarkers;
   renderWaves();
 }
 
-// Fetch the lanes that are `due` from this window's session, and drop those its trace
-// doesn't carry; returns the names dropped. Found by model path (#170): a `signal_ref`
-// belongs to the trace it came from. reresolveLane keeps a sub-bus sliced (and its
-// synthetic ref) rather than reverting it (#179).
+// Re-resolve `due` lanes from this window's session using windowed binary IPC + batched
+// marker queries (#423), dropping signals the trace doesn't carry. Loops dynamically so a
+// view or sub-bus created while a fetch is in flight is picked up too (#343), and dedupes
+// by `(path, slice)` so multiple views of the same signal share one window query.
 async function refetchLanes(due: (t: WaveTrace) => boolean): Promise<string[]> {
-  // By path: views and sub-buses of one signal share a fetch, which can take seconds.
-  const fetched = new Map<string, { ref: number; values: SignalValues } | null>();
-  // The lanes are listed anew each time: the user can add one meanwhile.
-  const nextPath = () =>
-    laneList().find((t) => t.path !== undefined && !fetched.has(t.path) && due(t))?.path;
-  for (let path = nextPath(); path !== undefined; path = nextPath()) {
-    fetched.set(path, null);
+  const probed = new Map<string, number | null>();
+  const fetched = new Map<string, { ref: number; win: DecodedWindow } | null>();
+  const view = currentView();
+  const widthPx = currentWaveWidthPx();
+  const wk = windowKey(view, widthPx);
+  const fetchKey = (t: WaveTrace) =>
+    `${t.path ?? ""}#${t.slice ? `${t.slice.hi}:${t.slice.lo}` : ""}`;
+  const nextDue = () =>
+    laneList().find((t) => t.path !== undefined && !fetched.has(fetchKey(t)) && due(t));
+
+  for (let lane = nextDue(); lane !== undefined; lane = nextDue()) {
+    const key = fetchKey(lane);
+    fetched.set(key, null);
+    const path = lane.path!;
+    if (!probed.has(path)) {
+      probed.set(path, null);
+      try {
+        const wave = (await api.probeNode(path, null, sid))?.wave;
+        if (wave?.in_trace) probed.set(path, wave.signal_ref);
+      } catch {
+        /* drop a lane that fails to re-resolve */
+      }
+    }
+    const sigRef = probed.get(path) ?? null;
+    if (sigRef == null) continue;
     try {
-      const wave = (await api.probeNode(path, null, sid))?.wave;
-      if (!wave?.in_trace) continue;
-      const values = await api.signalValues(wave.signal_ref, sid);
-      fetched.set(path, { ref: wave.signal_ref, values });
+      const win = await fetchLaneWindow(sigRef, view, widthPx, lane.slice);
+      // A sub-bus of a non-bits signal (e.g. trace swapped to a real) drops cleanly (#179).
+      if (lane.slice && win.kind !== "bits") continue;
+      fetched.set(key, { ref: sigRef, win });
     } catch {
-      /* drop a lane that fails to re-resolve */
+      /* drop a lane that fails to fetch */
     }
   }
-  // All at once, for the caller to render: redrawTracks matches lanes to rows by position.
+
+  const kept: WaveTrace[] = [];
   const lost: string[] = [];
   for (const group of state.groups) {
     group.waves = group.waves.filter((t) => {
       if (!due(t)) return true;
-      const sig = t.path === undefined ? null : fetched.get(t.path);
-      const lane = sig && reresolveLane(t, sig.ref, sig.values);
-      // Into the same object: an open menu holds on to it.
-      if (lane) Object.assign(t, lane);
-      else lost.push(t.name);
-      return !!lane;
+      const resolved = t.path === undefined ? null : (fetched.get(fetchKey(t)) ?? null);
+      if (!resolved) {
+        lost.push(t.name);
+        return false;
+      }
+      const { ref, win } = resolved;
+      if (win.maxTime > state.traceMaxTime) state.traceMaxTime = win.maxTime;
+      // Mutate in place: an open context menu holds on to the lane object.
+      if (t.slice) {
+        t.sourceRef = ref;
+      } else {
+        t.ref = ref;
+        t.sourceRef = undefined;
+      }
+      t.values = emptySignalValues(win.kind);
+      t.window = win;
+      t.width = win.width;
+      t.fetchedKey = wk;
+      t.markerVal = undefined;
+      kept.push(t);
+      return true;
     });
+  }
+  if (kept.length) {
+    try {
+      const queries: SignalQuery[] = kept.map((t) => ({
+        signalRef: laneSignalRef(t),
+        slice: t.slice,
+      }));
+      const mvs = await api.valuesAt(queries, state.markers.a?.toString(), sid);
+      for (let i = 0; i < kept.length && i < mvs.length; i++) {
+        kept[i].markerVal = mvs[i];
+      }
+    } catch {
+      /* leave markerVal undefined on transient error */
+    }
   }
   return lost;
 }
@@ -5354,14 +5658,18 @@ async function swapTrace(next: LoadSpec) {
   }
   clearNotices(); // what they say is about the trace just replaced
   state.loaded = next; // what a pop-out starts on from here
-  const timescale = await api.traceTimescale(sid).catch(() => null);
+  const [timescale, maxT] = await Promise.all([
+    api.traceTimescale(sid).catch(() => null),
+    fetchTraceMaxTime(),
+  ]);
+  state.traceMaxTime = maxT;
+  state.waveView = null;
+  state.markers = { a: null, b: null };
   await refetchLanes(() => true); // grouping survives the swap (#182)
   closeContextMenu(); // its lane may be gone
   state.timescale = timescale;
   state.waveUnit = defaultDisplayUnit(timescale);
   normalizeWaveGroups(); // prune groups the swap emptied; keep the trailing empty
-  state.waveView = null;
-  state.markers = { a: null, b: null };
   if (sid === undefined) {
     // Keep main's trace field honest about what is actually loaded.
     const field = document.getElementById("trace") as HTMLInputElement | null;

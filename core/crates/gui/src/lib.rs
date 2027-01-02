@@ -29,6 +29,7 @@ use svxprobe_schematic::{
 // Re-exported so the shell and tests name the projection + graph DTOs through the
 // session crate (the Tauri layer's single import surface), not the schematic crate.
 pub use svxprobe_schematic::{ConeLimits, Projection, SchematicGraph};
+pub use svxprobe_wave::{BitSlice, MarkerValue, SignalQuery, SignalWindow, WindowSegment};
 use svxprobe_wave::{LoadedWave, SignalValues, TraceTimescale};
 use svxprobe_xprobe::{CrossProbe, Resolution, Selection, TraceMatch, WaveTarget};
 
@@ -505,6 +506,7 @@ pub struct TraceLoader {
 pub struct LoadedTrace {
     wave: Option<Arc<Mutex<LoadedWave>>>,
     timescale: Option<TraceTimescale>,
+    max_time: u64,
     links: Arc<TraceMatch>,
     path: Option<String>,
 }
@@ -518,6 +520,7 @@ impl TraceLoader {
     pub fn open(&self, trace: &str) -> Result<LoadedTrace> {
         let wave = LoadedWave::open(trace)?;
         let timescale = wave.timescale();
+        let max_time = wave.max_time();
         // With the model on disk, the new trace's index is cached like a fresh load's
         // (#153); an in-memory (elaborated) design has no cache key, so it matches.
         let links = match &self.model {
@@ -527,6 +530,7 @@ impl TraceLoader {
         Ok(LoadedTrace {
             wave: Some(Arc::new(Mutex::new(wave))),
             timescale,
+            max_time,
             links: Arc::new(links),
             path: Some(trace.to_string()),
         })
@@ -546,6 +550,8 @@ pub struct Session {
     wave: Option<Arc<Mutex<LoadedWave>>>,
     /// Immutable timescale snapshot from `wave`, read lock-free even during a decode.
     timescale: Option<TraceTimescale>,
+    /// Immutable trace end time snapshot from `wave`, read lock-free (#423).
+    max_time: u64,
     /// The design's source files by id, each with its text once that has been shown.
     sources: Arc<HashMap<u32, Arc<Source>>>,
     /// The model file the design was ingested from — `None` when it was elaborated
@@ -635,6 +641,7 @@ impl Session {
             path => Some(LoadedWave::open(path)?),
         };
         let timescale = wave.as_ref().and_then(LoadedWave::timescale);
+        let max_time = wave.as_ref().map_or(0, LoadedWave::max_time);
         let opts = MatchOptions {
             excluded_scopes: excluded,
             anchor: None,
@@ -655,6 +662,7 @@ impl Session {
             cross,
             wave: wave.map(|w| Arc::new(Mutex::new(w))),
             timescale,
+            max_time,
             sources,
             model: model.map(PathBuf::from),
             opts,
@@ -698,6 +706,7 @@ impl Session {
         LoadedTrace {
             wave: std::mem::replace(&mut self.wave, trace.wave),
             timescale: std::mem::replace(&mut self.timescale, trace.timescale),
+            max_time: std::mem::replace(&mut self.max_time, trace.max_time),
             links: self.cross.swap_trace(trace.links),
             path: std::mem::replace(&mut self.trace_path, trace.path),
         }
@@ -711,6 +720,7 @@ impl Session {
             cross: CrossProbe::from_shared(self.cross.shared_design(), trace.links),
             wave: trace.wave,
             timescale: trace.timescale,
+            max_time: trace.max_time,
             sources: Arc::clone(&self.sources),
             model: self.model.clone(),
             opts: self.opts.clone(),
@@ -735,6 +745,7 @@ impl Session {
                 ),
                 wave: self.wave.as_ref().map(Arc::clone),
                 timescale: self.timescale.clone(),
+                max_time: self.max_time,
                 sources: Arc::clone(&self.sources),
                 model: self.model.clone(),
                 opts: self.opts.clone(),
@@ -747,6 +758,7 @@ impl Session {
                 cross: CrossProbe::from_parts(self.cross.shared_design(), TraceMatch::default()),
                 wave: None,
                 timescale: None,
+                max_time: 0,
                 sources: Arc::clone(&self.sources),
                 model: self.model.clone(),
                 opts: self.opts.clone(),
@@ -986,6 +998,37 @@ impl Session {
         }
     }
 
+    /// Pixel-decimated waveform window for one signal (or sub-bus slice) (#423).
+    pub fn signal_window(
+        &self,
+        signal_ref: u32,
+        t0: u64,
+        t1: u64,
+        width_px: u32,
+        slice: Option<BitSlice>,
+    ) -> Result<SignalWindow> {
+        match &self.wave {
+            Some(wave) => lock_wave(wave).signal_window(signal_ref, t0, t1, width_px, slice),
+            None => Ok(SignalWindow::default()),
+        }
+    }
+
+    /// Batch marker readout for `queries` at exact 64-bit tick `t` (or latest if `None`) (#423).
+    pub fn values_at(&self, queries: &[SignalQuery], t: Option<u64>) -> Result<Vec<MarkerValue>> {
+        match &self.wave {
+            Some(wave) => lock_wave(wave).values_at(queries, t),
+            None => Ok(vec![MarkerValue::default(); queries.len()]),
+        }
+    }
+
+    /// Closest value-change timestamp to `t` across `signal_refs` (#423).
+    pub fn nearest_edge(&self, signal_refs: &[u32], t: u64) -> Result<Option<u64>> {
+        match &self.wave {
+            Some(wave) => lock_wave(wave).nearest_edge(signal_refs, t),
+            None => Ok(None),
+        }
+    }
+
     /// Release decoded waveform buffers for signals no longer displayed (#426).
     pub fn unload_signals(&self, signal_refs: &[u32]) {
         if let Some(wave) = &self.wave {
@@ -997,6 +1040,11 @@ impl Session {
     /// Read from the snapshot taken at open time, so it never blocks on a waveform decode.
     pub fn trace_timescale(&self) -> Option<TraceTimescale> {
         self.timescale.clone()
+    }
+
+    /// The trace's largest raw timestamp (0 when no trace is loaded), read lock-free (#423).
+    pub fn trace_max_time(&self) -> u64 {
+        self.max_time
     }
 
     // -- cross-probe --------------------------------------------------------

@@ -1,12 +1,15 @@
 // Written by core/crates/gui/tests/dto_samples.rs, which says what it is for. Do not edit.
 import type {
+  BitSlice,
   ConeLimits,
   Loaded,
+  MarkerValue,
   NameRefDto,
   ProbeResponse,
   Projection,
   SchematicGraph,
   SignalEntry,
+  SignalQuery,
   SignalValues,
   SourceFile,
   StartupArgs,
@@ -78,3 +81,17 @@ import type {
   "process-level",
   "gate-level",
 ] satisfies Projection[];
+
+[
+  {"kind":"bits","value":"1010","prev":"0000"},
+  {"kind":"real","value":"1.5"},
+] satisfies MarkerValue[];
+
+[
+  {"hi":7,"lo":0},
+] satisfies BitSlice[];
+
+[
+  {"signalRef":1},
+  {"signalRef":2,"slice":{"hi":7,"lo":0}},
+] satisfies SignalQuery[];

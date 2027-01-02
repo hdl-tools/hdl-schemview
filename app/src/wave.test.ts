@@ -32,6 +32,14 @@ import {
   normalizeGroups,
   workingGroupIndex,
   moveLaneTo,
+  decodeSignalWindow,
+  encodeSignalWindow,
+  exactTimeToX,
+  exactXToTime,
+  zoomWindowExact,
+  panWindowExact,
+  formatMarkerValue,
+  type DecodedWindow,
   type Segment,
   type WaveTrace,
   type WaveGroup,
@@ -822,5 +830,71 @@ describe("moveLaneTo", () => {
     const gs = [kgrp(false, 1, 2, 3)];
     moveLaneTo(gs, 1, 0, 3);
     expect(laneKeys(gs[0].waves)).toEqual([1, 2, 3]);
+  });
+});
+
+describe("windowed binary IPC and exact 64-bit timestamps (#423)", () => {
+  it("round-trips SignalWindow binary payloads with exact >2^53 timestamps and flags", () => {
+    const base = (1n << 55n) + 123n;
+    const win: DecodedWindow = {
+      kind: "bits",
+      digital: false,
+      width: 32,
+      hasSamples: true,
+      maxTime: base + 1000n,
+      segments: [
+        {
+          t0: base,
+          t1: base + 1n,
+          value: "00001010",
+          merged: false,
+          last: false,
+          edge: false,
+          unknown: false,
+        },
+        {
+          t0: base + 1n,
+          t1: base + 1000n,
+          value: "1111xxxx",
+          merged: true,
+          last: true,
+          edge: true,
+          unknown: true,
+        },
+      ],
+    };
+    const buf = encodeSignalWindow(win);
+    expect(new DataView(buf).getUint8(0)).toBe(1);
+    expect(decodeSignalWindow(buf)).toEqual(win);
+  });
+
+  it("preserves single-tick pixel coordinates and zoom/pan precision above 2^53", () => {
+    const base = (1n << 55n) + 100n;
+    const view = { t0: base, t1: base + 4n };
+    expect(exactTimeToX(base, view.t0, view.t1, 400)).toBe(0);
+    expect(exactTimeToX(base + 1n, view.t0, view.t1, 400)).toBe(100);
+    expect(exactTimeToX(base + 3n, view.t0, view.t1, 400)).toBe(300);
+    expect(exactXToTime(100, view.t0, view.t1, 400)).toBe(base + 1n);
+
+    // Zooming in floors cleanly to 1-tick minimum, and zooming back out never gets stuck at 1.
+    const z1 = zoomWindowExact({ t0: base, t1: base + 1n }, 0.5, base, base + 1000n);
+    expect(z1.t1 - z1.t0).toBe(1n);
+    const z2 = zoomWindowExact(z1, 1.25, base, base + 1000n);
+    expect(z2.t1 - z2.t0).toBeGreaterThan(1n);
+
+    const panned = panWindowExact(view, 2n, base + 1000n);
+    expect(panned).toEqual({ t0: base + 2n, t1: base + 6n });
+  });
+
+  it("formats MarkerValue for held values, transitions, and enums", () => {
+    const enums = new Map([[1, "BUSY"]]);
+    expect(formatMarkerValue({ kind: "bits", value: "0001" }, "hex", enums, true)).toBe("BUSY");
+    expect(
+      formatMarkerValue({ kind: "bits", value: "1010", prev: "0001" }, "hex"),
+    ).toBe("1 -> a");
+    expect(
+      formatMarkerValue({ kind: "bits", value: "1010", prev: "1010" }, "hex"),
+    ).toBe("a");
+    expect(formatMarkerValue({ kind: "real", value: "1.5" }, "hex")).toBe("1.5");
   });
 });

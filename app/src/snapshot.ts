@@ -41,7 +41,15 @@ export interface WaveSnapshot {
 
 export function encodeWave(snap: WaveSnapshot): string {
   // By exclusion, so that a field added to WaveTrace is saved without a change here.
-  const lane = ({ values, enumMap, ...rest }: WaveTrace) => ({
+  // Transient windowed-IPC render caches (carrying BigInt timestamps) stay out of storage (#423).
+  const lane = ({
+    values: _values,
+    enumMap,
+    window: _window,
+    markerVal: _markerVal,
+    fetchedKey: _fetchedKey,
+    ...rest
+  }: WaveTrace) => ({
     ...rest,
     enumPairs: enumMap && [...enumMap], // JSON drops a Map
   });

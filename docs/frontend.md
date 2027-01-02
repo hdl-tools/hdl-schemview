@@ -347,12 +347,18 @@ lanes to rows by position.
 
 ### Geometry and reading
 
-`wave.ts` owns time-window mapping, zoom/pan, segments, value-at-time, ruler ticks and the
-per-trace/ruler canvas drawing. `WaveTrace.values` is the backend's `SignalValues`. If its
-`kind` is `bits`, the values are binary strings; `formatValue` and `sliceBits` do conversion
-and slicing. Enum/FSM signals show the **state name** by default,
-decoded from `WaveLink.enum_map` → `WaveTrace.enumMap` via `enumName`/`displayValue`, with
-x/z and unmapped values falling back to the radix.
+`wave.ts` owns time-window mapping, zoom/pan, segments, binary window decoding
+(`decodeSignalWindow`), exact 64-bit `BigInt` time transforms (`exactTimeToX`/`exactXToTime`,
+`zoomWindowExact`/`panWindowExact`), ruler ticks and per-trace/ruler canvas drawing. Active
+lanes fetch bounded `O(widthPx)` binary `signal_window` payloads plus batched `values_at`
+marker readouts and Rust-side `nearest_edge` snapping (#423), holding no full-history
+`times[]`/`values[]` arrays in JS heap; sub-buses slice lazily in Rust via `sourceRef` +
+`slice`. During pan/zoom `paintTracks` renders cached segments immediately at 60 fps and
+coalesces async window refreshes per animation frame. Legacy inline `WaveTrace.values`
+(`SignalValues`) stays supported for pre-#343 snapshots and pure unit tests. If `kind` is
+`bits`, values are binary strings; `formatValue` converts radices. Enum/FSM signals show the
+**state name** by default, decoded from `WaveLink.enum_map` → `WaveTrace.enumMap` via
+`enumName`/`displayValue`, with x/z and unmapped values falling back to the radix.
 
 A signal of another `kind` (#361) is shown as it is, in bands like a bus and never as a
 level. The label of a long real is cut off or rounded (`≈`); the value column has all
