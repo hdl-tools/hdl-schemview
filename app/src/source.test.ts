@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { highlightLineRange, splitLines } from "./source";
+import { highlightLineRange, SOURCE_LINE_H, splitLines, visibleLineRange } from "./source";
 
 describe("highlightLineRange", () => {
   it("maps 1-based lines to an inclusive 0-based span", () => {
@@ -32,3 +32,24 @@ describe("splitLines", () => {
     expect(splitLines(line)).toEqual([line]);
   });
 });
+
+describe("visibleLineRange (#427)", () => {
+  it("handles empty files and clamps start/end to file bounds", () => {
+    expect(visibleLineRange(0, 0, 600)).toEqual([0, 0]);
+    expect(visibleLineRange(50, 0, 600, 18, 10)).toEqual([0, 45]);
+    expect(visibleLineRange(50, 50 * 18, 600, 18, 10)).toEqual([40, 50]);
+  });
+
+  it("windows a 50K-line file around scrollTop with overscan", () => {
+    const [start, end] = visibleLineRange(50_000, 20_000 * SOURCE_LINE_H, 360, SOURCE_LINE_H, 40);
+    expect(start).toBe(19_960);
+    expect(end).toBe(20_061);
+  });
+
+  it("falls back to a bounded synthetic viewport when clientHeight is 0", () => {
+    const [start, end] = visibleLineRange(50_000, 1_000 * SOURCE_LINE_H, 0);
+    expect(start).toBe(960);
+    expect(end - start).toBeLessThan(150);
+  });
+});
+

@@ -499,6 +499,23 @@ impl CrossProbe {
         Some(self.resolve_candidates(ids.to_vec(), context))
     }
 
+    /// Allocation-free representative + trace-presence lookup for one canonical path (#427).
+    ///
+    /// Returns the exact same `(anchor, in_trace)` as `from_node_path(path)` followed by
+    /// `matches!(to_wave(&res.selection), WaveTarget::Linked { .. })`, without building a
+    /// `BTreeMap`, `Selection`, or `full_name` string per signal in `Session::scope_signals`.
+    pub fn signal_summary(&self, path: &str) -> Option<(NodeId, bool)> {
+        let ids = self.design.nodes_at_path(path);
+        if ids.is_empty() {
+            return None;
+        }
+        let anchor = self.best_kind(ids);
+        let in_trace = ids
+            .iter()
+            .any(|&nid| self.trace.wave_index.signal_of(nid).is_some());
+        Some((anchor, in_trace))
+    }
+
     // -- waveform → selection ----------------------------------------------
 
     /// Resolve a waveform variable (by wellen var-ref) to a selection.

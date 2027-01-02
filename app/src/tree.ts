@@ -62,6 +62,9 @@ export interface TreeOptions {
   onActivate?: (node: TreeNode) => void;
 }
 
+/** Maximum direct sibling rows rendered per tree level before showing a "Show more" button (#427). */
+export const TREE_PAGE_SIZE = 200;
+
 /**
  * Render a lazy hierarchy tree into `host`. Each call owns its own row map, so
  * several trees coexist in one document without fighting over the highlight (#171):
@@ -69,15 +72,32 @@ export interface TreeOptions {
  */
 export function createTree(opts: TreeOptions): TreeHandle {
   const { host, fetchChildren, onSelect, onActivate } = opts;
-  // Rendered rows keyed by scope path, for selection-highlight sync.
+  // Rendered rows keyed by scope path, for O(1) selection-highlight sync (#427).
   const treeItems = new Map<string, HTMLElement>();
   let marked = ""; // the highlighted path, whether or not it has a row yet
+  let activeEl: HTMLElement | null = null;
+
+  /** Remove all rendered descendant rows inside `ul` from `treeItems`. */
+  function unregisterSubtree(ul: HTMLUListElement) {
+    for (const el of ul.querySelectorAll<HTMLElement>(".tnode")) {
+      const p = el.dataset.treePath;
+      if (p !== undefined && treeItems.get(p) === el) {
+        treeItems.delete(p);
+      }
+      if (el === activeEl) activeEl = null;
+    }
+  }
 
   function treeItem(node: TreeNode): HTMLLIElement {
     const li = document.createElement("li");
     const row = document.createElement("div");
     row.className = "tnode";
-    row.classList.toggle("sel", node.path === marked);
+    row.dataset.treePath = node.path;
+    if (node.path === marked) {
+      row.classList.add("sel");
+      activeEl?.classList.remove("sel");
+      activeEl = row;
+    }
     const twist = document.createElement("span");
     twist.className = "twist";
     const label = document.createElement("span");
@@ -95,35 +115,85 @@ export function createTree(opts: TreeOptions): TreeHandle {
     li.appendChild(row);
     treeItems.set(node.path, row);
 
+    let cachedChildren: TreeNode[] | null = node.children.length ? node.children : null;
+    let fetching: Promise<TreeNode> | null = null;
     let kids: HTMLUListElement | null = null;
-    const attachKids = (children: TreeNode[]) => {
+
+    const appendPage = (ul: HTMLUListElement, list: TreeNode[], from: number) => {
+      const end = Math.min(list.length, from + TREE_PAGE_SIZE);
+      for (let i = from; i < end; i++) ul.appendChild(treeItem(list[i]));
+      if (end < list.length) {
+        const moreLi = document.createElement("li");
+        moreLi.className = "tmore";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tmore-btn";
+        const rem = list.length - end;
+        btn.textContent = `Show ${Math.min(TREE_PAGE_SIZE, rem)} more (${rem} remaining)…`;
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          moreLi.remove();
+          appendPage(ul, list, end);
+        };
+        moreLi.appendChild(btn);
+        ul.appendChild(moreLi);
+      }
+    };
+
+    const mountKids = (children: TreeNode[]) => {
+      if (kids) {
+        unregisterSubtree(kids);
+        kids.remove();
+      }
       const ul = document.createElement("ul");
-      for (const c of children) ul.appendChild(treeItem(c));
+      appendPage(ul, children, 0);
       li.appendChild(ul);
       kids = ul;
       return ul;
     };
-    if (node.children.length) attachKids(node.children);
+
+    const detachKids = () => {
+      if (!kids) return;
+      unregisterSubtree(kids);
+      kids.remove();
+      kids = null;
+    };
 
     let open = node.children.length > 0;
+    if (open && cachedChildren) mountKids(cachedChildren);
+
     const setOpen = (o: boolean) => {
       open = o;
       twist.textContent = node.expandable ? (open ? "▾" : "▸") : "";
-      if (kids) kids.style.display = open ? "" : "none";
+      if (!open) detachKids();
+      else if (cachedChildren && !kids) mountKids(cachedChildren);
     };
     setOpen(open);
+
     twist.onclick = async (e) => {
       e.stopPropagation();
       if (!node.expandable) return;
-      if (!kids) {
-        // Lazy: fetch this node's direct children on first expand. Reserve the
-        // list synchronously so a second click during the fetch can't attach a
-        // duplicate one.
-        const ul = attachKids([]);
-        const sub = await fetchChildren(node.path, 1);
-        for (const c of sub.children) ul.appendChild(treeItem(c));
+      if (open) {
+        setOpen(false);
+        return;
       }
-      setOpen(!open);
+      if (!cachedChildren) {
+        // Lazy: fetch this node's direct children once on first expand. Share the
+        // in-flight promise so a second click mid-fetch cannot issue a duplicate IPC.
+        if (!fetching) {
+          fetching = fetchChildren(node.path, 1);
+          try {
+            const sub = await fetching;
+            cachedChildren = sub.children;
+          } finally {
+            fetching = null;
+          }
+        } else {
+          await fetching;
+          return;
+        }
+      }
+      setOpen(true);
     };
     row.onclick = () => onSelect(node);
     if (onActivate) {
@@ -137,12 +207,15 @@ export function createTree(opts: TreeOptions): TreeHandle {
 
   function highlight(path: string) {
     marked = path;
-    for (const [p, el] of treeItems) el.classList.toggle("sel", p === path);
+    activeEl?.classList.remove("sel");
+    activeEl = treeItems.get(path) ?? null;
+    activeEl?.classList.add("sel");
   }
 
   function clear() {
     host.innerHTML = "";
     treeItems.clear();
+    activeEl = null;
   }
 
   return {

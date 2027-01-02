@@ -165,9 +165,13 @@ body { margin:0; font:13px/1.4 system-ui, sans-serif; background:var(--bg); colo
    styling — the class-level `.line` rules apply to both #source and #csrc. */
 #source-pane, #csrc-pane { flex:1; }
 #source, #csrc { flex:1; overflow:auto; font-family:ui-monospace, monospace; font-size:12px; }
-#source .line, #csrc .line { padding:0 8px; white-space:pre; }
+#source .line, #csrc .line { padding:0 8px; white-space:pre; line-height:18px; height:18px; }
+#source .vspacer, #csrc .vspacer { pointer-events:none; }
 #source .line .ln, #csrc .line .ln { color:var(--muted); display:inline-block; width:42px; text-align:right; margin-right:8px; user-select:none; }
 #source .line.hl, #csrc .line.hl { background:var(--hl); }
+.tree .tmore { padding:2px 6px; }
+.tree .tmore-btn, .show-more { background:transparent; border:1px solid var(--border); border-radius:3px; color:var(--sublabel); font-size:11px; padding:2px 6px; cursor:pointer; margin:4px 2px; }
+.tree .tmore-btn:hover, .show-more:hover { background:var(--hl); color:var(--fg); }
 /* lexical syntax tokens (#223); identifiers stay unstyled — semantic names are #225 */
 .tok-keyword { color:var(--tok-keyword); }
 .tok-type { color:var(--tok-type); }

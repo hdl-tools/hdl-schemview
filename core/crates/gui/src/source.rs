@@ -5,13 +5,76 @@
 //! here, against the bytes that were read: the text shown can't tell how many bytes a
 //! character took up if it was not valid UTF-8.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use anyhow::{Context, Result};
-use svxprobe_model::line_starts;
+use svxprobe_model::{line_starts, Design};
 
 use crate::pick_source_path;
+
+/// Maximum number of source files kept decoded in memory per session (#427).
+pub(crate) const SOURCE_CACHE_CAP: usize = 16;
+
+/// Lazy, bounded-LRU cache of [`Source`] handles (#427).
+///
+/// Replaces the eager `HashMap<u32, Arc<Source>>` that allocated one entry per file in
+/// `Design::files()` at load time (10K+ files on large SoCs) and retained every opened
+/// file's bytes forever. Entries are created on demand from `Design::file(id)` and
+/// evicted LRU once more than `cap` files are resident; [`Source::read`] runs outside
+/// the cache mutex so slow I/O never blocks other files or session queries.
+pub(crate) struct SourceCache {
+    src_root: PathBuf,
+    cap: usize,
+    /// Ordered oldest (front) → most-recently-used (back). `cap` is tiny (16), so a
+    /// `VecDeque` scan is faster and smaller than a hash-indexed doubly-linked list.
+    lru: Mutex<VecDeque<(u32, Arc<Source>)>>,
+}
+
+impl SourceCache {
+    pub(crate) fn new(src_root: &Path) -> Self {
+        Self::with_capacity(src_root, SOURCE_CACHE_CAP)
+    }
+
+    pub(crate) fn with_capacity(src_root: &Path, cap: usize) -> Self {
+        Self {
+            src_root: src_root.to_path_buf(),
+            cap: cap.max(1),
+            lru: Mutex::new(VecDeque::with_capacity(cap.min(SOURCE_CACHE_CAP))),
+        }
+    }
+
+    /// Return the cached [`Source`] for `file`, or lazily construct one from `design`
+    /// and insert it at MRU (evicting the LRU entry if over capacity).
+    pub(crate) fn get_or_create(&self, design: &Design, file: u32) -> Result<Arc<Source>> {
+        let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = lru.iter().position(|&(id, _)| id == file) {
+            let entry = lru.remove(pos).unwrap();
+            let src = Arc::clone(&entry.1);
+            lru.push_back(entry);
+            return Ok(src);
+        }
+        let f = design
+            .file(file)
+            .with_context(|| format!("unknown file id {file}"))?;
+        let src = Arc::new(Source::new(&self.src_root, f.path));
+        if lru.len() >= self.cap {
+            lru.pop_front();
+        }
+        lru.push_back((file, Arc::clone(&src)));
+        Ok(src)
+    }
+
+    /// Number of currently cached `Source` entries (for tests).
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.lru
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
 
 /// A source file of the model. It is apart from the session, so that reading it (from a
 /// slow network share, say) does not keep the session busy (#337).
